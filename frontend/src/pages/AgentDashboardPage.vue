@@ -12,6 +12,24 @@ const auth = useAuthStore();
 const bmkgTime = useBmkgTime();
 const breakTimer = useAgentBreakTimer();
 
+// Mode tampilan widget jam setelah login:
+// 'clock_only' : Hanya menampilkan jam saja (exclude telemetri/drift)
+// 'full'       : Tampilan lengkap (jam + telemetri drift & diagnosis)
+// 'hidden'     : Exclude/sembunyikan widget jam dari dashboard (jam tetap aktif di tab browser)
+const clockViewMode = ref(localStorage.getItem('agent_clock_view_mode') || 'clock_only');
+
+function setClockViewMode(mode) {
+  clockViewMode.value = mode;
+  localStorage.setItem('agent_clock_view_mode', mode);
+}
+
+function handleExcludeClock() {
+  // Ambil jam dan buka di new tab baru yang hanya menampilkan cuman jam nya saja
+  window.open('/clock?only=1', '_blank');
+  // Sembunyikan / exclude jam dari tampilan dashboard
+  setClockViewMode('hidden');
+}
+
 const dashboard = ref(null);
 const loading = ref(false);
 
@@ -106,10 +124,93 @@ onMounted(async () => {
       <button type="button" class="btn-dismiss-notice" @click="dismissNotice">Tutup</button>
     </div>
 
-    <!-- ── Kartu Jam Realtime BMKG & Pemeriksaan Ketidaksesuaian Jam PC ── -->
+    <!-- ── Kartu Jam Realtime BMKG & Kontrol Tampilan (Exclude / Jam Saja / Lengkap) ── -->
     <div class="agent-bmkg-card" style="grid-column: 1 / -1;">
-      <div class="bmkg-card-inner">
-        <!-- Kolom Kiri: Realtime Digital Clock & Tanggal -->
+      <!-- Header Baris Atas: Opsi Tampilan Jam Saja / Lengkap / Exclude -->
+      <div class="bmkg-card-top-bar">
+        <div class="top-bar-left">
+          <span class="top-bar-title-tag">
+            <span class="bmkg-pulse-dot"></span>
+            STANDAR WAKTU OPERASIONAL
+          </span>
+          <span v-if="clockViewMode === 'clock_only'" class="top-bar-mode-badge">
+            Mode Jam Saja (Telemetri Lain Diexclude)
+          </span>
+        </div>
+
+        <!-- Mode Switcher Toolbar -->
+        <div class="clock-mode-toolbar">
+          <button
+            type="button"
+            class="btn-clock-mode"
+            :class="{ active: clockViewMode === 'clock_only' }"
+            @click="setClockViewMode('clock_only')"
+            title="Tampilkan Jam Saja (Exclude status selisih waktu dan telemetri drift)"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"></circle>
+              <polyline points="12 6 12 12 16 14"></polyline>
+            </svg>
+            <span>⏱️ Jam Saja</span>
+          </button>
+          
+          <button
+            type="button"
+            class="btn-clock-mode"
+            :class="{ active: clockViewMode === 'full' }"
+            @click="setClockViewMode('full')"
+            title="Tampilkan Jam Lengkap beserta status selisih jam PC dan diagnosis"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="20" x2="18" y2="10"></line>
+              <line x1="12" y1="20" x2="12" y2="4"></line>
+              <line x1="6" y1="20" x2="6" y2="14"></line>
+            </svg>
+            <span>📊 Lengkap</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn-clock-mode btn-mode-exclude"
+            @click="handleExcludeClock"
+            title="Ambil jam ini dan buka di tab baru (hanya menampilkan cuman jam nya saja)"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <line x1="10" y1="14" x2="21" y2="3"></line>
+            </svg>
+            <span>↗ Exclude<span class="hide-on-mobile"> ke Tab Baru</span></span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Jika Widget Jam Diexclude / Disembunyikan -->
+      <div v-if="clockViewMode === 'hidden'" class="bmkg-hidden-strip">
+        <div class="hidden-strip-info">
+          <span class="strip-pulse-dot"></span>
+          <span class="strip-text">
+            Jam operasional telah <strong>diexclude ke tab baru</strong> &bull; Waktu aktif realtime pada Tab Browser (<strong>{{ bmkgTime.timeString.value }} WIB</strong>)
+          </span>
+        </div>
+        <div class="hidden-strip-actions">
+          <button type="button" class="btn-restore-pill btn-popout-again" @click="handleExcludeClock" title="Buka kembali tab baru jam">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <line x1="10" y1="14" x2="21" y2="3"></line>
+            </svg>
+            <span>Buka Tab Jam Baru</span>
+          </button>
+          <button type="button" class="btn-restore-pill" @click="setClockViewMode('clock_only')" title="Kembalikan tampilan jam ke dashboard">
+            ⏱️ Tampilkan Kembali di Dashboard
+          </button>
+        </div>
+      </div>
+
+      <!-- Konten Jam (Jam Saja atau Lengkap) -->
+      <div v-else class="bmkg-card-inner" :class="{ 'is-clock-only': clockViewMode === 'clock_only' }">
+        <!-- Kolom Kiri: Realtime Digital Clock & Tanggal (BAGIAN PERSIS YANG DITANDAI OLEH USER) -->
         <div class="bmkg-clock-left">
           <div class="bmkg-badge-row">
             <span class="bmkg-tag">
@@ -163,8 +264,8 @@ onMounted(async () => {
           </div>
         </div>
 
-        <!-- Kolom Kanan: Pengecekan Ketidaksesuaian Jam PC / Device -->
-        <div class="bmkg-drift-right">
+        <!-- Kolom Kanan: Pengecekan Ketidaksesuaian Jam PC / Device (Hanya tampil saat mode 'full') -->
+        <div v-if="clockViewMode === 'full'" class="bmkg-drift-right">
           <div
             class="drift-status-box"
             :class="'drift-box-' + bmkgTime.driftDiagnosis.value.type"
@@ -198,7 +299,7 @@ onMounted(async () => {
               <span class="drift-meta-item">
                 <strong>Selisih PC vs BMKG:</strong>
                 <span class="drift-diff-number" :class="{ 'drift-diff-warn': Math.abs(bmkgTime.driftSeconds.value) > 2 }">
-                  {{ bmkgTime.driftSeconds.value > 0 ? `+${bmkgTime.driftSeconds.value} dtk (PC lebih lambat)` : (bmkgTime.driftSeconds.value < 0 ? `${bmkgTime.driftSeconds.value} dtk (PC lebih cepat)` : '0 dtk (Pas)') }}
+                  {{ bmkgTime.driftSeconds.value > 0 ? ('+' + bmkgTime.driftSeconds.value + ' dtk (PC lebih lambat)') : (bmkgTime.driftSeconds.value < 0 ? (bmkgTime.driftSeconds.value + ' dtk (PC lebih cepat)') : '0 dtk (Pas)') }}
                 </span>
               </span>
               <span class="meta-separator">&bull;</span>
@@ -270,6 +371,43 @@ onMounted(async () => {
               <span class="toggle-label-text">Tampilkan detik di tab</span>
             </label>
           </div>
+        </div>
+
+        <!-- Kolom Kanan saat Mode Jam Saja: Aksi Ringkas (Sinkronisasi & Detik di Tab) -->
+        <div v-else class="bmkg-clock-only-actions">
+          <button
+            type="button"
+            class="btn-sync-bmkg-compact"
+            @click="bmkgTime.syncWithBmkg()"
+            :disabled="bmkgTime.isSyncing.value"
+            title="Sinkronkan ulang waktu dengan Server BMKG"
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              :class="{ 'animate-spin': bmkgTime.isSyncing.value }"
+            >
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <polyline points="1 20 1 14 7 14"></polyline>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+            </svg>
+            <span>{{ bmkgTime.isSyncing.value ? 'Sinkronisasi...' : 'Sinkronkan Jam' }}</span>
+          </button>
+
+          <label class="bmkg-tab-toggle" title="Pilih apakah detik ditampilkan pada judul tab browser">
+            <input
+              type="checkbox"
+              :checked="bmkgTime.showSecondsInTitle.value"
+              @change="bmkgTime.toggleShowSecondsInTitle()"
+            />
+            <span class="toggle-label-text">Detik di tab browser</span>
+          </label>
         </div>
       </div>
 
@@ -1012,6 +1150,184 @@ onMounted(async () => {
 }
 
 /* ─── Realtime BMKG Clock & Discrepancy Checker Card Styles ──────────────── */
+/* ─── Top Bar & Mode Toolbar Jam BMKG ─── */
+.bmkg-card-top-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 22px 10px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.top-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.top-bar-title-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #334155;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.top-bar-mode-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: #2563eb;
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.clock-mode-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-clock-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  user-select: none;
+}
+
+.btn-clock-mode:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+  border-color: #94a3b8;
+}
+
+.btn-clock-mode.active {
+  background: #2563eb;
+  color: #ffffff;
+  border-color: #2563eb;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+}
+
+.btn-clock-mode.btn-mode-exclude {
+  color: #64748b;
+}
+
+.btn-clock-mode.btn-mode-exclude:hover {
+  color: #ef4444;
+  background: #fef2f2;
+  border-color: #fca5a5;
+}
+
+/* Banner Saat Widget Jam Diexclude */
+.bmkg-hidden-strip {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 14px 22px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.hidden-strip-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.86rem;
+  color: #475569;
+}
+
+.strip-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #3b82f6;
+  box-shadow: 0 0 6px rgba(59, 130, 246, 0.6);
+  flex-shrink: 0;
+}
+
+.hidden-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-restore-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 8px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: #1e293b;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.btn-restore-pill:hover {
+  background: #2563eb;
+  color: #ffffff;
+  border-color: #2563eb;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+}
+
+/* Layout saat Jam Saja (Full Width Left Column) */
+.bmkg-card-inner.is-clock-only {
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  padding: 22px 24px;
+}
+
+.bmkg-clock-only-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.btn-sync-bmkg-compact {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  color: #1e293b;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.btn-sync-bmkg-compact:hover:not(:disabled) {
+  background: #f1f5f9;
+  color: #0f172a;
+  border-color: #94a3b8;
+}
+
 .agent-bmkg-card {
   background: #ffffff;
   border-radius: 16px;
@@ -1352,7 +1668,60 @@ onMounted(async () => {
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 768px) {
+  .bmkg-card-top-bar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 14px;
+  }
+
+  .clock-mode-toolbar {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+
+  .btn-clock-mode {
+    justify-content: center;
+    padding: 6px 4px;
+    font-size: 0.72rem;
+  }
+
+  .bmkg-card-inner.is-clock-only {
+    grid-template-columns: 1fr;
+    gap: 16px;
+    padding: 16px 14px;
+  }
+
+  .bmkg-clock-only-actions {
+    width: 100%;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .bmkg-hidden-strip {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+
+  .hidden-strip-actions {
+    width: 100%;
+    display: flex;
+    gap: 8px;
+  }
+
+  .btn-restore-pill {
+    flex: 1;
+    justify-content: center;
+  }
+  .agent-dashboard-container {
+    gap: 16px !important;
+  }
   .agent-header-row {
     flex-direction: column;
     align-items: stretch;
@@ -2019,7 +2388,7 @@ onMounted(async () => {
   text-transform: uppercase;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 768px) {
   .agent-break-section {
     padding: 14px 16px;
   }
@@ -2034,12 +2403,70 @@ onMounted(async () => {
     flex: 1;
     justify-content: center;
   }
+  .top-bar-left {
+    display: none !important;
+  }
+  .bmkg-card-top-bar {
+    padding: 8px 10px !important;
+  }
+  .hide-on-mobile {
+    display: none !important;
+  }
+  .bmkg-digits {
+    font-size: clamp(2.4rem, 11vw, 3.2rem) !important;
+  }
   .break-presets-row {
-    flex-direction: column;
-    align-items: stretch;
+    display: grid !important;
+    grid-template-columns: repeat(2, 1fr) !important;
+    gap: 8px !important;
+    width: 100% !important;
+  }
+  .preset-group-label {
+    grid-column: 1 / -1;
+    font-size: 0.75rem !important;
+    font-weight: 700;
+    color: #64748b;
+    margin-bottom: 2px;
   }
   .btn-preset-pill {
-    width: 100%;
+    width: 100% !important;
+    padding: 10px 8px !important;
+    border-radius: 12px !important;
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    text-align: center !important;
+    gap: 2px !important;
+    min-height: 68px !important;
+    box-sizing: border-box !important;
+  }
+  .preset-pill-icon {
+    font-size: 1.25rem !important;
+    margin-bottom: 2px;
+  }
+  .preset-pill-title {
+    font-size: 0.84rem !important;
+    font-weight: 800 !important;
+    color: #0f172a;
+  }
+  .preset-pill-sub {
+    font-size: 0.65rem !important;
+    color: #64748b;
+  }
+  .bmkg-clock-only-actions {
+    display: flex !important;
+    flex-direction: row !important;
+    justify-content: space-between !important;
+    align-items: center !important;
+    width: 100% !important;
+    border-top: 1px dashed #e2e8f0 !important;
+    padding-top: 10px !important;
+    margin-top: 8px !important;
+  }
+  .toggle-label-text {
+    white-space: nowrap !important;
+    font-size: 0.78rem !important;
   }
 }
 </style>

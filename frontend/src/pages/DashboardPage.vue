@@ -330,6 +330,9 @@ onMounted(fetchSummary);
 }
 
 @media (max-width: 768px) {
+  .dashboard-page-wrap {
+    gap: 16px;
+  }
   .dash-header-card {
     background: #ffffff;
     border: 1px solid #e2e8f0;
@@ -359,10 +362,10 @@ onMounted(fetchSummary);
   }
   .dash-stats-grid {
     grid-template-columns: repeat(2, 1fr) !important;
-    gap: 10px !important;
+    gap: 12px !important;
   }
   .corp-stat-card {
-    padding: 12px 10px;
+    padding: 12px 12px;
     border-radius: 12px;
     gap: 8px;
     flex-direction: column;
@@ -387,7 +390,7 @@ onMounted(fetchSummary);
   }
   .dash-charts-grid {
     grid-template-columns: 1fr !important;
-    gap: 14px !important;
+    gap: 16px !important;
   }
   .corp-chart-card {
     padding: 14px 16px;

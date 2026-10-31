@@ -491,17 +491,17 @@ onMounted(async () => {
 </script>
 
 <template>
-  <section class="grid" style="gap: 20px;">
+  <section class="grid detail-grid" style="gap: 20px;">
 
     <!-- Header / Action Bar -->
-    <div style="grid-column:1/-1; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom: 4px;">
+    <div class="detail-header-bar" style="grid-column:1/-1; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom: 4px;">
       <div>
         <h2 class="page-title" style="margin:0; font-size:1.6rem; color:#0f172a; font-weight:700;">Detail Gangguan</h2>
         <p class="page-desc" style="margin:4px 0 0; color:#475569; font-size:0.95rem;">Monitoring &amp; penanganan tiket gangguan.</p>
       </div>
 
       <!-- Action Buttons -->
-      <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+      <div class="detail-actions" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
         <button
           type="button"
           @click="router.back()"
@@ -580,7 +580,7 @@ onMounted(async () => {
       </article>
 
       <!-- ROW 1: Timeline | Dampak | Umum -->
-      <div style="grid-column:1/-1; display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:20px; align-items:stretch;">
+      <div class="detail-cards-row" style="grid-column:1/-1; display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:20px; align-items:stretch;">
         
         <!-- Progress Timeline -->
         <article class="card" style="padding:20px; display:flex; flex-direction:column; flex: 1.5;">
@@ -752,7 +752,7 @@ onMounted(async () => {
       </article>
 
       <!-- ROW 2: Deskripsi & Penyelesaian -->
-      <div style="grid-column:1/-1; display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:20px; align-items:stretch;">
+      <div class="detail-cards-row" style="grid-column:1/-1; display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:20px; align-items:stretch;">
         <article class="card" style="padding:20px; display:flex; flex-direction:column;">
           <h3 style="margin:0 0 12px; font-size:1.05rem; color:var(--text-main);">Penyebab Permasalahan</h3>
           <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; flex: 1;">
@@ -769,7 +769,7 @@ onMounted(async () => {
       </div>
 
       <!-- ROW 3: Tindakan TS & Analisa Teknis -->
-      <div style="grid-column:1/-1; display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:20px; align-items:stretch;">
+      <div class="detail-cards-row" style="grid-column:1/-1; display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:20px; align-items:stretch;">
         
         <!-- Tindakan TS -->
         <article class="card" style="padding:20px; display:flex; flex-direction:column;">
@@ -1193,6 +1193,28 @@ onMounted(async () => {
 }
 
 @media (max-width: 768px) {
+  .detail-grid {
+    gap: 14px !important;
+  }
+  .detail-header-bar {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 12px !important;
+    margin-bottom: 2px !important;
+  }
+  .detail-actions {
+    width: 100% !important;
+    display: flex !important;
+    gap: 8px !important;
+  }
+  .detail-actions button {
+    flex: 1 !important;
+    justify-content: center !important;
+  }
+  .detail-cards-row {
+    grid-template-columns: 1fr !important;
+    gap: 14px !important;
+  }
   .print-preview-modal {
     width: 98%;
     max-height: 92vh;

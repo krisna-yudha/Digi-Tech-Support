@@ -103,7 +103,7 @@ async function upload() {
       <span style="font-size:1rem; line-height:1;">&larr;</span> Kembali
     </button>
 
-    <section class="card" style="padding: 24px; max-width: 600px;">
+    <section class="card upload-card" style="max-width: 600px;">
       <h2 class="page-title" style="margin: 0 0 8px; font-size: 1.4rem;">Upload Evidence</h2>
       <p style="color: var(--muted); margin: 0 0 24px; font-size: 0.95rem;">Lampirkan bukti foto penanganan tiket gangguan.</p>
       
@@ -153,6 +153,11 @@ async function upload() {
 </template>
 
 <style scoped>
+.upload-card {
+  padding: 24px;
+  max-width: 600px;
+}
+
 .popup-box {
   background: white; 
   padding: 40px; 
@@ -160,6 +165,17 @@ async function upload() {
   text-align: center; 
   box-shadow: 0 10px 25px rgba(0,0,0,0.1); 
   animation: popIn 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
+}
+
+@media (max-width: 640px) {
+  .upload-card {
+    padding: 18px 16px !important;
+    border-radius: 14px !important;
+  }
+  .popup-box {
+    padding: 28px 20px !important;
+    margin: 0 16px !important;
+  }
 }
 .popup-icon {
   width: 64px; 

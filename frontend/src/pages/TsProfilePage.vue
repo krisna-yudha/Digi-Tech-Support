@@ -32,6 +32,11 @@ const totalBaDiselesaikan = computed(() => {
 const userSigFile     = ref(null);
 const userSigPreview  = ref(null);
 const userSigUploading= ref(false);
+const userSigFileName = computed(() => {
+  return (userSigFile.value && typeof userSigFile.value === 'object' && 'name' in userSigFile.value)
+    ? String(userSigFile.value.name)
+    : '';
+});
 
 // State Template BA Settings for Print
 const baSettings = ref({
@@ -298,7 +303,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div style="display: flex; flex-direction: column; gap: 24px; width: 100%;">
+  <div class="ts-profile-page-wrap" style="display: flex; flex-direction: column; gap: 24px; width: 100%;">
     
     <!-- Header Title Banner -->
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
@@ -383,7 +388,7 @@ onMounted(() => {
           <!-- Indicator File Terdeteksi -->
           <div v-if="userSigFile" style="display: flex; align-items: center; justify-content: space-between; background: #e0f2fe; padding: 8px 14px; border-radius: 8px; border: 1px solid #bae6fd;">
             <span style="font-size: 0.8rem; color: #0369a1; font-weight: 700;">
-              ✓ Gambar terdeteksi: {{ userSigFile.name }} (Siap di-upload)
+              ✓ Gambar terdeteksi: {{ userSigFileName }} (Siap di-upload)
             </span>
             <button @click="clearUserSigDraft" style="background: none; border: none; color: #ef4444; font-weight: 700; cursor: pointer; font-size: 0.8rem;" title="Batal pilihan gambar ini">
               ✕ Batal / Hapus Draft
@@ -741,6 +746,9 @@ onMounted(() => {
 }
 
 @media (max-width: 768px) {
+  .ts-profile-page-wrap {
+    gap: 16px !important;
+  }
   .paste-dropzone {
     flex-direction: column !important;
     align-items: stretch !important;

@@ -145,6 +145,17 @@ async function submit() {
           </span>
         </button>
       </form>
+
+      <!-- Shortcut kembali ke Jam Layar Penuh -->
+      <div class="login-clock-footer">
+        <RouterLink to="/clock" class="btn-view-clock">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"></circle>
+            <polyline points="12 6 12 12 16 14"></polyline>
+          </svg>
+          <span>Tampilkan Jam Layar Penuh</span>
+        </RouterLink>
+      </div>
     </div>
   </div>
 </template>
@@ -401,8 +412,76 @@ async function submit() {
   animation: spin 0.8s linear infinite;
 }
 
+.login-clock-footer {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px dashed #e2e8f0;
+  text-align: center;
+}
+
+.btn-view-clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #475569;
+  font-size: 0.84rem;
+  font-weight: 600;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  transition: all 0.15s ease;
+  text-decoration: none;
+}
+
+.btn-view-clock:hover {
+  color: #2563eb;
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+@media (max-width: 640px) {
+  .login-wrapper {
+    padding: 16px 12px;
+    min-height: calc(100vh - 20px);
+  }
+
+  .login-card {
+    padding: 24px 18px 20px;
+    border-radius: 18px;
+    box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.06);
+  }
+
+  .login-logo-img {
+    width: 85px;
+    height: 85px;
+  }
+
+  .login-title {
+    font-size: 1.2rem;
+  }
+
+  .login-header {
+    margin-bottom: 20px;
+  }
+
+  .login-form {
+    gap: 14px;
+  }
+
+  .form-control {
+    padding: 10px 14px;
+    font-size: 16px; /* Prevents auto-zoom on iOS */
+  }
+
+  .login-submit-btn {
+    padding: 12px;
+    font-size: 0.9rem;
+  }
 }
 </style>

@@ -3,6 +3,7 @@ import api from '../services/api';
 
 // Shared singleton state agar sinkronisasi dan jam realtime konsisten di semua halaman/komponen
 const currentTime = ref(new Date());
+const pcTime = ref(new Date());
 const isSyncing = ref(false);
 const isSynced = ref(false);
 const lastSyncTime = ref(null);
@@ -14,11 +15,32 @@ const driftMs = ref(0); // Selisih milidetik antara Jam BMKG dan Jam PC/Device l
 const latencyMs = ref(0);
 const notice = ref('');
 
-// Pilihan apakah detik ikut ditampilkan di tab browser title (default: false agar seperti referensi Time.is 19:14)
-const showSecondsInTitle = ref(localStorage.getItem('bmkg_title_seconds') === 'true');
+// Pilihan apakah detik ikut ditampilkan di tab browser title (default: true agar jam langsung tampil dengan detik)
+const showSecondsInTitle = ref(localStorage.getItem('bmkg_title_seconds') !== 'false');
 
 // Mode tampilan judul tab browser: 'time_only' (Waktu Saja) atau 'time_with_app' (Waktu + TS Monitoring)
 const titleMode = ref(localStorage.getItem('bmkg_title_mode') || 'time_only');
+
+// Fase inisialisasi awal (60 detik) agar preview tab browser menangkap title aplikasi ("TS Monitoring") terlebih dahulu
+const isInitialTitlePhase = ref(true);
+let initialTitleTimeout = null;
+
+function skipInitialTitlePhase() {
+  if (initialTitleTimeout) {
+    clearTimeout(initialTitleTimeout);
+    initialTitleTimeout = null;
+  }
+  isInitialTitlePhase.value = false;
+}
+
+function initInitialTitlePhase(durationMs = 60000) {
+  if (!initialTitleTimeout && isInitialTitlePhase.value) {
+    initialTitleTimeout = setTimeout(() => {
+      isInitialTitlePhase.value = false;
+      initialTitleTimeout = null;
+    }, durationMs);
+  }
+}
 
 let tickTimer = null;
 let autoSyncTimer = null;
@@ -121,6 +143,7 @@ function startBmkgClock() {
   if (!tickTimer) {
     // Tick setiap detik
     tickTimer = setInterval(() => {
+      pcTime.value = new Date();
       currentTime.value = new Date(Date.now() + driftMs.value);
     }, 1000);
   }
@@ -147,6 +170,12 @@ const seconds = computed(() => String(currentTime.value.getSeconds()).padStart(2
 
 // Format jam:menit:detik (contoh: 19:14:05)
 const timeString = computed(() => `${hours.value}:${minutes.value}:${seconds.value}`);
+
+// Jam PC Klien (Realtime Lokal)
+const pcHours = computed(() => String(pcTime.value.getHours()).padStart(2, '0'));
+const pcMinutes = computed(() => String(pcTime.value.getMinutes()).padStart(2, '0'));
+const pcSeconds = computed(() => String(pcTime.value.getSeconds()).padStart(2, '0'));
+const pcTimeString = computed(() => `${pcHours.value}:${pcMinutes.value}:${pcSeconds.value}`);
 
 // Format jam:menit (contoh: 19:14 — persis seperti referensi tab Time.is)
 const shortTimeString = computed(() => `${hours.value}:${minutes.value}`);
@@ -204,11 +233,13 @@ const driftDiagnosis = computed(() => {
 });
 
 function toggleShowSecondsInTitle() {
+  skipInitialTitlePhase();
   showSecondsInTitle.value = !showSecondsInTitle.value;
   localStorage.setItem('bmkg_title_seconds', String(showSecondsInTitle.value));
 }
 
 function setTitleMode(newMode) {
+  skipInitialTitlePhase();
   titleMode.value = newMode;
   localStorage.setItem('bmkg_title_mode', newMode);
 }
@@ -228,6 +259,13 @@ export function useBmkgTime() {
     yearNum,
     dateString,
     timezone,
+
+    // Jam PC Lokal Realtime
+    pcTime,
+    pcHours,
+    pcMinutes,
+    pcSeconds,
+    pcTimeString,
 
     // Status sinkronisasi & sumber BMKG
     isSyncing,
@@ -251,6 +289,9 @@ export function useBmkgTime() {
     toggleShowSecondsInTitle,
     titleMode,
     setTitleMode,
+    isInitialTitlePhase,
+    skipInitialTitlePhase,
+    initInitialTitlePhase,
 
     // Action handlers
     syncWithBmkg,

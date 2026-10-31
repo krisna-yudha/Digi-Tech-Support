@@ -1667,17 +1667,101 @@ async function copyLink(item) {
   opacity: 0;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 768px) {
+  .shortcuts-page-container {
+    gap: 14px !important;
+  }
+
   .shortcuts-header-row {
-    flex-direction: column;
-    align-items: stretch;
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 10px !important;
   }
+
+  .header-titles .page-title {
+    font-size: 1.25rem !important;
+  }
+
+  .header-titles .page-desc {
+    font-size: 0.8rem !important;
+    display: -webkit-box !important;
+    -webkit-line-clamp: 2 !important;
+    -webkit-box-orient: vertical !important;
+    overflow: hidden !important;
+    margin-top: 2px !important;
+  }
+
   .header-actions-group {
-    width: 100%;
-    justify-content: space-between;
+    width: 100% !important;
+    margin-top: 4px !important;
   }
+
+  .btn-add-shortcut {
+    width: 100% !important;
+    justify-content: center !important;
+    padding: 10px 16px !important;
+    font-size: 0.88rem !important;
+    border-radius: 12px !important;
+  }
+
+  .shortcuts-toolbar-card {
+    padding: 12px 14px !important;
+    border-radius: 14px !important;
+    gap: 10px !important;
+  }
+
+  .search-input {
+    font-size: 0.88rem !important;
+    padding: 10px 14px 10px 38px !important;
+    border-radius: 10px !important;
+  }
+
+  /* Category pills: smooth horizontal swipe carousel (Android native style) */
+  .category-filter-scroll {
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+    gap: 6px !important;
+    padding: 2px 2px 6px !important;
+    scrollbar-width: none !important;
+  }
+
+  .category-filter-scroll::-webkit-scrollbar {
+    display: none !important;
+  }
+
+  .filter-pill {
+    flex-shrink: 0 !important;
+    white-space: nowrap !important;
+    padding: 6px 14px !important;
+    border-radius: 999px !important;
+    font-size: 0.78rem !important;
+  }
+
   .shortcuts-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: 1fr !important;
+    gap: 12px !important;
+  }
+
+  .shortcut-card {
+    padding: 14px !important;
+    border-radius: 14px !important;
+  }
+
+  .card-action-bar {
+    padding-top: 10px !important;
+    margin-top: 8px !important;
+    border-top: 1px dashed #e2e8f0 !important;
+  }
+
+  .btn-copy-card {
+    padding: 6px 12px !important;
+    font-size: 0.78rem !important;
+  }
+
+  .card-link-out {
+    font-size: 0.8rem !important;
   }
 }
 </style>

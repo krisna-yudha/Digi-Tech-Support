@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
+import ClockLandingPage from '../pages/ClockLandingPage.vue';
 import LoginPage from '../pages/LoginPage.vue';
 import DashboardPage from '../pages/DashboardPage.vue';
 import AgentDashboardPage from '../pages/AgentDashboardPage.vue';
@@ -18,8 +19,9 @@ import AgentTemplatesPage from '../pages/AgentTemplatesPage.vue';
 import AgentShortcutsPage from '../pages/AgentShortcutsPage.vue';
 
 const routes = [
-  { path: '/', redirect: '/dashboard' },
-  { path: '/login', name: 'login', component: LoginPage, meta: { guest: true } },
+  { path: '/', name: 'landing-clock', component: ClockLandingPage, meta: { public: true } },
+  { path: '/clock', alias: ['/jam'], name: 'clock', component: ClockLandingPage, meta: { public: true } },
+  { path: '/login', name: 'login', component: LoginPage, meta: { guestOnly: true } },
   { path: '/dashboard', name: 'dashboard', component: DashboardPage, meta: { roles: ['Admin', 'TS'] } },
   { path: '/profil-ts', name: 'profil-ts', component: TsProfilePage, meta: { roles: ['TS', 'Admin'] } },
   { path: '/agent-dashboard', name: 'agent-dashboard', component: AgentDashboardPage, meta: { roles: ['Agent'] } },
@@ -45,13 +47,26 @@ const router = createRouter({
 router.beforeEach((to) => {
   const auth = useAuthStore();
 
-  if (!auth.isAuthenticated && !to.meta.guest) {
+  // Route public yang dapat diakses siapa saja (misal landing clock /clock)
+  if (to.meta.public) {
+    // Jika akses ke root '/' dan user sudah login, langsung arahkan ke dashboard
+    if (to.path === '/' && auth.isAuthenticated) {
+      if (auth.hasRole('Agent')) return { name: 'agent-dashboard' };
+      if (auth.hasRole('TS')) return { name: 'gangguan-list' };
+      return { name: 'dashboard' };
+    }
+    return true;
+  }
+
+  // Jika belum login dan halaman butuh autentikasi
+  if (!auth.isAuthenticated && !to.meta.guest && !to.meta.guestOnly) {
     return { name: 'login' };
   }
 
-  if (auth.isAuthenticated && to.meta.guest) {
+  // Jika sudah login dan membuka halaman khusus guest (seperti /login)
+  if (auth.isAuthenticated && (to.meta.guest || to.meta.guestOnly)) {
     if (auth.hasRole('Agent')) return { name: 'agent-dashboard' };
-    if (auth.hasRole('TS')) return { name: 'dashboard' };
+    if (auth.hasRole('TS')) return { name: 'gangguan-list' };
     return { name: 'dashboard' };
   }
 

@@ -66,10 +66,10 @@ onMounted(fetchDetail);
 </script>
 
 <template>
-  <section class="grid" style="gap: 20px;">
+  <section class="grid agent-detail-grid">
 
     <!-- Header -->
-    <article class="card" style="grid-column: 1 / -1; display: flex; align-items: center; gap: 14px;">
+    <article class="card agent-detail-header-card">
       <button
         type="button"
         @click="router.push({ name: 'agent-dashboard' })"
@@ -129,7 +129,7 @@ onMounted(fetchDetail);
           </div>
         </div>
 
-        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px;">
+        <div class="agent-detail-fields-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px;">
           <div style="padding: 14px; border-radius: 12px; background: var(--bg, #f9fafb); border: 1px solid var(--border);">
             <p style="margin: 0 0 4px; font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em;">Judul</p>
             <p style="margin: 0; font-weight: 600;">{{ item.judul || '-' }}</p>
@@ -200,4 +200,37 @@ onMounted(fetchDetail);
 
   </section>
 </template>
+
+<style scoped>
+.agent-detail-grid {
+  gap: 18px;
+}
+
+.agent-detail-header-card {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.agent-detail-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 768px) {
+  .agent-detail-grid {
+    gap: 14px !important;
+  }
+  .agent-detail-header-card {
+    padding: 14px 16px !important;
+    gap: 10px !important;
+  }
+  .agent-detail-fields-grid {
+    grid-template-columns: 1fr !important;
+    gap: 10px !important;
+  }
+}
+</style>
 

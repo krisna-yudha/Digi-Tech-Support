@@ -746,7 +746,7 @@ function extractPlainText(html) {
     }
   });
 
-  const rawText = temp.textContent || temp.innerText || '';
+  const rawText = temp.textContent || '';
   return cleanTemplateSpacing(rawText);
 }
 
@@ -868,7 +868,7 @@ function refreshHeadings() {
 
       const tag = el.tagName.toUpperCase();
       const level = parseInt(tag.replace('H', ''), 10) || 1;
-      const rawText = (el.innerText || el.textContent || '').trim();
+      const rawText = (el.textContent || '').trim();
 
       items.push({
         index,
@@ -1975,7 +1975,7 @@ function formatDate(val) {
          Setiap tab (Katalog maupun Dokumen) dapat digeser-geser / ditukar posisinya (drag & drop)
          sesuai kebutuhan kerja agen.
          ══════════════════════════════════════════════════════════════════════════ -->
-    <nav class="browser-tabs-shell" aria-label="Tab Dokumen Operasional">
+    <nav class="browser-tabs-shell" :class="{ 'only-catalog': openTabs.length <= 1 }" aria-label="Tab Dokumen Operasional">
       <!-- Tombol Navigasi Geser Tab ke Kiri -->
       <button
         v-if="canScrollLeft"
@@ -2176,16 +2176,17 @@ function formatDate(val) {
           </div>
         </div>
 
+        <!-- Hidden file input for document import -->
+        <input
+          type="file"
+          ref="fileInput"
+          accept=".docx,.pdf,.txt,.md,.xlsx,.xls,.csv"
+          class="hidden-file-input"
+          @change="handleFileChange"
+        />
+
         <!-- Action Buttons -->
         <div class="header-actions-group">
-          <input
-            type="file"
-            ref="fileInput"
-            accept=".docx,.pdf,.txt,.md,.xlsx,.xls,.csv"
-            class="hidden-file-input"
-            @change="handleFileChange"
-          />
-
           <button
             type="button"
             class="btn-outline-upload"
@@ -6686,48 +6687,8 @@ function formatDate(val) {
    MOBILE RESPONSIVENESS (<= 640px) - NATIVE APP LOOK & FEEL
    ══════════════════════════════════════════════════════════════════════════ */
 @media (max-width: 640px) {
-  .templates-section-card {
-    padding: 16px 14px;
-    border-radius: 14px;
-  }
-
-  .templates-header {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 12px;
-  }
-
-  .header-actions-group {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    width: 100%;
-  }
-
-  .btn-outline-upload,
-  .btn-add-template {
-    justify-content: center;
-    padding: 10px 12px;
-    font-size: 0.8rem;
-    height: 40px;
-  }
-
   .search-field {
     font-size: 16px; /* Cegah auto-zoom iOS */
-    padding: 10px 36px 10px 38px;
-  }
-
-  .templates-grid {
-    grid-template-columns: 1fr;
-    gap: 12px;
-  }
-
-  .template-card {
-    padding: 14px;
-  }
-
-  .tcard-title {
-    font-size: 0.94rem;
   }
 
   /* Document View on Mobile */
@@ -7168,4 +7129,369 @@ function formatDate(val) {
 .modal-fade-leave-to {
   opacity: 0;
 }
+
+/* ==================== ANDROID NATIVE MOBILE RESPONSIVE ==================== */
+@media (max-width: 768px) {
+  /* Hide lonely desktop tab bar on mobile when only catalog is open */
+  .browser-tabs-shell.only-catalog {
+    display: none !important;
+  }
+
+  .browser-tabs-shell {
+    margin-bottom: 8px !important;
+    border-radius: 12px !important;
+    padding: 3px 4px !important;
+    border: 1px solid #e2e8f0 !important;
+  }
+
+  .browser-tab {
+    padding: 6px 12px !important;
+    height: 34px !important;
+    border-radius: 8px !important;
+    font-size: 0.78rem !important;
+  }
+
+  .tab-drag-grip {
+    display: none !important;
+  }
+
+  /* Container & Card: 100% full width, zero overflow */
+  .templates-container {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    overflow-x: hidden !important;
+    box-sizing: border-box !important;
+  }
+
+  /* Eliminate nested card-in-card double borders on mobile */
+  .templates-section-card {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    overflow: visible !important;
+  }
+
+  /* Header Section: Hide redundant title on mobile so buttons and search are top-level */
+  .templates-header {
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    margin-bottom: 12px !important;
+    padding: 0 !important;
+    border-bottom: none !important;
+  }
+
+  .header-left {
+    display: none !important;
+  }
+
+  /* Action Buttons: 2 Equal Columns 50%/50% (NEVER CUT OFF) */
+  .header-actions-group {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    gap: 10px !important;
+    margin: 0 0 12px 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  .btn-outline-upload,
+  .btn-add-template {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    height: 42px !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    font-size: 0.82rem !important;
+    font-weight: 700 !important;
+    padding: 0 8px !important;
+    border-radius: 12px !important;
+    white-space: nowrap !important;
+    box-sizing: border-box !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+  }
+
+  .btn-outline-upload span,
+  .btn-add-template span {
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    white-space: nowrap !important;
+  }
+
+  /* Search & Filter: Android Material Chip Carousel */
+  .filter-controls-row {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 10px !important;
+    margin-bottom: 14px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  .search-input-wrap {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    background: #ffffff !important;
+    border-radius: 12px !important;
+    box-sizing: border-box !important;
+  }
+
+  .search-field {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    font-size: 0.88rem !important;
+    padding: 11px 14px 11px 38px !important;
+    border: 1px solid #cbd5e1 !important;
+    border-radius: 12px !important;
+    background: #ffffff !important;
+    box-sizing: border-box !important;
+  }
+
+  /* Horizontal swipe chip carousel (Android native style) */
+  .category-pills-bar {
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+    gap: 6px !important;
+    padding: 2px 2px 8px !important;
+    scrollbar-width: none !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  .category-pills-bar::-webkit-scrollbar {
+    display: none !important;
+  }
+
+  .cat-pill {
+    flex-shrink: 0 !important;
+    white-space: nowrap !important;
+    padding: 7px 16px !important;
+    border-radius: 999px !important;
+    font-size: 0.8rem !important;
+    font-weight: 600 !important;
+    background: #ffffff !important;
+    color: #475569 !important;
+    border: 1px solid #e2e8f0 !important;
+  }
+
+  .cat-pill.active {
+    background: #2563eb !important;
+    color: #ffffff !important;
+    border-color: #2563eb !important;
+    box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25) !important;
+  }
+
+  /* Templates List: Vertical flex column with native card touch targets & distinct separation */
+  .templates-grid {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 14px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    padding-bottom: 24px !important;
+  }
+
+  .template-card {
+    display: flex !important;
+    flex-direction: column !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    background: #ffffff !important;
+    border: 1px solid #e2e8f0 !important;
+    border-radius: 14px !important;
+    padding: 14px 16px !important;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04) !important;
+    overflow: hidden !important;
+    cursor: pointer !important;
+    position: relative !important;
+  }
+
+  .tcard-top {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    gap: 8px !important;
+    margin-bottom: 8px !important;
+  }
+
+  .badge-category {
+    font-size: 0.72rem !important;
+    font-weight: 700 !important;
+    padding: 3px 8px !important;
+    border-radius: 6px !important;
+    flex-shrink: 0 !important;
+  }
+
+  .badge-file-type {
+    font-size: 0.66rem !important;
+    font-weight: 800 !important;
+    padding: 2px 6px !important;
+    border-radius: 4px !important;
+    letter-spacing: 0.04em !important;
+    flex-shrink: 0 !important;
+    margin-left: auto !important;
+  }
+
+  .tcard-title {
+    font-size: 0.98rem !important;
+    font-weight: 700 !important;
+    color: #0f172a !important;
+    line-height: 1.4 !important;
+    margin: 0 0 6px 0 !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    display: -webkit-box !important;
+    -webkit-line-clamp: 2 !important;
+    line-clamp: 2 !important;
+    -webkit-box-orient: vertical !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    word-break: break-word !important;
+    overflow-wrap: anywhere !important;
+  }
+
+  .tcard-preview {
+    font-size: 0.82rem !important;
+    color: #64748b !important;
+    line-height: 1.45 !important;
+    margin: 0 0 8px 0 !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    height: auto !important;
+    max-height: 44px !important;
+    display: -webkit-box !important;
+    -webkit-line-clamp: 2 !important;
+    line-clamp: 2 !important;
+    -webkit-box-orient: vertical !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    word-break: break-word !important;
+    overflow-wrap: anywhere !important;
+  }
+
+  .tcard-meta {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    font-size: 0.74rem !important;
+    color: #94a3b8 !important;
+    margin-top: auto !important;
+    padding-top: 8px !important;
+    border-top: 1px dashed #f1f5f9 !important;
+  }
+
+  .meta-author {
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    min-width: 0 !important;
+    flex: 1 !important;
+  }
+
+  .tcard-actions {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    gap: 8px !important;
+    margin-top: 10px !important;
+    padding-top: 10px !important;
+    border-top: 1px solid #f1f5f9 !important;
+    position: relative !important;
+  }
+
+  .tcard-actions-left {
+    display: flex !important;
+    align-items: center !important;
+    gap: 6px !important;
+    min-width: 0 !important;
+    flex-shrink: 0 !important;
+  }
+
+  .btn-card-action {
+    display: inline-flex !important;
+    align-items: center !important;
+    gap: 5px !important;
+    padding: 6px 12px !important;
+    font-size: 0.78rem !important;
+    font-weight: 700 !important;
+    border-radius: 8px !important;
+    flex-shrink: 0 !important;
+    white-space: nowrap !important;
+    box-sizing: border-box !important;
+  }
+
+  .tcard-actions-right {
+    margin-left: auto !important;
+    flex-shrink: 0 !important;
+    position: relative !important;
+    display: flex !important;
+    align-items: center !important;
+  }
+
+  .btn-card-kebab {
+    width: 32px !important;
+    height: 32px !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    border-radius: 8px !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    flex-shrink: 0 !important;
+    background: #f8fafc !important;
+    border: 1px solid #e2e8f0 !important;
+    color: #475569 !important;
+    box-sizing: border-box !important;
+  }
+
+  .card-popover-menu {
+    position: absolute !important;
+    right: 0 !important;
+    bottom: 38px !important;
+    z-index: 50 !important;
+    background: #ffffff !important;
+    border: 1px solid #e2e8f0 !important;
+    border-radius: 12px !important;
+    box-shadow: 0 10px 25px rgba(15, 23, 42, 0.14) !important;
+    min-width: 140px !important;
+    max-width: 220px !important;
+  }
+}
+
 </style>

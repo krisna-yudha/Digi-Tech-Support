@@ -1,5 +1,5 @@
 <script setup>
-import { computed, watch, onMounted } from 'vue';
+import { ref, computed, watch, onMounted } from 'vue';
 import { useRoute } from 'vue-router';
 import { useAuthStore } from './stores/auth';
 import { useBmkgTime } from './composables/useBmkgTime';
@@ -10,17 +10,27 @@ const auth  = useAuthStore();
 const bmkgTime = useBmkgTime();
 const breakTimer = useAgentBreakTimer();
 
-const showNav = computed(() => route.name !== 'login');
+const isFullscreenClock = computed(() => route.name === 'landing-clock' || route.name === 'clock');
+const showNav = computed(() => route.name !== 'login' && !isFullscreenClock.value);
 
 // Mulai jam BMKG dan sinkronisasi tanda waktu resmi
 onMounted(() => {
   bmkgTime.startBmkgClock();
+
+  // Jika dibuka khusus sebagai tab jam terpisah (?only=1 atau /jam), langsung tampilkan jam beserta detiknya
+  if (route.query.only === '1' || route.query.only === 'true' || route.path === '/jam') {
+    bmkgTime.skipInitialTitlePhase();
+  } else {
+    // Tampilkan title aplikasi dulu untuk preview web & tab browser ("TS Monitoring" selama 60 detik / 1 menit), lalu otomatis berpindah ke jam realtime dengan detik
+    document.title = 'TS Monitoring';
+    bmkgTime.initInitialTitlePhase(60000);
+  }
 });
 
-// Update title tab browser: ketika role Agent, tampilkan jam realtime BMKG atau sisa waktu break
+// Update title tab browser: tampilkan langsung jam realtime BMKG beserta detiknya
 watch(
   [
-    () => auth.hasRole('Agent'),
+    () => bmkgTime.isInitialTitlePhase.value,
     () => bmkgTime.timeString.value,
     () => bmkgTime.shortTimeString.value,
     () => bmkgTime.showSecondsInTitle.value,
@@ -29,29 +39,30 @@ watch(
     () => breakTimer.titleSnippet.value
   ],
   () => {
-    if (auth.hasRole('Agent')) {
-      const timeDisplay = bmkgTime.showSecondsInTitle.value
-        ? bmkgTime.timeString.value
-        : bmkgTime.shortTimeString.value;
+    if (bmkgTime.isInitialTitlePhase.value) {
+      document.title = 'TS Monitoring';
+      return;
+    }
 
-      if (breakTimer.isRunning.value && breakTimer.titleSnippet.value) {
-        // Mode Break: Tampilkan sisa waktu break dan jam operasional
-        if (bmkgTime.titleMode.value === 'time_with_app') {
-          document.title = `${breakTimer.titleSnippet.value} • ${timeDisplay} - TS Monitoring`;
-        } else {
-          document.title = `${breakTimer.titleSnippet.value} • ${timeDisplay}`;
-        }
+    const timeDisplay = bmkgTime.showSecondsInTitle.value
+      ? bmkgTime.timeString.value
+      : bmkgTime.shortTimeString.value;
+
+    if (breakTimer.isRunning.value && breakTimer.titleSnippet.value) {
+      // Mode Break: Tampilkan sisa waktu break dan jam operasional
+      if (bmkgTime.titleMode.value === 'time_with_app') {
+        document.title = `${breakTimer.titleSnippet.value} • ${timeDisplay} - TS Monitoring`;
       } else {
-        // Mode Normal: Waktu saja (default) atau dengan nama app
-        if (bmkgTime.titleMode.value === 'time_with_app') {
-          document.title = `${timeDisplay} - TS Monitoring`;
-        } else {
-          // Menampilkan waktu saja agar tab browser bersih dan terlihat jelas pada tab strip & tab hover preview
-          document.title = timeDisplay;
-        }
+        document.title = `${breakTimer.titleSnippet.value} • ${timeDisplay}`;
       }
     } else {
-      document.title = 'TS Monitoring';
+      // Mode Normal: Langsung jam beserta detik (contoh: 08:48:28) atau dengan nama app
+      if (bmkgTime.titleMode.value === 'time_with_app') {
+        document.title = `${timeDisplay} - TS Monitoring`;
+      } else {
+        // Langsung jam saja beserta detiknya pada tab title
+        document.title = timeDisplay;
+      }
     }
   },
   { immediate: true }
@@ -133,7 +144,7 @@ const roleLabel = computed(() => auth.primaryRole);
     </header>
 
     <!-- ── Content ── -->
-    <main class="main-content container">
+    <main :class="['main-content', { 'container': !isFullscreenClock, 'main-fullscreen': isFullscreenClock }]">
       <RouterView />
     </main>
 
@@ -201,7 +212,7 @@ const roleLabel = computed(() => auth.primaryRole);
     </nav>
 
     <!-- ── Footer (Desktop only) ── -->
-    <footer class="app-footer">
+    <footer v-if="showNav" class="app-footer">
       IS Call Center &mdash; TS Monitoring System
     </footer>
   </div>
@@ -211,6 +222,14 @@ const roleLabel = computed(() => auth.primaryRole);
 .app-layout {
   display: flex;
   flex-direction: column;
+  min-height: 100vh;
+}
+
+.main-fullscreen {
+  padding: 0 !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  margin: 0 !important;
   min-height: 100vh;
 }
 
@@ -329,8 +348,8 @@ const roleLabel = computed(() => auth.primaryRole);
   }
 
   /* Safe area for mobile content */
-  .main-content {
-    padding-bottom: 110px !important;
+  .main-content:not(.main-fullscreen) {
+    padding-bottom: 130px !important;
     min-height: calc(100vh - 64px);
   }
 
@@ -338,21 +357,19 @@ const roleLabel = computed(() => auth.primaryRole);
     display: none;
   }
 
-  /* Native Bottom Nav Bar */
+  /* Native Material 3 Bottom Nav Bar */
   .mobile-bottom-nav {
     display: flex;
     position: fixed;
     bottom: 0;
     left: 0;
     right: 0;
-    height: 60px;
-    background: rgba(255, 255, 255, 0.95);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    height: 64px;
+    background: #ffffff;
     border-top: 1px solid #e2e8f0;
-    box-shadow: 0 -4px 20px rgba(15, 23, 42, 0.05);
+    box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.06);
     z-index: 999;
-    padding: 6px 6px max(6px, env(safe-area-inset-bottom, 6px)) 6px;
+    padding: 4px 8px max(6px, env(safe-area-inset-bottom, 8px)) 8px;
     justify-content: space-around;
     align-items: center;
   }
@@ -362,7 +379,7 @@ const roleLabel = computed(() => auth.primaryRole);
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 4px;
+    gap: 3px;
     flex: 1;
     height: 100%;
     color: #64748b;
@@ -370,7 +387,7 @@ const roleLabel = computed(() => auth.primaryRole);
     font-size: 0.72rem;
     font-weight: 600;
     transition: all 0.15s ease;
-    border-radius: 12px;
+    border-radius: 14px;
     position: relative;
     user-select: none;
     -webkit-tap-highlight-color: transparent;
@@ -382,12 +399,16 @@ const roleLabel = computed(() => auth.primaryRole);
   }
 
   .mobile-nav-item.router-link-active {
-    color: #2563eb;
+    color: #1d4ed8;
     font-weight: 700;
   }
 
   .mobile-nav-item.router-link-active .nav-svg {
-    stroke: #2563eb;
+    stroke: #1d4ed8;
+    background: #eff6ff;
+    padding: 2px 14px;
+    border-radius: 14px;
+    box-sizing: content-box;
   }
 
   .mobile-nav-label {

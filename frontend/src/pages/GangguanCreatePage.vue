@@ -782,6 +782,11 @@ async function submit() {
 }
 
 @media (max-width: 768px) {
+  .create-page-wrap {
+    padding: 0 !important;
+    width: 100%;
+    gap: 14px !important;
+  }
   .create-header-card {
     background: #ffffff;
     border: 1px solid #e2e8f0;

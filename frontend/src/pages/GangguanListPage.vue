@@ -1638,7 +1638,7 @@ table { border: 1px solid #cbd5e1; }
     display: flex !important;
     flex-direction: column;
     gap: 12px;
-    padding: 12px 0 0 0;
+    padding: 0;
   }
   .list-container-card {
     background: transparent !important;
