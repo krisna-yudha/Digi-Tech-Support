@@ -107,146 +107,388 @@ class UserController extends Controller
     }
 
     /**
-     * Parse Excel (.xlsx, .xls) file using PhpSpreadsheet.
+     * Normalisasi account, email, role, TL, dan finger untuk satu baris import naker (Excel/CSV).
+     */
+    private function buildNormalizedImportRow(
+        string $name,
+        string $gender,
+        string $layanan,
+        string $rawAccount,
+        string $password,
+        mixed $rawJoinDate,
+        string $fingerId,
+        string $teamLeader
+    ): ?array {
+        $cleanName = trim($name);
+        if ($cleanName === '' || strtoupper($cleanName) === 'NAMA') {
+            return null;
+        }
+
+        $accountInput = trim($rawAccount) !== '' ? trim($rawAccount) : $this->generateSipFromName($cleanName);
+        if (str_contains($accountInput, '@')) {
+            $parts = explode('@', $accountInput, 2);
+            $localPart = preg_replace('/[^a-zA-Z0-9._\-]/', '', str_replace(' ', '_', $parts[0]));
+            $email = strtolower($localPart) . '@' . trim($parts[1]);
+        } else {
+            $localPart = preg_replace('/[^a-zA-Z0-9._\-]/', '', str_replace(' ', '.', $accountInput));
+            $email = strtolower($localPart) . '@ts.internal';
+        }
+
+        if (empty($email) || strlen($email) < 3) {
+            return null;
+        }
+
+        $cleanLayanan = trim($layanan);
+        $upperLay = strtoupper($cleanLayanan);
+        if (str_contains($upperLay, 'DESK CONTROL')) {
+            $role = 'DC';
+        } elseif (str_contains($upperLay, 'TECHNICAL SUPPORT')) {
+            $role = 'TS';
+        } else {
+            $role = 'Agent';
+        }
+
+        return [
+            'name'        => $cleanName,
+            'gender'      => trim($gender),
+            'jabatan'     => $cleanLayanan,
+            'account'     => $localPart,
+            'email'       => $email,
+            'role'        => $role,
+            'join_date'   => $this->ruleService->parseJoinDate($rawJoinDate),
+            'finger_id'   => trim($fingerId) ?: null,
+            'team_leader' => trim($teamLeader) ?: null,
+            'password'    => trim($password) !== '' ? trim($password) : '12345',
+        ];
+    }
+
+    /**
+     * Konversi huruf kolom Excel (A, B, ..., AA) ke indeks 0-based.
+     */
+    private function excelColLettersToIndex(string $letters): int
+    {
+        $col = strtoupper(preg_replace('/[^A-Z]/', '', $letters));
+        $idx = 0;
+        for ($i = 0, $len = strlen($col); $i < $len; $i++) {
+            $idx = ($idx * 26) + (ord($col[$i]) - ord('A') + 1);
+        }
+        return max(0, $idx - 1);
+    }
+
+    /**
+     * Baca seluruh sheet dari file .xlsx secara native via ZipArchive + SimpleXML
+     * tanpa bergantung pada PhpOffice\PhpSpreadsheet (untuk server tanpa ext-gd / vendor lengkap).
+     *
+     * @return array<int, array<int, array<int, mixed>>>
+     */
+    private function readXlsxSheetsNative(string $filePath): array
+    {
+        $zip = new \ZipArchive();
+        if ($zip->open($filePath) !== true) {
+            throw new \RuntimeException('File .xlsx tidak dapat dibuka sebagai arsip ZIP yang valid.');
+        }
+
+        try {
+            // 1. Baca Shared Strings
+            $sharedStrings = [];
+            $sstContent = $zip->getFromName('xl/sharedStrings.xml');
+            if ($sstContent !== false) {
+                $sstXml = @simplexml_load_string($sstContent, 'SimpleXMLElement', LIBXML_NOCDATA);
+                if ($sstXml !== false) {
+                    foreach ($sstXml->si as $si) {
+                        if (isset($si->t)) {
+                            $sharedStrings[] = (string)$si->t;
+                        } elseif (isset($si->r)) {
+                            $buf = '';
+                            foreach ($si->r as $run) {
+                                $buf .= (string)($run->t ?? '');
+                            }
+                            $sharedStrings[] = $buf;
+                        } else {
+                            $sharedStrings[] = '';
+                        }
+                    }
+                }
+            }
+
+            // 2. Peta urutan sheet dari workbook.xml + workbook.xml.rels
+            $sheetPaths = [];
+            $wbContent = $zip->getFromName('xl/workbook.xml');
+            $relsContent = $zip->getFromName('xl/_rels/workbook.xml.rels');
+            if ($wbContent !== false && $relsContent !== false) {
+                $wbXml = @simplexml_load_string($wbContent, 'SimpleXMLElement', LIBXML_NOCDATA);
+                $relsXml = @simplexml_load_string($relsContent, 'SimpleXMLElement', LIBXML_NOCDATA);
+                if ($wbXml !== false && $relsXml !== false) {
+                    $relTargets = [];
+                    foreach ($relsXml->Relationship as $rel) {
+                        $id = (string)($rel['Id'] ?? '');
+                        $target = ltrim(str_replace('\\', '/', (string)($rel['Target'] ?? '')), '/');
+                        if ($id !== '' && $target !== '') {
+                            $relTargets[$id] = str_starts_with($target, 'xl/') ? $target : ('xl/' . $target);
+                        }
+                    }
+                    if (isset($wbXml->sheets->sheet)) {
+                        foreach ($wbXml->sheets->sheet as $sheetNode) {
+                            $rAttrs = $sheetNode->attributes('http://schemas.openxmlformats.org/officeDocument/2006/relationships');
+                            $rId = (string)($rAttrs['id'] ?? '');
+                            if ($rId !== '' && isset($relTargets[$rId])) {
+                                $sheetPaths[] = $relTargets[$rId];
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (empty($sheetPaths)) {
+                for ($i = 0; $i < $zip->numFiles; $i++) {
+                    $name = $zip->getNameIndex($i);
+                    if (preg_match('#^xl/worksheets/sheet\d+\.xml$#i', $name)) {
+                        $sheetPaths[] = $name;
+                    }
+                }
+                natsort($sheetPaths);
+                $sheetPaths = array_values($sheetPaths);
+            }
+
+            // 3. Parse setiap worksheet menjadi matriks baris 0-based
+            $sheets = [];
+            foreach ($sheetPaths as $path) {
+                $wsContent = $zip->getFromName($path);
+                if ($wsContent === false) continue;
+                $wsXml = @simplexml_load_string($wsContent, 'SimpleXMLElement', LIBXML_NOCDATA);
+                if ($wsXml === false || !isset($wsXml->sheetData->row)) continue;
+
+                $rows = [];
+                $maxCol = 0;
+                foreach ($wsXml->sheetData->row as $rowNode) {
+                    $rIdx = isset($rowNode['r']) ? max(0, ((int)$rowNode['r']) - 1) : count($rows);
+                    while (count($rows) < $rIdx) {
+                        $rows[] = [];
+                    }
+
+                    $rowArr = [];
+                    $cursor = 0;
+                    foreach ($rowNode->c as $cellNode) {
+                        $ref = (string)($cellNode['r'] ?? '');
+                        if ($ref !== '' && preg_match('/^([A-Z]+)\d+$/i', $ref, $m)) {
+                            $cIdx = $this->excelColLettersToIndex($m[1]);
+                        } else {
+                            $cIdx = $cursor;
+                        }
+                        $cursor = $cIdx + 1;
+
+                        $type = (string)($cellNode['t'] ?? '');
+                        if ($type === 's') {
+                            $val = $sharedStrings[(int)$cellNode->v] ?? '';
+                        } elseif ($type === 'inlineStr') {
+                            if (isset($cellNode->is->t)) {
+                                $val = (string)$cellNode->is->t;
+                            } elseif (isset($cellNode->is->r)) {
+                                $val = '';
+                                foreach ($cellNode->is->r as $run) {
+                                    $val .= (string)($run->t ?? '');
+                                }
+                            } else {
+                                $val = '';
+                            }
+                        } elseif ($type === 'b') {
+                            $val = ((string)($cellNode->v ?? '') === '1') ? 'TRUE' : 'FALSE';
+                        } else {
+                            $val = isset($cellNode->v) ? (string)$cellNode->v : '';
+                        }
+
+                        $rowArr[$cIdx] = $val;
+                        if ($cIdx > $maxCol) $maxCol = $cIdx;
+                    }
+
+                    // Normalisasi sparse index menjadi array padat 0..lastCol
+                    if (!empty($rowArr)) {
+                        $lastKey = max(array_keys($rowArr));
+                        $dense = [];
+                        for ($k = 0; $k <= $lastKey; $k++) {
+                            $dense[] = $rowArr[$k] ?? '';
+                        }
+                        $rows[$rIdx] = $dense;
+                    } else {
+                        $rows[$rIdx] = [];
+                    }
+                }
+                if (!empty($rows)) {
+                    $sheets[] = $rows;
+                }
+            }
+
+            return $sheets;
+        } finally {
+            $zip->close();
+        }
+    }
+
+    /**
+     * Ekstrak matriks sheet Excel menggunakan PhpSpreadsheet (bila tersedia) atau parser native ZIP+XML.
+     *
+     * @return array<int, array<int, array<int, mixed>>>
+     */
+    private function extractExcelSheetMatrices(string $filePath, string $ext): array
+    {
+        if (class_exists(IOFactory::class)) {
+            $spreadsheet = IOFactory::load($filePath);
+            $sheets = [];
+            foreach ($spreadsheet->getAllSheets() as $ws) {
+                $hRow = $ws->getHighestDataRow();
+                $hColIdx = $this->excelColLettersToIndex($ws->getHighestDataColumn());
+                $rows = [];
+                for ($r = 1; $r <= $hRow; $r++) {
+                    $rowArr = [];
+                    for ($c = 0; $c <= $hColIdx; $c++) {
+                        $colLetter = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($c + 1);
+                        $cell = $ws->getCell($colLetter . $r);
+                        $rawVal = $cell->getValue();
+                        if (is_string($rawVal) && str_starts_with($rawVal, '=')) {
+                            $calc = $cell->getOldCalculatedValue();
+                            $rowArr[] = $calc !== null ? $calc : $rawVal;
+                        } else {
+                            $rowArr[] = $rawVal;
+                        }
+                    }
+                    $rows[] = $rowArr;
+                }
+                $sheets[] = $rows;
+            }
+            return $sheets;
+        }
+
+        // Fallback tanpa PhpSpreadsheet: dukung .xlsx melalui ZipArchive + SimpleXML bawaan PHP
+        $headerBytes = @file_get_contents($filePath, false, null, 0, 4);
+        $isZipArchive = $headerBytes === "PK\x03\x04";
+        if (($ext === 'xlsx' || $isZipArchive) && class_exists(\ZipArchive::class)) {
+            return $this->readXlsxSheetsNative($filePath);
+        }
+
+        if ($ext === 'xls' && !$isZipArchive) {
+            throw new \RuntimeException(
+                'Format .xls lama memerlukan package PhpSpreadsheet yang belum terpasang di server. Silakan simpan template sebagai .xlsx atau .csv lalu unggah kembali.'
+            );
+        }
+
+        throw new \RuntimeException(
+            'Parser Excel di server membutuhkan PhpSpreadsheet atau ekstensi PHP ZipArchive untuk membaca .xlsx. Silakan jalankan composer install atau unggah format .csv.'
+        );
+    }
+
+    /**
+     * Parse Excel (.xlsx, .xls) file into structured naker records.
      * Supports multi-sheet template with 'DATA CA' SIP scorecard mapping & main plotting sheet.
      */
-    private function parseExcelFile(string $filePath): array
+    private function parseExcelFile(string $filePath, string $ext = 'xlsx'): array
     {
-        $spreadsheet = IOFactory::load($filePath);
+        $sheets = $this->extractExcelSheetMatrices($filePath, $ext);
+        if (empty($sheets)) {
+            return [];
+        }
 
         // 1. Build SIP lookup map from any sheet that contains SIP & NAMA (e.g. 'DATA CA')
         $sipMap = [];
-        foreach ($spreadsheet->getAllSheets() as $ws) {
-            $hRow = $ws->getHighestDataRow();
-            $hCol = $ws->getHighestDataColumn();
+        foreach ($sheets as $rows) {
             $namaCol = null;
             $sipCol = null;
+            $scanRows = min(3, count($rows));
 
-            for ($r = 1; $r <= min(3, $hRow); $r++) {
-                for ($c = 'A'; $c <= $hCol; $c++) {
-                    $val = strtoupper(trim((string)$ws->getCell($c . $r)->getValue()));
-                    if ($val === 'NAMA' || $val === 'NAME') $namaCol = $c;
-                    if ($val === 'SIP' || $val === 'ACCOUNT' || $val === 'AKUN') $sipCol = $c;
+            for ($r = 0; $r < $scanRows; $r++) {
+                foreach ($rows[$r] as $cIdx => $rawCell) {
+                    $val = strtoupper(trim((string)$rawCell));
+                    if ($val === 'NAMA' || $val === 'NAME') $namaCol = $cIdx;
+                    if (in_array($val, ['SIP', 'ACCOUNT', 'AKUN', 'USERNAME', 'USERNAME SIP'])) $sipCol = $cIdx;
                 }
-                if ($namaCol && $sipCol) break;
+                if ($namaCol !== null && $sipCol !== null) break;
             }
 
-            if ($namaCol && $sipCol) {
-                for ($r = 2; $r <= $hRow; $r++) {
-                    $n = trim((string)$ws->getCell($namaCol . $r)->getValue());
-                    $s = trim((string)$ws->getCell($sipCol . $r)->getValue());
-                    if (!empty($n) && !empty($s)) {
+            if ($namaCol !== null && $sipCol !== null) {
+                for ($r = 1, $total = count($rows); $r < $total; $r++) {
+                    $n = trim((string)($rows[$r][$namaCol] ?? ''));
+                    $s = trim((string)($rows[$r][$sipCol] ?? ''));
+                    if ($n !== '' && $s !== '') {
                         $sipMap[strtoupper($n)] = $s;
                     }
                 }
             }
         }
 
-        // 2. Locate main plotting sheet (sheet containing NAMA and LAYANAN/JABATAN, e.g. 'SEMARANG-NOVEMBER 2026')
-        $targetSheet = null;
-        foreach ($spreadsheet->getAllSheets() as $ws) {
-            for ($r = 1; $r <= min(3, $ws->getHighestDataRow()); $r++) {
+        // 2. Locate main plotting sheet (sheet containing NAMA and LAYANAN/JABATAN)
+        $targetRows = null;
+        foreach ($sheets as $rows) {
+            $scanRows = min(3, count($rows));
+            for ($r = 0; $r < $scanRows; $r++) {
                 $headers = [];
-                for ($c = 'A'; $c <= $ws->getHighestDataColumn(); $c++) {
-                    $val = strtoupper(trim((string)$ws->getCell($c . $r)->getValue()));
-                    if ($val) $headers[$c] = $val;
+                foreach ($rows[$r] as $rawCell) {
+                    $val = strtoupper(trim((string)$rawCell));
+                    if ($val !== '') $headers[] = $val;
                 }
                 if (in_array('NAMA', $headers) && (in_array('LAYANAN', $headers) || in_array('JABATAN', $headers))) {
-                    $targetSheet = $ws;
+                    $targetRows = $rows;
                     break 2;
                 }
             }
         }
-        if (!$targetSheet) {
-            $targetSheet = $spreadsheet->getActiveSheet();
+        if ($targetRows === null) {
+            $targetRows = $sheets[0];
         }
 
-        $hRow = $targetSheet->getHighestDataRow();
-        $hCol = $targetSheet->getHighestDataColumn();
-
-        // 3. Detect column indices in the target sheet
+        // 3. Detect column indices in target sheet
         $colMap = ['nama' => null, 'jk' => null, 'layanan' => null, 'account' => null, 'password' => null, 'join_date' => null, 'finger_id' => null, 'team_leader' => null];
-        $headerRowIdx = 1;
-        for ($r = 1; $r <= min(5, $hRow); $r++) {
-            for ($c = 'A'; $c <= $hCol; $c++) {
-                $val = strtoupper(trim((string)$targetSheet->getCell($c . $r)->getValue()));
-                if ($val === 'NAMA' || $val === 'NAME') { $colMap['nama'] = $c; $headerRowIdx = $r; }
-                if (in_array($val, ['JK', 'GENDER', 'JENIS KELAMIN'])) $colMap['jk'] = $c;
-                if (in_array($val, ['LAYANAN', 'JABATAN', 'KANAL'])) $colMap['layanan'] = $c;
-                if (in_array($val, ['SIP', 'ACCOUNT', 'AKUN', 'EMAIL', 'USERNAME', 'USERNAME SIP'])) $colMap['account'] = $c;
-                if (in_array($val, ['PASSWORD', 'PASS'])) $colMap['password'] = $c;
-                if (in_array($val, ['TMT', 'TANGGAL MASUK', 'TGL MASUK', 'JOIN DATE', 'JOIN_DATE', 'MULAI KERJA', 'TANGGAL BERGABUNG'])) $colMap['join_date'] = $c;
-                if (in_array($val, ['FINGER', 'NO AKUN FINGER', 'NO FINGER', 'FINGER ID', 'ID FINGER'])) $colMap['finger_id'] = $c;
-                if (in_array($val, ['TEAM LEADER', 'TL', 'TEAM_LEADER'])) $colMap['team_leader'] = $c;
+        $headerRowIdx = 0;
+        $maxHeaderScan = min(5, count($targetRows));
+        for ($r = 0; $r < $maxHeaderScan; $r++) {
+            foreach ($targetRows[$r] as $cIdx => $rawCell) {
+                $val = strtoupper(trim((string)$rawCell));
+                if ($val === 'NAMA' || $val === 'NAME') { $colMap['nama'] = $cIdx; $headerRowIdx = $r; }
+                if (in_array($val, ['JK', 'GENDER', 'JENIS KELAMIN'])) $colMap['jk'] = $cIdx;
+                if (in_array($val, ['LAYANAN', 'JABATAN', 'KANAL'])) $colMap['layanan'] = $cIdx;
+                if (in_array($val, ['SIP', 'ACCOUNT', 'AKUN', 'EMAIL', 'USERNAME', 'USERNAME SIP'])) $colMap['account'] = $cIdx;
+                if (in_array($val, ['PASSWORD', 'PASS'])) $colMap['password'] = $cIdx;
+                if (in_array($val, ['TMT', 'TANGGAL MASUK', 'TGL MASUK', 'JOIN DATE', 'JOIN_DATE', 'MULAI KERJA', 'TANGGAL BERGABUNG'])) $colMap['join_date'] = $cIdx;
+                if (in_array($val, ['FINGER', 'NO AKUN FINGER', 'NO FINGER', 'FINGER ID', 'ID FINGER'])) $colMap['finger_id'] = $cIdx;
+                if (in_array($val, ['TEAM LEADER', 'TL', 'TEAM_LEADER'])) $colMap['team_leader'] = $cIdx;
             }
-            if ($colMap['nama']) break;
+            if ($colMap['nama'] !== null) break;
         }
 
-        // Fallbacks
-        if (!$colMap['nama']) $colMap['nama'] = 'B';
-        if (!$colMap['jk']) $colMap['jk'] = 'C';
-        if (!$colMap['layanan']) $colMap['layanan'] = 'D';
+        // Fallbacks (B, C, D -> index 1, 2, 3)
+        if ($colMap['nama'] === null) $colMap['nama'] = 1;
+        if ($colMap['jk'] === null) $colMap['jk'] = 2;
+        if ($colMap['layanan'] === null) $colMap['layanan'] = 3;
 
         $parsed = [];
-        for ($r = $headerRowIdx + 1; $r <= $hRow; $r++) {
-            $nama = trim((string)$targetSheet->getCell($colMap['nama'] . $r)->getValue());
-            if (empty($nama) || strtoupper($nama) === 'NAMA') continue;
+        for ($r = $headerRowIdx + 1, $total = count($targetRows); $r < $total; $r++) {
+            $row = $targetRows[$r];
+            $nama = trim((string)($row[$colMap['nama']] ?? ''));
+            if ($nama === '' || strtoupper($nama) === 'NAMA') continue;
 
-            $gender = $colMap['jk'] ? trim((string)$targetSheet->getCell($colMap['jk'] . $r)->getValue()) : '';
-            $layanan = $colMap['layanan'] ? trim((string)$targetSheet->getCell($colMap['layanan'] . $r)->getValue()) : '';
-            $customAccount = $colMap['account'] ? trim((string)$targetSheet->getCell($colMap['account'] . $r)->getValue()) : '';
-            $customPassword = $colMap['password'] ? trim((string)$targetSheet->getCell($colMap['password'] . $r)->getValue()) : '';
-            $rawJoinDate = $colMap['join_date'] ? $targetSheet->getCell($colMap['join_date'] . $r)->getValue() : null;
-            $joinDate = $this->ruleService->parseJoinDate($rawJoinDate);
-            $fingerId = $colMap['finger_id'] ? trim((string)($targetSheet->getCell($colMap['finger_id'] . $r)->getOldCalculatedValue() ?: $targetSheet->getCell($colMap['finger_id'] . $r)->getValue())) : '';
-            $teamLeader = $colMap['team_leader'] ? trim((string)($targetSheet->getCell($colMap['team_leader'] . $r)->getOldCalculatedValue() ?: $targetSheet->getCell($colMap['team_leader'] . $r)->getValue())) : '';
+            $gender = $colMap['jk'] !== null ? trim((string)($row[$colMap['jk']] ?? '')) : '';
+            $layanan = $colMap['layanan'] !== null ? trim((string)($row[$colMap['layanan']] ?? '')) : '';
+            $customAccount = $colMap['account'] !== null ? trim((string)($row[$colMap['account']] ?? '')) : '';
+            $customPassword = $colMap['password'] !== null ? trim((string)($row[$colMap['password']] ?? '')) : '';
+            $rawJoinDate = $colMap['join_date'] !== null ? ($row[$colMap['join_date']] ?? null) : null;
+            $fingerId = $colMap['finger_id'] !== null ? trim((string)($row[$colMap['finger_id']] ?? '')) : '';
+            $teamLeader = $colMap['team_leader'] !== null ? trim((string)($row[$colMap['team_leader']] ?? '')) : '';
 
-            $upperNama = strtoupper($nama);
-            if (!empty($customAccount)) {
-                $rawAccount = $customAccount;
-            } elseif (isset($sipMap[$upperNama])) {
-                $rawAccount = $sipMap[$upperNama];
-            } else {
-                $rawAccount = $this->generateSipFromName($nama);
+            $rawAccount = $customAccount !== ''
+                ? $customAccount
+                : ($sipMap[strtoupper($nama)] ?? '');
+
+            $normalized = $this->buildNormalizedImportRow(
+                $nama,
+                $gender,
+                $layanan,
+                $rawAccount,
+                $customPassword,
+                $rawJoinDate,
+                $fingerId,
+                $teamLeader
+            );
+            if ($normalized !== null) {
+                $parsed[] = $normalized;
             }
-
-            // Sanitize account / email
-            $cleanAccount = trim($rawAccount);
-            if (str_contains($cleanAccount, '@')) {
-                $parts = explode('@', $cleanAccount, 2);
-                $localPart = preg_replace('/[^a-zA-Z0-9._\-]/', '', str_replace(' ', '_', $parts[0]));
-                $email = strtolower($localPart) . '@' . trim($parts[1]);
-            } else {
-                $localPart = preg_replace('/[^a-zA-Z0-9._\-]/', '', str_replace(' ', '.', $cleanAccount));
-                $email = strtolower($localPart) . '@ts.internal';
-            }
-
-            if (empty($email) || strlen($email) < 3) continue;
-
-            // Role assignment rule:
-            // "untuk ts mengacu pada NON CSO - TECHNICAL SUPPORT pada row LAYANAN"
-            // "tambahkan role khusus untuk midle management desk kontrol"
-            $upperLay = strtoupper($layanan);
-            if (str_contains($upperLay, 'DESK CONTROL')) {
-                $role = 'DC';
-            } elseif (str_contains($upperLay, 'TECHNICAL SUPPORT')) {
-                $role = 'TS';
-            } else {
-                $role = 'Agent';
-            }
-
-            $parsed[] = [
-                'name'        => $nama,
-                'gender'      => $gender,
-                'jabatan'     => $layanan,
-                'account'     => $localPart,
-                'email'       => $email,
-                'role'        => $role,
-                'join_date'   => $joinDate,
-                'finger_id'   => $fingerId ?: null,
-                'team_leader' => $teamLeader ?: null,
-                'password'    => !empty($customPassword) ? $customPassword : '12345',
-            ];
         }
 
         return $parsed;
@@ -314,11 +556,11 @@ class UserController extends Controller
 
             $name = ''; $gender = ''; $jabatan = ''; $account = ''; $password = ''; $rawJoinDate = null; $fingerId = ''; $teamLeader = '';
 
-            if ($map['name'] !== -1 && $map['account'] !== -1) {
+            if ($map['name'] !== -1) {
                 $name        = trim($row[$map['name']] ?? '');
                 $gender      = $map['gender'] !== -1 ? trim($row[$map['gender']] ?? '') : '';
                 $jabatan     = $map['jabatan'] !== -1 ? trim($row[$map['jabatan']] ?? '') : '';
-                $account     = trim($row[$map['account']] ?? '');
+                $account     = $map['account'] !== -1 ? trim($row[$map['account']] ?? '') : '';
                 $password    = $map['password'] !== -1 && !empty(trim($row[$map['password']] ?? ''))
                     ? trim($row[$map['password']]) : '12345';
                 $rawJoinDate = $map['join_date'] !== -1 ? trim($row[$map['join_date']] ?? '') : null;
@@ -335,52 +577,24 @@ class UserController extends Controller
                     $name = trim($row[1] ?? $row[0] ?? '');
                     $gender = trim($row[2] ?? '');
                     $jabatan = trim($row[3] ?? '');
-                    $account = $this->generateSipFromName($name);
+                    $account = '';
                     $password = '12345';
                 }
             }
 
-            if (empty(trim($name))) continue;
-            if (empty(trim($account))) {
-                $account = $this->generateSipFromName($name);
+            $normalized = $this->buildNormalizedImportRow(
+                $name,
+                $gender,
+                $jabatan,
+                $account,
+                $password,
+                $rawJoinDate,
+                $fingerId,
+                $teamLeader
+            );
+            if ($normalized !== null) {
+                $parsedUsers[] = $normalized;
             }
-
-            // Sanitasi account: hapus spasi dan karakter yang tidak valid di local-part email
-            $accountClean = trim($account);
-            if (str_contains($accountClean, '@')) {
-                // Sudah ada domain, gunakan apa adanya tapi trim spasi
-                $parts = explode('@', $accountClean, 2);
-                $localPart = preg_replace('/[^a-zA-Z0-9._\-]/', '', str_replace(' ', '_', $parts[0]));
-                $email = strtolower($localPart) . '@' . trim($parts[1]);
-            } else {
-                // Bersihkan local part: ganti spasi dengan dot/underscore, hilangkan karakter aneh
-                $localPart = preg_replace('/[^a-zA-Z0-9._\-]/', '', str_replace(' ', '.', $accountClean));
-                $email = strtolower($localPart) . '@ts.internal';
-            }
-
-            if (empty($email) || strlen($email) < 3) continue;
-
-            $upperJab = strtoupper($jabatan);
-            if (str_contains($upperJab, 'DESK CONTROL')) {
-                $role = 'DC';
-            } elseif (str_contains($upperJab, 'TECHNICAL SUPPORT')) {
-                $role = 'TS';
-            } else {
-                $role = 'Agent';
-            }
-
-            $parsedUsers[] = [
-                'email'       => $email,
-                'account'     => $localPart,
-                'name'        => trim($name),
-                'gender'      => trim($gender),
-                'jabatan'     => trim($jabatan),
-                'role'        => $role,
-                'join_date'   => $this->ruleService->parseJoinDate($rawJoinDate),
-                'finger_id'   => $fingerId ?: null,
-                'team_leader' => $teamLeader ?: null,
-                'password'    => trim($password),
-            ];
         }
         fclose($handle);
 
@@ -402,7 +616,7 @@ class UserController extends Controller
 
         try {
             if (in_array($ext, ['xlsx', 'xls'])) {
-                $result = $this->parseExcelFile($file->getRealPath());
+                $result = $this->parseExcelFile($file->getRealPath(), $ext);
             } else {
                 $content = $file->get();
                 if ($content === false) {

@@ -186,7 +186,12 @@ class CutiRuleService
 
         if (is_numeric($raw) && (float)$raw > 20000 && (float)$raw < 90000) {
             try {
-                return Carbon::instance(ExcelDate::excelToDateTimeObject((float)$raw))->format('Y-m-d');
+                if (class_exists(ExcelDate::class)) {
+                    return Carbon::instance(ExcelDate::excelToDateTimeObject((float)$raw))->format('Y-m-d');
+                }
+                // Rumus standar serial tanggal Excel (epoch 1900; 25569 = 1970-01-01)
+                $unixSeconds = (int)round(((float)$raw - 25569) * 86400);
+                return Carbon::createFromTimestampUTC($unixSeconds)->format('Y-m-d');
             } catch (\Throwable) {
                 // fallback ke parser standar
             }

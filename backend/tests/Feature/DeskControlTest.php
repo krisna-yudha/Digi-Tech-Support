@@ -2,8 +2,11 @@
 
 namespace Tests\Feature;
 
+use App\Http\Controllers\Api\UserController;
 use App\Models\User;
+use App\Services\CutiRuleService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -111,5 +114,103 @@ class DeskControlTest extends TestCase
                 'sisa_cuti'    => 12,
             ]);
         }
+    }
+
+    public function test_preview_import_parses_xlsx_natively_and_csv_without_account_column(): void
+    {
+        $admin = User::factory()->create(['name' => 'Admin Importer']);
+        $admin->assignRole('Admin');
+
+        // 1. Buat arsip .xlsx minimal multi-sheet (DATA CA + Sheet Utama)
+        $tmpXlsx = tempnam(sys_get_temp_dir(), 'naker_test_') . '.xlsx';
+        $zip = new \ZipArchive();
+        $this->assertTrue($zip->open($tmpXlsx, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) === true);
+
+        $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+</Types>');
+        $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>');
+        $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>');
+        $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="DATA CA" sheetId="1" r:id="rId1"/>
+    <sheet name="PLOTTING" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>');
+        $strings = [
+            'NAMA', 'SIP', 'Dewi Sri Septiani', 'dewi.kurniawati',
+            'JK', 'LAYANAN', 'TMT', 'FINGER', 'TEAM LEADER',
+            'WANITA', 'NON CSO - TECHNICAL SUPPORT', '9912', 'AGUNG FAUZI BACHTIAR',
+        ];
+        $siXml = implode('', array_map(fn($s) => '<si><t>' . htmlspecialchars($s, ENT_XML1) . '</t></si>', $strings));
+        $zip->addFromString('xl/sharedStrings.xml', '<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' . count($strings) . '" uniqueCount="' . count($strings) . '">' . $siXml . '</sst>');
+        // Sheet 1: DATA CA (NAMA -> SIP)
+        $zip->addFromString('xl/worksheets/sheet1.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+  <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>
+</sheetData></worksheet>');
+        // Sheet 2: PLOTTING (NAMA, JK, LAYANAN, TMT=45292 (2024-01-01), FINGER, TEAM LEADER)
+        $zip->addFromString('xl/worksheets/sheet2.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>4</v></c><c r="C1" t="s"><v>5</v></c><c r="D1" t="s"><v>6</v></c><c r="E1" t="s"><v>7</v></c><c r="F1" t="s"><v>8</v></c></row>
+  <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>9</v></c><c r="C2" t="s"><v>10</v></c><c r="D2"><v>45292</v></c><c r="E2" t="s"><v>11</v></c><c r="F2" t="s"><v>12</v></c></row>
+</sheetData></worksheet>');
+        $zip->close();
+
+        try {
+            // Verifikasi langsung native parser ZIP+XML (tanpa PhpSpreadsheet)
+            $ctrl = app(UserController::class);
+            $refMethod = new \ReflectionMethod($ctrl, 'readXlsxSheetsNative');
+            $refMethod->setAccessible(true);
+            $nativeSheets = $refMethod->invoke($ctrl, $tmpXlsx);
+            $this->assertCount(2, $nativeSheets);
+            $this->assertEquals('dewi.kurniawati', $nativeSheets[0][1][1]);
+            $this->assertEquals('45292', $nativeSheets[1][1][3]);
+
+            // Upload melalui endpoint /api/users/import/preview
+            $xlsxUpload = new UploadedFile($tmpXlsx, 'template-naker.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
+            $res = $this->actingAs($admin, 'sanctum')->post('/api/users/import/preview', ['file' => $xlsxUpload], ['Accept' => 'application/json']);
+            $res->assertStatus(200)
+                ->assertJsonPath('total', 1)
+                ->assertJsonPath('data.0.name', 'Dewi Sri Septiani')
+                ->assertJsonPath('data.0.email', 'dewi.kurniawati@ts.internal')
+                ->assertJsonPath('data.0.role', 'TS')
+                ->assertJsonPath('data.0.join_date', '2024-01-01')
+                ->assertJsonPath('data.0.finger_id', '9912')
+                ->assertJsonPath('data.0.team_leader', 'AGUNG FAUZI BACHTIAR');
+        } finally {
+            @unlink($tmpXlsx);
+        }
+
+        // 2. CSV fallback tanpa kolom SIP/ACCOUNT harus tetap membaca TMT, FINGER, TEAM LEADER
+        $csvBody = "NAMA,JK,LAYANAN,TMT,FINGER,TEAM LEADER\r\n"
+            . "Rina Wijaya,WANITA,CSO INBOUND,2023-05-15,7788,TL BETA\r\n";
+        $csvUpload = UploadedFile::fake()->createWithContent('naker.csv', $csvBody);
+
+        $csvRes = $this->actingAs($admin, 'sanctum')->post('/api/users/import/preview', ['file' => $csvUpload], ['Accept' => 'application/json']);
+        $csvRes->assertStatus(200)
+            ->assertJsonPath('total', 1)
+            ->assertJsonPath('data.0.name', 'Rina Wijaya')
+            ->assertJsonPath('data.0.email', 'rina.wijaya@ts.internal')
+            ->assertJsonPath('data.0.role', 'Agent')
+            ->assertJsonPath('data.0.join_date', '2023-05-15')
+            ->assertJsonPath('data.0.finger_id', '7788')
+            ->assertJsonPath('data.0.team_leader', 'TL BETA');
     }
 }

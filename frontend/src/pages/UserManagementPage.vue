@@ -342,7 +342,141 @@ function triggerFileInput() {
   fileInput.value.click();
 }
 
-// Step 1: user picks a file → call /preview endpoint
+function applyPreviewResponse(data) {
+  previewData.value                = data.data;
+  previewTotal.value               = data.total;
+  previewExisting.value            = data.existing_count;
+  previewNewCount.value            = data.new_count || 0;
+  previewLayananChangedCount.value = data.layanan_changed_count || 0;
+  previewRoleChangedCount.value    = data.role_changed_count || 0;
+  previewTsCount.value             = data.ts_count || 0;
+  previewDcCount.value             = data.dc_count || 0;
+  previewAgentCount.value          = data.agent_count || 0;
+  previewSpvCount.value            = data.spv_count || 0;
+  previewPage.value          = 1;
+  previewSearch.value        = '';
+  previewFilterLayanan.value = '';
+  previewFilterRole.value    = '';
+  showPreviewModal.value     = true;
+}
+
+function shouldFallbackToClientExcelParser(file, err) {
+  const ext = (file?.name || '').split('.').pop()?.toLowerCase() || '';
+  if (ext !== 'xlsx' && ext !== 'xls') return false;
+  const serverMsg = String(err?.response?.data?.message || err?.message || '').toLowerCase();
+  return (
+    serverMsg.includes('phpspreadsheet') ||
+    serverMsg.includes('iofactory') ||
+    serverMsg.includes('ziparchive') ||
+    serverMsg.includes('composer install') ||
+    serverMsg.includes('format .xls')
+  );
+}
+
+function escapeCsvCell(val) {
+  const str = val === null || val === undefined ? '' : String(val);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+async function convertExcelFileToCsvFile(file) {
+  const XLSX = await import('xlsx');
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, { type: 'array' });
+
+  const sheetMatrices = wb.SheetNames.map((name) =>
+    XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: true, defval: '' })
+  );
+  if (!sheetMatrices.length) {
+    throw new Error('File Excel kosong.');
+  }
+
+  // 1. Peta SIP dari sheet DATA CA atau sheet manapun yang punya kolom NAMA + SIP/ACCOUNT
+  const sipMap = {};
+  for (const rows of sheetMatrices) {
+    let namaCol = -1;
+    let sipCol = -1;
+    for (let r = 0; r < Math.min(3, rows.length); r++) {
+      rows[r].forEach((cell, idx) => {
+        const up = String(cell ?? '').trim().toUpperCase();
+        if (up === 'NAMA' || up === 'NAME') namaCol = idx;
+        if (['SIP', 'ACCOUNT', 'AKUN', 'USERNAME', 'USERNAME SIP'].includes(up)) sipCol = idx;
+      });
+      if (namaCol !== -1 && sipCol !== -1) break;
+    }
+    if (namaCol !== -1 && sipCol !== -1) {
+      for (let r = 1; r < rows.length; r++) {
+        const n = String(rows[r][namaCol] ?? '').trim();
+        const s = String(rows[r][sipCol] ?? '').trim();
+        if (n && s) sipMap[n.toUpperCase()] = s;
+      }
+    }
+  }
+
+  // 2. Temukan sheet utama berisi NAMA + LAYANAN/JABATAN
+  let targetRows = null;
+  for (const rows of sheetMatrices) {
+    for (let r = 0; r < Math.min(3, rows.length); r++) {
+      const headers = rows[r].map((c) => String(c ?? '').trim().toUpperCase()).filter(Boolean);
+      if (headers.includes('NAMA') && (headers.includes('LAYANAN') || headers.includes('JABATAN') || headers.includes('KANAL'))) {
+        targetRows = rows;
+        break;
+      }
+    }
+    if (targetRows) break;
+  }
+  if (!targetRows) targetRows = sheetMatrices[0];
+
+  // 3. Temukan baris header utama agar baris judul di atas tidak ikut & normalisasi TMT/SIP
+  let headerIdx = 0;
+  let namaCol = -1;
+  let sipCol = -1;
+  let joinCol = -1;
+  for (let r = 0; r < Math.min(5, targetRows.length); r++) {
+    targetRows[r].forEach((cell, idx) => {
+      const up = String(cell ?? '').trim().toUpperCase();
+      if (up === 'NAMA' || up === 'NAME') {
+        namaCol = idx;
+        headerIdx = r;
+      }
+      if (['SIP', 'ACCOUNT', 'AKUN', 'EMAIL', 'USERNAME', 'USERNAME SIP'].includes(up)) sipCol = idx;
+      if (['TMT', 'TANGGAL MASUK', 'TGL MASUK', 'JOIN DATE', 'JOIN_DATE', 'MULAI KERJA', 'TANGGAL BERGABUNG'].includes(up)) joinCol = idx;
+    });
+    if (namaCol !== -1) break;
+  }
+
+  const sliced = targetRows.slice(headerIdx).map((row) => [...row]);
+  if (sliced.length && namaCol !== -1 && sipCol === -1 && Object.keys(sipMap).length > 0) {
+    sliced[0].push('SIP');
+    for (let r = 1; r < sliced.length; r++) {
+      const nama = String(sliced[r][namaCol] ?? '').trim().toUpperCase();
+      sliced[r].push(sipMap[nama] || '');
+    }
+  }
+
+  if (joinCol !== -1) {
+    for (let r = 1; r < sliced.length; r++) {
+      const rawVal = sliced[r][joinCol];
+      if (typeof rawVal === 'number' && rawVal > 20000 && rawVal < 90000) {
+        const dt = XLSX.SSF.parse_date_code(rawVal);
+        if (dt && dt.y && dt.m && dt.d) {
+          sliced[r][joinCol] = `${dt.y}-${String(dt.m).padStart(2, '0')}-${String(dt.d).padStart(2, '0')}`;
+        }
+      }
+    }
+  }
+
+  const csvLines = sliced
+    .filter((row) => row.some((c) => String(c ?? '').trim() !== ''))
+    .map((row) => row.map(escapeCsvCell).join(','));
+
+  const csvName = (file.name || 'import.xlsx').replace(/\.(xlsx|xls)$/i, '.csv');
+  return new File(['\uFEFF' + csvLines.join('\r\n')], csvName, { type: 'text/csv;charset=utf-8' });
+}
+
+// Step 1: user picks a file → call /preview endpoint (with SheetJS fallback if server lacks PhpSpreadsheet)
 async function onFileChange(event) {
   const file = event.target.files[0];
   if (!file) return;
@@ -353,22 +487,22 @@ async function onFileChange(event) {
     const fd = new FormData();
     fd.append('file', file);
     const { data } = await api.post('/users/import/preview', fd);
-    previewData.value                = data.data;
-    previewTotal.value               = data.total;
-    previewExisting.value            = data.existing_count;
-    previewNewCount.value            = data.new_count || 0;
-    previewLayananChangedCount.value = data.layanan_changed_count || 0;
-    previewRoleChangedCount.value    = data.role_changed_count || 0;
-    previewTsCount.value             = data.ts_count || 0;
-    previewDcCount.value             = data.dc_count || 0;
-    previewAgentCount.value          = data.agent_count || 0;
-    previewSpvCount.value            = data.spv_count || 0;
-    previewPage.value          = 1;
-    previewSearch.value        = '';
-    previewFilterLayanan.value = '';
-    previewFilterRole.value    = '';
-    showPreviewModal.value     = true;
+    applyPreviewResponse(data);
   } catch (err) {
+    if (shouldFallbackToClientExcelParser(file, err)) {
+      try {
+        const csvFile = await convertExcelFileToCsvFile(file);
+        const fallbackFd = new FormData();
+        fallbackFd.append('file', csvFile);
+        const { data } = await api.post('/users/import/preview', fallbackFd);
+        applyPreviewResponse(data);
+        return;
+      } catch (fallbackErr) {
+        const fbMsg = fallbackErr.response?.data?.message || fallbackErr.message || 'Gagal membaca file Excel/CSV.';
+        showToast('error', fbMsg);
+        return;
+      }
+    }
     const msg = err.response?.data?.message || 'Gagal membaca file Excel/CSV.';
     showToast('error', msg);
   } finally {
