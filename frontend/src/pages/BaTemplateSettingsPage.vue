@@ -10,7 +10,7 @@ const saving   = ref(false);
 const msg      = ref('');
 const error    = ref('');
 
-// State Logo
+// State Logo i
 const logoFile = ref(null);
 const logoPreview = ref(null);
 const logoUploading = ref(false);
