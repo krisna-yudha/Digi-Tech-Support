@@ -1,7 +1,9 @@
 <script setup>
 import { ref, onMounted, computed } from 'vue';
 import api from '../services/api';
+import { useAuthStore } from '../stores/auth';
 
+const auth       = useAuthStore();
 const fileInput  = ref(null);
 const uploading  = ref(false);
 const previewing = ref(false);
@@ -12,28 +14,98 @@ const loadingUsers = ref(false);
 let toastTimer   = null;
 
 // ─── Preview Modal State ───────────────────────────────
-const showPreviewModal = ref(false);
-const previewData      = ref([]);   // parsed rows from backend
-const previewTotal     = ref(0);
-const previewExisting  = ref(0);
-const previewSearch    = ref('');
-const previewPage      = ref(1);
-const PREVIEW_PER_PAGE = 10;
+const showPreviewModal           = ref(false);
+const previewData                = ref([]);   // parsed rows from backend
+const previewTotal               = ref(0);
+const previewExisting            = ref(0);
+const previewNewCount            = ref(0);
+const previewLayananChangedCount = ref(0);
+const previewRoleChangedCount    = ref(0);
+const previewTsCount             = ref(0);
+const previewDcCount             = ref(0);
+const previewAgentCount          = ref(0);
+const previewSpvCount            = ref(0);
+const previewSearch              = ref('');
+const previewFilterLayanan       = ref('');
+const previewFilterRole          = ref('');
+const previewPage                = ref(1);
+const PREVIEW_PER_PAGE           = 10;
+
+const previewAvailableLayanan = computed(() => {
+  const map = {};
+  for (const r of previewData.value) {
+    if (previewFilterRole.value && (r.role || 'Agent').trim().toLowerCase() !== previewFilterRole.value.toLowerCase()) {
+      continue;
+    }
+    const j = (r.jabatan || '').trim();
+    if (j) {
+      map[j] = (map[j] || 0) + 1;
+    }
+  }
+  const selected = previewFilterLayanan.value;
+  if (selected && !Object.prototype.hasOwnProperty.call(map, selected)) {
+    map[selected] = 0;
+  }
+  return Object.keys(map).sort().map(name => ({
+    name,
+    count: map[name]
+  }));
+});
+
+const previewAvailableRoles = computed(() => {
+  const map = {};
+  for (const r of previewData.value) {
+    const role = (r.role || 'Agent').trim();
+    map[role] = (map[role] || 0) + 1;
+  }
+  const order = ['Admin', 'SPV', 'DC', 'TS', 'Agent'];
+  const keys = [...order.filter(k => map[k]), ...Object.keys(map).filter(k => !order.includes(k)).sort()];
+  return keys.map(name => ({
+    name,
+    count: map[name] || 0,
+  }));
+});
 
 const filteredPreview = computed(() => {
-  const q = previewSearch.value.toLowerCase();
-  if (!q) return previewData.value;
-  return previewData.value.filter(r =>
-    r.name?.toLowerCase().includes(q) ||
-    r.email?.toLowerCase().includes(q) ||
-    r.jabatan?.toLowerCase().includes(q)
-  );
+  const q   = previewSearch.value.toLowerCase().trim();
+  const lay = previewFilterLayanan.value;
+  const rol = previewFilterRole.value;
+
+  return previewData.value.filter(r => {
+    if (q) {
+      const match =
+        r.name?.toLowerCase().includes(q) ||
+        r.email?.toLowerCase().includes(q) ||
+        r.account?.toLowerCase().includes(q) ||
+        r.jabatan?.toLowerCase().includes(q) ||
+        r.role?.toLowerCase().includes(q) ||
+        r.status_label?.toLowerCase().includes(q);
+      if (!match) return false;
+    }
+
+    if (lay) {
+      if ((r.jabatan || '').trim() !== lay) return false;
+    }
+
+    if (rol) {
+      if ((r.role || 'Agent').trim().toLowerCase() !== rol.toLowerCase()) return false;
+    }
+
+    return true;
+  });
 });
 const previewLastPage = computed(() => Math.ceil(filteredPreview.value.length / PREVIEW_PER_PAGE) || 1);
 const pagedPreview    = computed(() => {
   const start = (previewPage.value - 1) * PREVIEW_PER_PAGE;
   return filteredPreview.value.slice(start, start + PREVIEW_PER_PAGE);
 });
+
+function resetPreviewFilters() {
+  previewSearch.value        = '';
+  previewFilterLayanan.value = '';
+  previewFilterRole.value    = '';
+  previewPage.value          = 1;
+}
 // ──────────────────────────────────────────────────────
 
 function showToast(type, text) {
@@ -42,11 +114,167 @@ function showToast(type, text) {
   toastTimer = setTimeout(() => { toast.value = null; }, 4000);
 }
 
-const userSearch  = ref('');
-const userPage    = ref(1);
-const userPerPage = ref(10);
-const sortField   = ref('name');
-const sortDir     = ref('asc');
+const userSearch    = ref('');
+const filterLayanan = ref('');
+const filterRole    = ref('');
+const userPage      = ref(1);
+const userPerPage   = ref(10);
+const sortField     = ref('name');
+const sortDir       = ref('asc');
+
+function getUserRoleNames(user) {
+  return (user?.roles || [])
+    .map(r => (typeof r === 'string' ? r : r?.name || '').trim())
+    .filter(Boolean);
+}
+
+function getPrimaryRole(user) {
+  return getUserRoleNames(user)[0] || '';
+}
+
+function matchesSearch(u, q) {
+  if (!q) return true;
+  const nameMatch  = u.name?.toLowerCase().includes(q);
+  const emailMatch = u.email?.toLowerCase().includes(q);
+  const jabMatch   = u.jabatan?.toLowerCase().includes(q);
+  const roleMatch  = getUserRoleNames(u).some(name => name.toLowerCase().includes(q));
+  return Boolean(nameMatch || emailMatch || jabMatch || roleMatch);
+}
+
+function matchesLayanan(u, lay) {
+  if (!lay) return true;
+  const uJab = (u.jabatan || '').trim();
+  if (lay === '__EMPTY__') return uJab === '';
+  if (lay === '__GROUP_CSO__') return uJab.toUpperCase().startsWith('CSO');
+  if (lay === '__GROUP_NON_CSO__') return uJab.toUpperCase().startsWith('NON CSO');
+  return uJab.toLowerCase() === lay.toLowerCase();
+}
+
+function matchesRole(u, rol) {
+  if (!rol) return true;
+  const roleNames = getUserRoleNames(u);
+  if (rol === '__NONE__') return roleNames.length === 0;
+  return roleNames.some(name => name.toLowerCase() === rol.toLowerCase());
+}
+
+const usersMatchingSearchAndRole = computed(() => {
+  const q   = userSearch.value.toLowerCase().trim();
+  const rol = filterRole.value;
+  return users.value.filter(u => matchesSearch(u, q) && matchesRole(u, rol));
+});
+
+const usersMatchingSearchAndLayanan = computed(() => {
+  const q   = userSearch.value.toLowerCase().trim();
+  const lay = filterLayanan.value;
+  return users.value.filter(u => matchesSearch(u, q) && matchesLayanan(u, lay));
+});
+
+const availableLayanan = computed(() => {
+  const map = {};
+  for (const u of usersMatchingSearchAndRole.value) {
+    const j = (u.jabatan || '').trim();
+    if (j) {
+      map[j] = (map[j] || 0) + 1;
+    }
+  }
+  const selected = filterLayanan.value;
+  if (
+    selected &&
+    !['__EMPTY__', '__GROUP_CSO__', '__GROUP_NON_CSO__'].includes(selected) &&
+    !Object.keys(map).some(k => k.toLowerCase() === selected.toLowerCase())
+  ) {
+    map[selected] = 0;
+  }
+  return Object.keys(map).sort().map(name => ({
+    name,
+    count: map[name]
+  }));
+});
+
+const csoLayananList = computed(() => {
+  return availableLayanan.value.filter(l => l.name.toUpperCase().startsWith('CSO'));
+});
+
+const nonCsoLayananList = computed(() => {
+  return availableLayanan.value.filter(l => l.name.toUpperCase().startsWith('NON CSO'));
+});
+
+const otherLayananList = computed(() => {
+  return availableLayanan.value.filter(l => !l.name.toUpperCase().startsWith('CSO') && !l.name.toUpperCase().startsWith('NON CSO'));
+});
+
+const countAllCso = computed(() => {
+  return csoLayananList.value.reduce((acc, curr) => acc + curr.count, 0);
+});
+
+const countAllNonCso = computed(() => {
+  return nonCsoLayananList.value.reduce((acc, curr) => acc + curr.count, 0);
+});
+
+function getLayananBadgeClass(jabatan) {
+  if (!jabatan) return '';
+  const j = jabatan.toUpperCase();
+  if (j.includes('TECHNICAL SUPPORT')) return 'badge-ts';
+  if (j.startsWith('CSO')) return 'badge-cso';
+  if (j.startsWith('NON CSO')) return 'badge-non-cso';
+  return 'badge-other';
+}
+
+const countTanpaLayanan = computed(() => {
+  return usersMatchingSearchAndRole.value.filter(u => !u.jabatan || u.jabatan.trim() === '').length;
+});
+
+const availableRoles = computed(() => {
+  const map = {};
+  let noRoleCount = 0;
+  for (const u of usersMatchingSearchAndLayanan.value) {
+    const names = getUserRoleNames(u);
+    if (!names.length) {
+      noRoleCount++;
+    } else {
+      for (const name of names) {
+        map[name] = (map[name] || 0) + 1;
+      }
+    }
+  }
+  const baseRoles = ['Admin', 'SPV', 'DC', 'TS', 'Agent'];
+  const extraRoles = Object.keys(map)
+    .filter(name => !baseRoles.some(b => b.toLowerCase() === name.toLowerCase()))
+    .sort();
+
+  const items = [...baseRoles, ...extraRoles].map(r => {
+    const matchedKey = Object.keys(map).find(k => k.toLowerCase() === r.toLowerCase());
+    return {
+      value: r,
+      name: r,
+      count: matchedKey ? map[matchedKey] : 0,
+    };
+  });
+
+  if (noRoleCount > 0 || filterRole.value === '__NONE__') {
+    items.push({
+      value: '__NONE__',
+      name: 'Tanpa Role',
+      count: noRoleCount,
+    });
+  }
+
+  return items;
+});
+
+function setRoleFilter(roleValue) {
+  filterRole.value = filterRole.value === roleValue ? '' : roleValue;
+  userPage.value = 1;
+}
+
+const hasActiveFilters = computed(() => Boolean(userSearch.value.trim() || filterLayanan.value || filterRole.value));
+
+function resetFilters() {
+  userSearch.value = '';
+  filterLayanan.value = '';
+  filterRole.value = '';
+  userPage.value = 1;
+}
 
 function sortUsers(field) {
   if (sortField.value === field) sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc';
@@ -59,15 +287,27 @@ function sortIcon(field) {
 }
 
 const filteredUsers = computed(() => {
-  const q = userSearch.value.toLowerCase();
+  const q   = userSearch.value.toLowerCase().trim();
+  const lay = filterLayanan.value;
+  const rol = filterRole.value;
+
   let list = users.value.filter(u =>
-    !q || u.name?.toLowerCase().includes(q) ||
-    u.email?.toLowerCase().includes(q) ||
-    u.jabatan?.toLowerCase().includes(q)
+    matchesSearch(u, q) && matchesLayanan(u, lay) && matchesRole(u, rol)
   );
+
   list = [...list].sort((a, b) => {
-    const va = String(a[sortField.value] || '').toLowerCase();
-    const vb = String(b[sortField.value] || '').toLowerCase();
+    let va = '';
+    let vb = '';
+    if (sortField.value === 'role') {
+      va = getUserRoleNames(a).join(',').toLowerCase();
+      vb = getUserRoleNames(b).join(',').toLowerCase();
+    } else if (sortField.value === 'email') {
+      va = displayAccount(a.email).toLowerCase();
+      vb = displayAccount(b.email).toLowerCase();
+    } else {
+      va = String(a[sortField.value] || '').toLowerCase();
+      vb = String(b[sortField.value] || '').toLowerCase();
+    }
     return sortDir.value === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va);
   });
   return list;
@@ -113,14 +353,23 @@ async function onFileChange(event) {
     const fd = new FormData();
     fd.append('file', file);
     const { data } = await api.post('/users/import/preview', fd);
-    previewData.value    = data.data;
-    previewTotal.value   = data.total;
-    previewExisting.value= data.existing_count;
-    previewPage.value    = 1;
-    previewSearch.value  = '';
-    showPreviewModal.value = true;
+    previewData.value                = data.data;
+    previewTotal.value               = data.total;
+    previewExisting.value            = data.existing_count;
+    previewNewCount.value            = data.new_count || 0;
+    previewLayananChangedCount.value = data.layanan_changed_count || 0;
+    previewRoleChangedCount.value    = data.role_changed_count || 0;
+    previewTsCount.value             = data.ts_count || 0;
+    previewDcCount.value             = data.dc_count || 0;
+    previewAgentCount.value          = data.agent_count || 0;
+    previewSpvCount.value            = data.spv_count || 0;
+    previewPage.value          = 1;
+    previewSearch.value        = '';
+    previewFilterLayanan.value = '';
+    previewFilterRole.value    = '';
+    showPreviewModal.value     = true;
   } catch (err) {
-    const msg = err.response?.data?.message || 'Gagal membaca CSV.';
+    const msg = err.response?.data?.message || 'Gagal membaca file Excel/CSV.';
     showToast('error', msg);
   } finally {
     previewing.value = false;
@@ -165,7 +414,7 @@ async function confirmImport() {
   uploading.value = false;
 
   if (failed === 0) {
-    showToast('success', `Berhasil mengimport ${done} dari ${total} data agent.`);
+    showToast('success', `Berhasil mengimport ${done} dari ${total} data naker (DC, TS, & Agent) beserta sinkronisasi kuota cuti sesuai rules aktif.`);
   } else if (done > 0) {
     showToast('error', `${done} berhasil, ${failed} gagal. ${errors[0] || ''}`);
   } else {
@@ -234,21 +483,70 @@ async function deleteUser(user) {
       <div v-if="showPreviewModal" class="modal-overlay" @click.self="showPreviewModal = false">
         <div class="modal-box">
           <!-- Header -->
-          <div style="display:flex; justify-content:space-between; align-items:center; padding: 20px 24px; border-bottom: 1px solid #e2e8f0;">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; padding: 20px 24px; border-bottom: 1px solid #e2e8f0;">
             <div>
-              <h3 style="margin:0; font-size:1.1rem; font-weight:800; color:#0f172a;">📋 Preview Data Import</h3>
-              <p style="margin:4px 0 0; font-size:0.85rem; color:#64748b;">
-                {{ previewTotal }} data ditemukan
-                <span v-if="previewExisting > 0" style="margin-left:6px; color:#f59e0b; font-weight:700;">· {{ previewExisting }} sudah terdaftar (akan ditimpa)</span>
-              </p>
+              <h3 style="margin:0; font-size:1.15rem; font-weight:800; color:#0f172a; display:flex; align-items:center; gap:8px;">
+                <span>📋</span> Preview & Mitigasi Data Plotingan Naker
+              </h3>
+              <div style="margin:8px 0 0; display:flex; flex-wrap:wrap; gap:6px; font-size:0.8rem;">
+                <span style="background:#f1f5f9; color:#334155; padding:2px 8px; border-radius:6px; font-weight:700;">Total: {{ previewTotal }}</span>
+                <span v-if="previewNewCount > 0" style="background:#dcfce7; color:#166534; padding:2px 8px; border-radius:6px; font-weight:700;">+{{ previewNewCount }} Baru</span>
+                <span v-if="previewLayananChangedCount > 0" style="background:#e0f2fe; color:#0369a1; padding:2px 8px; border-radius:6px; font-weight:700;">🔀 {{ previewLayananChangedCount }} Pindah Layanan</span>
+                <span v-if="previewRoleChangedCount > 0" style="background:#fef3c7; color:#92400e; padding:2px 8px; border-radius:6px; font-weight:700;">⚡ {{ previewRoleChangedCount }} Assesment Role</span>
+                <span v-if="previewSpvCount > 0" style="background:#f3e8ff; color:#6b21a8; padding:2px 8px; border-radius:6px; font-weight:700;">🛡️ {{ previewSpvCount }} SPV (Tetap)</span>
+                <span style="background:#e0e7ff; color:#3730a3; padding:2px 8px; border-radius:6px; font-weight:700;"><span v-if="previewDcCount > 0">{{ previewDcCount }} DC · </span>{{ previewTsCount }} TS · {{ previewAgentCount }} Agent</span>
+              </div>
             </div>
             <button @click="showPreviewModal = false" style="background:none; border:none; cursor:pointer; font-size:1.4rem; color:#94a3b8; line-height:1;">&times;</button>
           </div>
 
-          <!-- Search -->
-          <div style="padding: 14px 24px; border-bottom: 1px solid #f1f5f9;">
-            <input v-model="previewSearch" @input="previewPage=1" type="text" placeholder="Cari nama, account, jabatan..."
-              style="width:100%; padding:8px 12px; border:1px solid #e2e8f0; border-radius:8px; font-size:0.85rem; outline:none; box-sizing:border-box;">
+          <!-- Data Integrity Banner -->
+          <div style="margin: 12px 24px 6px; padding: 10px 14px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; display: flex; align-items: flex-start; gap: 10px;">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#16a34a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0; margin-top:2px;"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <div style="font-size: 0.8rem; color: #166534; line-height: 1.45;">
+              <strong>Mitigasi Data Aktif:</strong> Profil dicocokkan otomatis berdasarkan identitas naker (Nama & SIP). Semua riwayat laporan gangguan, bukti lampiran, dan catatan operasional naker lama tetap tersimpan utuh dan tidak akan hilang saat naker pindah layanan atau assesment role.
+            </div>
+          </div>
+
+          <!-- Search & Filter Layanan / Role in Modal -->
+          <div class="modal-filter-bar">
+            <div class="modal-search-wrap">
+              <svg class="modal-search-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input v-model="previewSearch" @input="previewPage=1" type="text" placeholder="Cari nama, account, layanan, role, status..."
+                class="modal-search-input">
+              <button v-if="previewSearch" @click="previewSearch=''; previewPage=1" class="search-clear-btn" style="right:8px;" title="Hapus pencarian">&times;</button>
+            </div>
+
+            <div class="modal-filter-controls">
+              <div class="filter-pill-wrap">
+                <span class="filter-pill-label">Role</span>
+                <select v-model="previewFilterRole" @change="previewPage=1" class="filter-pill-select" style="max-width: 150px;">
+                  <option value="">Semua ({{ previewTotal }})</option>
+                  <option v-for="r in previewAvailableRoles" :key="r.name" :value="r.name">
+                    {{ r.name }} ({{ r.count }})
+                  </option>
+                </select>
+              </div>
+
+              <div class="filter-pill-wrap">
+                <span class="filter-pill-label">Layanan</span>
+                <select v-model="previewFilterLayanan" @change="previewPage=1" class="filter-pill-select" style="max-width: 230px;">
+                  <option value="">Semua Layanan ({{ previewFilterRole ? filteredPreview.length : previewTotal }})</option>
+                  <option v-for="l in previewAvailableLayanan" :key="l.name" :value="l.name">
+                    {{ l.name }} ({{ l.count }})
+                  </option>
+                </select>
+              </div>
+
+              <button
+                v-if="previewSearch || previewFilterLayanan || previewFilterRole"
+                @click="resetPreviewFilters"
+                class="btn-reset-filter"
+                title="Reset filter preview"
+              >
+                Reset
+              </button>
+            </div>
           </div>
 
           <!-- Table -->
@@ -257,29 +555,51 @@ async function deleteUser(user) {
               <thead style="position:sticky; top:0; background:#f8fafc; z-index:1;">
                 <tr>
                   <th class="pth">#</th>
-                  <th class="pth">Nama</th>
+                  <th class="pth">Nama Naker</th>
                   <th class="pth">JK</th>
-                  <th class="pth">Jabatan</th>
-                  <th class="pth">Account</th>
-                  <th class="pth">Status</th>
+                  <th class="pth">Layanan Baru</th>
+                  <th class="pth">Account / SIP</th>
+                  <th class="pth">Role Baru</th>
+                  <th class="pth">Status Mutasi & Mitigasi</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-if="filteredPreview.length === 0">
-                  <td colspan="6" style="padding:20px; text-align:center; color:#94a3b8;">Tidak ada data.</td>
+                  <td colspan="7" style="padding:24px; text-align:center; color:#94a3b8;">
+                    Tidak ada data yang cocok.
+                    <button v-if="previewSearch || previewFilterLayanan || previewFilterRole" @click="resetPreviewFilters" class="btn-inline-reset">Reset Filter</button>
+                  </td>
                 </tr>
                 <tr v-for="(row, i) in pagedPreview" :key="i"
-                    :style="{ borderBottom: '1px solid #f1f5f9', background: row.exists ? '#fffbeb' : 'white' }">
-                  <td style="padding:8px 12px; color:#94a3b8;">{{ (previewPage-1)*10 + i + 1 }}</td>
+                    :style="{ borderBottom: '1px solid #f1f5f9', background: row.is_spv ? '#faf5ff' : row.is_role_changed ? '#fffbeb' : row.is_layanan_changed ? '#f0f9ff' : 'white' }">
+                  <td style="padding:9px 12px; color:#94a3b8;">{{ (previewPage-1)*PREVIEW_PER_PAGE + i + 1 }}</td>
                   <td style="padding:8px 12px; font-weight:600; color:#0f172a;">{{ row.name }}</td>
                   <td style="padding:8px 12px; color:#64748b;">{{ row.gender || '-' }}</td>
-                  <td style="padding:8px 12px; color:#64748b;">{{ row.jabatan || '-' }}</td>
+                  <td style="padding:8px 12px; color:#475569; font-size:0.83rem;">{{ row.jabatan || '-' }}</td>
                   <td style="padding:8px 12px;">
-                    <code style="background:#f1f5f9; padding:2px 7px; border-radius:5px;">{{ displayAccount(row.email) }}</code>
+                    <code style="background:#f1f5f9; padding:2px 7px; border-radius:5px; font-weight:600; color:#2563eb;">{{ displayAccount(row.email) }}</code>
                   </td>
                   <td style="padding:8px 12px;">
-                    <span v-if="row.exists" style="background:#fef3c7; color:#92400e; border-radius:99px; padding:2px 10px; font-size:0.78rem; font-weight:700;">Timpa</span>
-                    <span v-else style="background:#d1fae5; color:#065f46; border-radius:99px; padding:2px 10px; font-size:0.78rem; font-weight:700;">Baru</span>
+                    <span class="role-chip" :class="(row.role || 'agent').toLowerCase()">
+                      {{ row.role || 'Agent' }}
+                    </span>
+                  </td>
+                  <td style="padding:8px 12px;">
+                    <span v-if="row.status === 'spv_tetap'" style="background:#f3e8ff; color:#6b21a8; border:1px solid #d8b4fe; border-radius:99px; padding:3px 10px; font-size:0.75rem; font-weight:700; display:inline-flex; align-items:center; gap:4px;">🛡️ SPV (Tetap)</span>
+                    <div v-else-if="row.status === 'role_and_layanan_changed'" style="display:flex; flex-direction:column; gap:2px;">
+                      <span style="background:#fef3c7; color:#92400e; border:1px solid #fde68a; border-radius:99px; padding:2px 8px; font-size:0.75rem; font-weight:700; width:fit-content;">🔄 Assesment & Pindah</span>
+                      <span style="font-size:0.72rem; color:#b45309;">{{ row.prev_jabatan }} ({{ row.prev_role }}) → {{ row.jabatan }} ({{ row.role }})</span>
+                    </div>
+                    <div v-else-if="row.status === 'role_changed'" style="display:flex; flex-direction:column; gap:2px;">
+                      <span style="background:#e0e7ff; color:#3730a3; border:1px solid #c7d2fe; border-radius:99px; padding:2px 8px; font-size:0.75rem; font-weight:700; width:fit-content;">⚡ Assesment ({{ row.prev_role }} → {{ row.role }})</span>
+                      <span style="font-size:0.72rem; color:#4338ca;">Riwayat tiket lama tetap tersimpan</span>
+                    </div>
+                    <div v-else-if="row.status === 'layanan_changed'" style="display:flex; flex-direction:column; gap:2px;">
+                      <span style="background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd; border-radius:99px; padding:2px 8px; font-size:0.75rem; font-weight:700; width:fit-content;">🔀 Pindah Layanan</span>
+                      <span style="font-size:0.72rem; color:#0284c7;">{{ row.prev_jabatan }} → {{ row.jabatan }}</span>
+                    </div>
+                    <span v-else-if="row.status === 'tetap'" style="background:#f1f5f9; color:#475569; border:1px solid #e2e8f0; border-radius:99px; padding:3px 10px; font-size:0.75rem; font-weight:700;">✓ Tetap</span>
+                    <span v-else style="background:#d1fae5; color:#065f46; border:1px solid #a7f3d0; border-radius:99px; padding:3px 10px; font-size:0.75rem; font-weight:700;">+ Baru</span>
                   </td>
                 </tr>
               </tbody>
@@ -309,15 +629,15 @@ async function deleteUser(user) {
 
   <section class="section-card card">
     <div class="section-header-wrap">
-      <div class="desktop-sub-header">
-        <h2 class="page-title" style="margin:0 0 4px; font-size:1.35rem;">User Management</h2>
-        <p style="color: var(--muted); margin:0; font-size:0.85rem;">Kelola user dan role (Admin, TS, Agent).</p>
+      <div class="header-left">
+        <h2 class="page-title">User Management</h2>
+        <p class="page-subtitle">Kelola user dan role (Admin, SPV, DC, TS, Agent).</p>
       </div>
-      <div class="sub-header-action">
-        <input type="file" ref="fileInput" @change="onFileChange" accept=".csv,.txt" style="display: none;" />
-        <button class="btn-primary" @click="triggerFileInput" :disabled="uploading || previewing" style="width:100%; display:flex; align-items:center; justify-content:center; gap:8px;">
+      <div class="header-right">
+        <input type="file" ref="fileInput" @change="onFileChange" accept=".xlsx,.xls,.csv,.txt" style="display: none;" />
+        <button class="btn-import-header" @click="triggerFileInput" :disabled="uploading || previewing">
           <svg v-if="!uploading && !previewing" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-          {{ uploading ? 'Mengimport...' : previewing ? 'Membaca CSV...' : 'Import Data Naker (CSV)' }}
+          <span>{{ uploading ? 'Mengimport...' : previewing ? 'Membaca File...' : 'Import Data Naker (Excel / CSV)' }}</span>
         </button>
       </div>
     </div>
@@ -338,74 +658,211 @@ async function deleteUser(user) {
 
     <!-- Toolbar -->
     <div class="user-toolbar-wrap">
-      <div class="user-search-box">
-        <input v-model="userSearch" @input="userPage=1" type="text" placeholder="Cari nama, jabatan, akun..." class="user-search-input">
-        <span class="user-search-icon">🔍</span>
+      <!-- Row 1: Search, Layanan Dropdown, Counter & Per-Page -->
+      <div class="user-toolbar-top">
+        <!-- Search Box -->
+        <div class="user-search-box">
+          <svg class="user-search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input v-model="userSearch" @input="userPage=1" type="text" placeholder="Cari nama, layanan, akun, atau role..." class="user-search-input">
+          <button v-if="userSearch" @click="userSearch=''; userPage=1" class="search-clear-btn" title="Hapus pencarian">&times;</button>
+        </div>
+
+        <!-- Filter Layanan -->
+        <div class="filter-pill-wrap layanan-filter-wrap">
+          <span class="filter-pill-label">Layanan</span>
+          <select v-model="filterLayanan" @change="userPage=1" class="filter-pill-select">
+            <option value="">Semua Layanan ({{ usersMatchingSearchAndRole.length }})</option>
+
+            <optgroup label="── GRUP KATEGORI ──" v-if="countAllCso > 0 || countAllNonCso > 0">
+              <option value="__GROUP_CSO__">Semua Kanal CSO ({{ countAllCso }})</option>
+              <option value="__GROUP_NON_CSO__">Semua Non-CSO ({{ countAllNonCso }})</option>
+            </optgroup>
+
+            <optgroup label="── KANAL CSO ──" v-if="csoLayananList.length">
+              <option v-for="l in csoLayananList" :key="l.name" :value="l.name">
+                {{ l.name }} ({{ l.count }})
+              </option>
+            </optgroup>
+
+            <optgroup label="── NON CSO & MANAJEMEN ──" v-if="nonCsoLayananList.length">
+              <option v-for="l in nonCsoLayananList" :key="l.name" :value="l.name">
+                {{ l.name }} ({{ l.count }})
+              </option>
+            </optgroup>
+
+            <optgroup label="── FASILITAS & OPERASIONAL ──" v-if="otherLayananList.length">
+              <option v-for="l in otherLayananList" :key="l.name" :value="l.name">
+                {{ l.name }} ({{ l.count }})
+              </option>
+            </optgroup>
+
+            <optgroup label="── LAINNYA ──" v-if="countTanpaLayanan > 0 || filterLayanan === '__EMPTY__'">
+              <option value="__EMPTY__">Tanpa Layanan ({{ countTanpaLayanan }})</option>
+            </optgroup>
+          </select>
+        </div>
+
+        <!-- Counter & Perpage Select -->
+        <div class="user-toolbar-sub">
+          <span class="user-count-badge">
+            Total: <strong>{{ filteredUsers.length }}</strong><span v-if="filteredUsers.length !== users.length" class="user-count-muted"> / {{ users.length }}</span> user
+          </span>
+          <select v-model="userPerPage" @change="userPage=1" class="user-perpage-select">
+            <option :value="10">10 / hal</option>
+            <option :value="25">25 / hal</option>
+            <option :value="50">50 / hal</option>
+            <option :value="100">100 / hal</option>
+          </select>
+        </div>
       </div>
-      <div class="user-toolbar-sub">
-        <span class="user-count-badge">Total: <strong>{{ filteredUsers.length }}</strong> user</span>
-        <select v-model="userPerPage" @change="userPage=1" class="user-perpage-select">
-          <option :value="10">10 / hal</option>
-          <option :value="25">25 / hal</option>
-          <option :value="50">50 / hal</option>
-        </select>
+
+      <!-- Row 2: Dedicated Role Filter Bar (1-Click Pills) -->
+      <div class="user-role-filter-bar">
+        <span class="role-filter-heading">Filter Role</span>
+        <div class="role-pills-scroller" role="group" aria-label="Filter berdasarkan role">
+          <button
+            type="button"
+            class="role-filter-pill"
+            :class="{ active: filterRole === '' }"
+            @click="filterRole = ''; userPage = 1"
+          >
+            <span>Semua</span>
+            <span class="role-pill-count">{{ usersMatchingSearchAndLayanan.length }}</span>
+          </button>
+
+          <button
+            v-for="r in availableRoles"
+            :key="r.value"
+            type="button"
+            class="role-filter-pill"
+            :class="[
+              'pill-' + r.value.toLowerCase().replace(/[^a-z0-9]/g, ''),
+              { active: filterRole === r.value }
+            ]"
+            @click="setRoleFilter(r.value)"
+          >
+            <span class="role-pill-dot"></span>
+            <span>{{ r.name }}</span>
+            <span class="role-pill-count">{{ r.count }}</span>
+          </button>
+        </div>
+
+        <button
+          v-if="hasActiveFilters"
+          type="button"
+          @click="resetFilters"
+          class="btn-reset-filter"
+          title="Reset semua filter"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+          <span>Reset Filter</span>
+        </button>
       </div>
     </div>
 
     <!-- Desktop Table View (>= 769px) -->
-    <div class="desktop-user-table table-scroll-container elegant-scroll">
-      <table style="width: 100%; border-collapse: collapse; white-space: nowrap;">
-        <thead>
-        <tr style="background:#f8fafc;">
-          <th class="uth" style="cursor:pointer;user-select:none;" @click="sortUsers('name')">Nama <span style="opacity:.5;font-size:.8rem;">{{ sortIcon('name') }}</span></th>
-          <th class="uth" style="cursor:pointer;user-select:none;" @click="sortUsers('gender')">JK <span style="opacity:.5;font-size:.8rem;">{{ sortIcon('gender') }}</span></th>
-          <th class="uth" style="cursor:pointer;user-select:none;" @click="sortUsers('jabatan')">Jabatan <span style="opacity:.5;font-size:.8rem;">{{ sortIcon('jabatan') }}</span></th>
-          <th class="uth">Account</th>
-          <th class="uth">Role</th>
-          <th class="uth">Aksi</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-if="loadingUsers">
-          <td colspan="6" style="padding: 24px; text-align: center; color: var(--muted);">Memuat data user...</td>
-        </tr>
-        <tr v-else-if="pagedUsers.length === 0">
-          <td colspan="6" style="padding: 24px; text-align: center; color: var(--muted);">Tidak ada user yang ditemukan.</td>
-        </tr>
-        <tr v-for="user in pagedUsers" :key="user.id" v-else style="border-bottom: 1px solid var(--border);">
-          <td style="padding: 10px 12px; font-weight: 600; color: #1e293b;">{{ user.name }}</td>
-          <td style="padding: 10px 12px; color: var(--muted);">{{ user.gender || '-' }}</td>
-          <td style="padding: 10px 12px; color: var(--muted);">{{ user.jabatan || '-' }}</td>
-          <td style="padding: 10px 12px;">
-            <code style="background: var(--bg-secondary, #f4f6fb); padding: 3px 8px; border-radius: 5px; font-size: 0.85em; color: #2563eb; font-weight: 600;">{{ displayAccount(user.email) }}</code>
-          </td>
-          <td style="padding: 10px 12px;">
-            <span v-for="r in user.roles" :key="r.id" class="role-chip" :class="r.name.toLowerCase()">
-              {{ r.name }}
-            </span>
-            <span v-if="!user.roles?.length" class="role-chip default">User</span>
-          </td>
-          <td style="padding: 10px 12px;">
-            <button
-              @click="deleteUser(user)"
-              :disabled="deleting === user.id"
-              class="btn-table-del"
-            >
-              {{ deleting === user.id ? '...' : 'Hapus' }}
-            </button>
-          </td>
-        </tr>
-      </tbody>
-    </table>
+    <div class="desktop-user-table table-frame">
+      <div class="table-scroll-container elegant-scroll">
+        <table class="user-table">
+          <thead>
+            <tr>
+              <th class="uth uth-num">#</th>
+              <th class="uth uth-sortable" @click="sortUsers('name')">
+                <span>Nama</span>
+                <span class="sort-indicator" :class="{ active: sortField === 'name' }">{{ sortIcon('name') }}</span>
+              </th>
+              <th class="uth uth-sortable uth-center" @click="sortUsers('gender')">
+                <span>JK</span>
+                <span class="sort-indicator" :class="{ active: sortField === 'gender' }">{{ sortIcon('gender') }}</span>
+              </th>
+              <th class="uth uth-sortable" @click="sortUsers('jabatan')">
+                <span>Layanan</span>
+                <span class="sort-indicator" :class="{ active: sortField === 'jabatan' }">{{ sortIcon('jabatan') }}</span>
+              </th>
+              <th class="uth uth-sortable" @click="sortUsers('email')">
+                <span>Account</span>
+                <span class="sort-indicator" :class="{ active: sortField === 'email' }">{{ sortIcon('email') }}</span>
+              </th>
+              <th class="uth uth-sortable uth-center" @click="sortUsers('role')">
+                <span>Role</span>
+                <span class="sort-indicator" :class="{ active: sortField === 'role' }">{{ sortIcon('role') }}</span>
+              </th>
+              <th class="uth uth-right">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="loadingUsers">
+              <td colspan="7" class="utd-empty">
+                <div class="table-empty-state">Memuat data user...</div>
+              </td>
+            </tr>
+            <tr v-else-if="pagedUsers.length === 0">
+              <td colspan="7" class="utd-empty">
+                <div class="table-empty-state">
+                  <span>Tidak ada user yang cocok dengan filter saat ini.</span>
+                  <button v-if="hasActiveFilters" @click="resetFilters" class="btn-inline-reset">Reset Filter</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-for="(user, idx) in pagedUsers" :key="user.id" v-else class="user-row">
+              <td class="utd utd-num">{{ (userPage - 1) * userPerPage + idx + 1 }}</td>
+              <td class="utd utd-name">
+                <div class="user-name-cell">
+                  <span class="user-name-text">{{ user.name }}</span>
+                  <span v-if="auth.user?.id === user.id" class="self-badge">Anda</span>
+                </div>
+                <div v-if="user.join_date" style="font-size: 0.72rem; color: #64748b; margin-top: 2px;">
+                  TMT: {{ user.join_date }}
+                </div>
+              </td>
+              <td class="utd utd-center">
+                <span v-if="user.gender" class="jk-badge" :class="user.gender.toUpperCase() === 'WANITA' || user.gender.toUpperCase() === 'PEREMPUAN' ? 'jk-f' : 'jk-m'">
+                  {{ user.gender }}
+                </span>
+                <span v-else class="muted-dash">-</span>
+              </td>
+              <td class="utd">
+                <span v-if="user.jabatan" class="layanan-badge" :class="getLayananBadgeClass(user.jabatan)" :title="user.jabatan">
+                  {{ user.jabatan }}
+                </span>
+                <span v-else class="muted-dash">-</span>
+              </td>
+              <td class="utd">
+                <code class="account-code-pill">{{ displayAccount(user.email) }}</code>
+              </td>
+              <td class="utd utd-center">
+                <span v-for="r in user.roles" :key="r.id" class="role-chip" :class="r.name.toLowerCase()">
+                  {{ r.name }}
+                </span>
+                <span v-if="!user.roles?.length" class="role-chip default">Tanpa Role</span>
+              </td>
+              <td class="utd utd-right">
+                <span v-if="auth.user?.id === user.id" class="self-protected-label" title="Tidak dapat menghapus akun yang sedang digunakan">Aktif</span>
+                <button
+                  v-else
+                  @click="deleteUser(user)"
+                  :disabled="deleting === user.id"
+                  class="btn-table-del"
+                  title="Hapus akun user ini"
+                >
+                  <svg v-if="deleting !== user.id" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+                  <span>{{ deleting === user.id ? '...' : 'Hapus' }}</span>
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- Mobile Native User Cards (< 769px) -->
     <div class="mobile-user-list">
-      <div v-if="loadingUsers" style="padding: 32px 16px; text-align: center; color: var(--muted);">
+      <div v-if="loadingUsers" class="mob-empty-box">
         Memuat data user...
       </div>
-      <div v-else-if="pagedUsers.length === 0" style="padding: 32px 16px; text-align: center; color: var(--muted);">
-        Tidak ada user yang ditemukan.
+      <div v-else-if="pagedUsers.length === 0" class="mob-empty-box">
+        <p style="margin-bottom: 10px;">Tidak ada user yang ditemukan.</p>
+        <button v-if="hasActiveFilters" @click="resetFilters" class="btn-inline-reset">Reset Filter</button>
       </div>
       <div
         v-for="user in pagedUsers"
@@ -413,13 +870,17 @@ async function deleteUser(user) {
         class="mob-user-card"
         v-else
       >
-        <div class="mob-user-avatar">
+        <div class="mob-user-avatar" :class="'avatar-' + (getPrimaryRole(user) || 'default').toLowerCase()">
           {{ user.name ? user.name.charAt(0).toUpperCase() : 'U' }}
         </div>
         <div class="mob-user-content">
           <div class="mob-user-header">
-            <h4 class="mob-user-name">{{ user.name }}</h4>
+            <h4 class="mob-user-name">
+              {{ user.name }}
+              <span v-if="auth.user?.id === user.id" class="self-badge">Anda</span>
+            </h4>
             <button
+              v-if="auth.user?.id !== user.id"
               @click="deleteUser(user)"
               :disabled="deleting === user.id"
               class="mob-icon-del"
@@ -431,15 +892,15 @@ async function deleteUser(user) {
           
           <div class="mob-user-meta-row">
             <span class="mob-meta-account">{{ displayAccount(user.email) }}</span>
-            <span v-if="user.jabatan" class="mob-meta-tag">{{ user.jabatan }}</span>
-            <span v-if="user.gender" class="mob-meta-gender">{{ user.gender }}</span>
+            <span v-if="user.jabatan" class="layanan-badge" :class="getLayananBadgeClass(user.jabatan)">{{ user.jabatan }}</span>
+            <span v-if="user.gender" class="jk-badge" :class="user.gender.toUpperCase() === 'WANITA' || user.gender.toUpperCase() === 'PEREMPUAN' ? 'jk-f' : 'jk-m'">{{ user.gender }}</span>
           </div>
 
           <div class="mob-user-roles">
             <span v-for="r in user.roles" :key="r.id" class="role-chip" :class="r.name.toLowerCase()">
               {{ r.name }}
             </span>
-            <span v-if="!user.roles?.length" class="role-chip default">User</span>
+            <span v-if="!user.roles?.length" class="role-chip default">Tanpa Role</span>
           </div>
         </div>
       </div>
@@ -483,27 +944,611 @@ async function deleteUser(user) {
 </template>
 
 <style scoped>
+/* ─── Card Container ─── */
+.section-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 16px;
+  padding: 24px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+}
+
+/* ─── Header & Import Button ─── */
+.section-header-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid #f1f5f9;
+  flex-wrap: wrap;
+}
+.header-left {
+  flex: 1;
+  min-width: 220px;
+}
+.page-title {
+  margin: 0 0 4px;
+  font-size: 1.32rem;
+  font-weight: 800;
+  color: #0f172a;
+  letter-spacing: -0.01em;
+}
+.page-subtitle {
+  color: #64748b;
+  margin: 0;
+  font-size: 0.85rem;
+}
+.header-right {
+  display: flex;
+  align-items: center;
+}
+.btn-import-header {
+  background: linear-gradient(135deg, #2563eb, #1d4ed8);
+  color: #fff;
+  border: none;
+  border-radius: 10px;
+  padding: 10px 18px;
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  box-shadow: 0 4px 10px rgba(37, 99, 235, 0.22);
+  transition: all 0.2s ease;
+  white-space: nowrap;
+}
+.btn-import-header:hover:not(:disabled) {
+  background: linear-gradient(135deg, #1d4ed8, #1e40af);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 14px rgba(37, 99, 235, 0.3);
+}
+.btn-import-header:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+/* ─── Two-Row Structured Filter Toolbar ─── */
+.user-toolbar-wrap {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.user-toolbar-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.user-search-box {
+  position: relative;
+  flex: 1 1 260px;
+  min-width: 220px;
+}
+.user-search-input {
+  width: 100%;
+  height: 38px;
+  margin: 0;
+  padding: 0 32px 0 36px;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 8px;
+  font-size: 0.86rem;
+  outline: none;
+  background: #ffffff;
+  color: #1e293b;
+  box-sizing: border-box;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.user-search-input:focus {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
+}
+.user-search-icon {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: #94a3b8;
+  pointer-events: none;
+}
+.search-clear-btn {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: none;
+  font-size: 1.15rem;
+  color: #94a3b8;
+  cursor: pointer;
+  line-height: 1;
+  padding: 2px 6px;
+}
+.search-clear-btn:hover {
+  color: #475569;
+}
+.filter-pill-wrap {
+  display: inline-flex;
+  align-items: center;
+  background: #ffffff;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 8px;
+  overflow: hidden;
+  height: 38px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.layanan-filter-wrap {
+  flex: 0 1 290px;
+  max-width: 100%;
+}
+.filter-pill-wrap:focus-within {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
+}
+.filter-pill-label {
+  padding: 0 11px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #64748b;
+  background: #f1f5f9;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  border-right: 1px solid #e2e8f0;
+  letter-spacing: 0.02em;
+  user-select: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.filter-pill-select {
+  width: auto;
+  min-width: 120px;
+  max-width: 240px;
+  flex: 1;
+  margin: 0;
+  padding: 0 10px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  font-size: 0.84rem;
+  color: #1e293b;
+  font-weight: 500;
+  height: 100%;
+  outline: none;
+  cursor: pointer;
+  box-shadow: none;
+}
+.filter-pill-select:focus {
+  box-shadow: none;
+}
+.user-toolbar-sub {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.user-count-badge {
+  font-size: 0.82rem;
+  color: #64748b;
+  white-space: nowrap;
+}
+.user-count-badge strong {
+  color: #0f172a;
+}
+.user-count-muted {
+  color: #94a3b8;
+}
+.user-perpage-select {
+  width: auto;
+  height: 38px;
+  margin: 0;
+  padding: 0 10px;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 8px;
+  font-size: 0.82rem;
+  background: #ffffff;
+  cursor: pointer;
+  color: #334155;
+  font-weight: 600;
+  outline: none;
+}
+.user-perpage-select:focus {
+  border-color: #2563eb;
+}
+
+/* ─── Role Filter Bar ─── */
+.user-role-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #e2e8f0;
+  flex-wrap: wrap;
+}
+.role-filter-heading {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748b;
+  white-space: nowrap;
+}
+.role-pills-scroller {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+.role-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 31px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: #475569;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+  user-select: none;
+}
+.role-filter-pill:hover {
+  border-color: #94a3b8;
+  background: #f1f5f9;
+  color: #0f172a;
+}
+.role-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+.role-filter-pill.pill-admin .role-pill-dot { background: #ef4444; }
+.role-filter-pill.pill-spv .role-pill-dot   { background: #a855f7; }
+.role-filter-pill.pill-dc .role-pill-dot    { background: #4f46e5; }
+.role-filter-pill.pill-ts .role-pill-dot    { background: #2563eb; }
+.role-filter-pill.pill-agent .role-pill-dot { background: #10b981; }
+.role-filter-pill.pill-none .role-pill-dot  { background: #64748b; }
+
+.role-pill-count {
+  font-size: 0.71rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+}
+
+.role-filter-pill.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+}
+.role-filter-pill.active .role-pill-count {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+.role-filter-pill.pill-admin.active {
+  background: #dc2626;
+  border-color: #dc2626;
+  box-shadow: 0 2px 6px rgba(220, 38, 38, 0.24);
+}
+.role-filter-pill.pill-spv.active {
+  background: #9333ea;
+  border-color: #9333ea;
+  box-shadow: 0 2px 6px rgba(147, 51, 234, 0.24);
+}
+.role-filter-pill.pill-dc.active {
+  background: #4338ca;
+  border-color: #4338ca;
+  box-shadow: 0 2px 6px rgba(67, 56, 202, 0.24);
+}
+.role-filter-pill.pill-ts.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.24);
+}
+.role-filter-pill.pill-agent.active {
+  background: #059669;
+  border-color: #059669;
+  box-shadow: 0 2px 6px rgba(5, 150, 105, 0.24);
+}
+.role-filter-pill.active .role-pill-dot {
+  background: #ffffff;
+}
+
+.btn-reset-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 31px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #dc2626;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+  margin-left: auto;
+}
+.btn-reset-filter:hover {
+  background: #fee2e2;
+  border-color: #f87171;
+}
+.btn-inline-reset {
+  margin-left: 8px;
+  padding: 5px 12px;
+  border-radius: 7px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #2563eb;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-inline-reset:hover {
+  background: #dbeafe;
+}
+
+/* ─── Desktop Table Frame & Alignment ─── */
+.table-frame {
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #ffffff;
+}
+.table-scroll-container {
+  width: 100%;
+  overflow-x: auto;
+}
+.user-table {
+  width: 100%;
+  border-collapse: collapse;
+  white-space: nowrap;
+}
+.user-table thead tr {
+  background: #f8fafc;
+}
 .uth {
   text-align: left;
-  border-bottom: 1px solid var(--border);
-  padding: 10px;
-  font-size: 0.78rem;
+  border-bottom: 1.5px solid #e2e8f0;
+  padding: 11px 14px;
+  font-size: 0.74rem;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: #475569;
-  font-weight: 600;
-}
-.uth:hover { background: #f8fafc; }
-.pth {
-  text-align: left;
-  padding: 10px 12px;
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   color: #475569;
   font-weight: 700;
-  border-bottom: 1px solid #e2e8f0;
+  vertical-align: middle;
 }
+.uth-num {
+  width: 48px;
+  text-align: center;
+  color: #94a3b8;
+}
+.uth-center {
+  text-align: center;
+}
+.uth-right {
+  text-align: right;
+  width: 105px;
+}
+.uth-sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.uth-sortable:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+.sort-indicator {
+  display: inline-block;
+  margin-left: 4px;
+  opacity: 0.4;
+  font-size: 0.78rem;
+}
+.sort-indicator.active {
+  opacity: 1;
+  color: #2563eb;
+}
+
+.user-row {
+  transition: background 0.12s ease;
+}
+.user-row:hover td {
+  background: #f8fafc !important;
+}
+.utd {
+  padding: 11px 14px;
+  border-bottom: 1px solid #f1f5f9;
+  font-size: 0.86rem;
+  color: #1e293b;
+  vertical-align: middle;
+}
+.user-row:last-child .utd {
+  border-bottom: none;
+}
+.utd-num {
+  text-align: center;
+  color: #94a3b8;
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.utd-name {
+  font-weight: 600;
+  color: #0f172a;
+}
+.user-name-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.self-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  background: #eff6ff;
+  color: #2563eb;
+  border: 1px solid #bfdbfe;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.self-protected-label {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #64748b;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+}
+.utd-center {
+  text-align: center;
+}
+.utd-right {
+  text-align: right;
+}
+.utd-empty {
+  padding: 32px 16px;
+  text-align: center;
+  color: #64748b;
+  font-size: 0.88rem;
+}
+.table-empty-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.muted-dash {
+  color: #94a3b8;
+}
+
+.jk-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.jk-badge.jk-m {
+  background: #f0f9ff;
+  color: #0369a1;
+  border: 1px solid #bae6fd;
+}
+.jk-badge.jk-f {
+  background: #fdf2f8;
+  color: #be185d;
+  border: 1px solid #fbcfe8;
+}
+
+.account-code-pill {
+  background: #f1f5f9;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 0.81rem;
+  color: #1d4ed8;
+  font-weight: 600;
+  border: 1px solid #e2e8f0;
+}
+
+/* ─── Role & Layanan Badges ─── */
+.layanan-badge {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.layanan-badge.badge-cso {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+.layanan-badge.badge-ts {
+  background: #f0fdf4;
+  color: #15803d;
+  border: 1px solid #bbf7d0;
+}
+.layanan-badge.badge-non-cso {
+  background: #f8fafc;
+  color: #475569;
+  border: 1px solid #e2e8f0;
+}
+.layanan-badge.badge-other {
+  background: #fdf4ff;
+  color: #86198f;
+  border: 1px solid #f5d0fe;
+}
+
+.role-chip {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-right: 4px;
+}
+.role-chip:last-child {
+  margin-right: 0;
+}
+.role-chip.admin { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; }
+.role-chip.spv { background: #fdf4ff; color: #9333ea; border: 1px solid #f5d0fe; }
+.role-chip.dc { background: #e0e7ff; color: #3730a3; border: 1px solid #c7d2fe; }
+.role-chip.ts { background: #eff6ff; color: #2563eb; border: 1px solid #bfdbfe; }
+.role-chip.agent { background: #ecfdf5; color: #059669; border: 1px solid #a7f3d0; }
+.role-chip.default { background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }
+
+.btn-table-del {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: #fff;
+  border: 1px solid #fecaca;
+  color: #dc2626;
+  border-radius: 7px;
+  padding: 5px 10px;
+  cursor: pointer;
+  font-size: 0.78rem;
+  font-weight: 600;
+  transition: all 0.15s ease;
+}
+.btn-table-del:hover:not(:disabled) {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #fff;
+}
+
+/* ─── Pagination ─── */
 .desktop-pagination-inner {
   display: flex;
   justify-content: space-between;
@@ -517,11 +1562,10 @@ async function deleteUser(user) {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 14px 4px 4px;
-  border-top: 1px solid #f1f5f9;
+  padding: 14px 4px 2px;
   flex-wrap: wrap;
   gap: 12px;
-  margin-top: 8px;
+  margin-top: 6px;
 }
 .pagination-info-text {
   font-size: 0.82rem;
@@ -533,14 +1577,14 @@ async function deleteUser(user) {
   align-items: center;
 }
 .pg-btn {
-  min-width: 36px;
-  height: 36px;
+  min-width: 34px;
+  height: 34px;
   padding: 0 10px;
   border: 1px solid #e2e8f0;
   border-radius: 8px;
   background: #fff;
   color: #334155;
-  font-size: 0.85rem;
+  font-size: 0.84rem;
   font-weight: 600;
   cursor: pointer;
   transition: all 0.15s ease;
@@ -553,6 +1597,94 @@ async function deleteUser(user) {
 .pg-btn:disabled { opacity: 0.4; cursor: default; }
 .pg-active { background: #2563eb !important; color: #fff !important; border-color: #2563eb !important; box-shadow: 0 2px 6px rgba(37, 99, 235, 0.3); }
 
+/* ─── Modal & Modal Filters ─── */
+.toast-enter-active { animation: slideIn 0.3s ease; }
+.toast-leave-active { animation: slideIn 0.25s ease reverse; }
+@keyframes slideIn {
+  from { opacity: 0; transform: translateX(40px); }
+  to   { opacity: 1; transform: translateX(0); }
+}
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+.modal-overlay {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.45);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 9000; padding: 20px; box-sizing: border-box;
+}
+.modal-box {
+  background: white; border-radius: 16px;
+  box-shadow: 0 25px 50px -12px rgba(0,0,0,0.25);
+  width: 100%; max-width: 880px;
+  display: flex; flex-direction: column;
+  max-height: 90vh; overflow: hidden;
+}
+.modal-fade-enter-active { animation: modalIn 0.25s ease; }
+.modal-fade-leave-active { animation: modalIn 0.2s ease reverse; }
+@keyframes modalIn {
+  from { opacity: 0; transform: scale(0.95) translateY(-20px); }
+  to   { opacity: 1; transform: scale(1) translateY(0); }
+}
+.pth {
+  text-align: left;
+  padding: 10px 12px;
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #475569;
+  font-weight: 700;
+  border-bottom: 1.5px solid #e2e8f0;
+}
+.modal-filter-bar {
+  padding: 10px 24px 12px;
+  border-bottom: 1px solid #f1f5f9;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.modal-search-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 220px;
+}
+.modal-search-svg {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: #94a3b8;
+  pointer-events: none;
+}
+.modal-search-input {
+  width: 100%;
+  height: 38px;
+  margin: 0;
+  padding: 0 30px 0 34px;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 8px;
+  font-size: 0.85rem;
+  outline: none;
+  box-sizing: border-box;
+  background: #ffffff;
+}
+.modal-search-input:focus {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
+}
+.modal-filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ─── Mobile Cards List ─── */
+.mobile-user-list {
+  display: none;
+}
+
 @media (max-width: 768px) {
   .section-card {
     background: transparent !important;
@@ -560,15 +1692,177 @@ async function deleteUser(user) {
     box-shadow: none !important;
     padding: 0 !important;
   }
-  .desktop-sub-header {
-    display: none !important;
-  }
-  .sub-header-action {
-    width: 100%;
-  }
   .section-header-wrap {
     margin-bottom: 12px;
+    padding-bottom: 0;
+    border-bottom: none;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
   }
+  .header-left {
+    display: none !important;
+  }
+  .header-right {
+    width: 100%;
+  }
+  .btn-import-header {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .user-toolbar-wrap {
+    background: #ffffff;
+    padding: 12px;
+    gap: 10px;
+  }
+  .user-toolbar-top {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .user-search-box {
+    width: 100%;
+    flex: none;
+  }
+  .layanan-filter-wrap {
+    width: 100%;
+    flex: none;
+  }
+  .filter-pill-select {
+    max-width: none;
+  }
+  .user-toolbar-sub {
+    justify-content: space-between;
+    width: 100%;
+    margin-left: 0;
+    padding-top: 8px;
+    border-top: 1px solid #f1f5f9;
+  }
+
+  .user-role-filter-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding-top: 10px;
+  }
+  .role-pills-scroller {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+  .role-pills-scroller::-webkit-scrollbar {
+    display: none;
+  }
+  .btn-reset-filter {
+    width: 100%;
+    justify-content: center;
+    margin-left: 0;
+  }
+
+  .desktop-user-table {
+    display: none !important;
+  }
+  .mobile-user-list {
+    display: flex !important;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .mob-empty-box {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 32px 16px;
+    text-align: center;
+    color: #64748b;
+    font-size: 0.88rem;
+  }
+  .mob-user-card {
+    background: #ffffff;
+    border-radius: 12px;
+    border: 1px solid #e2e8f0;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.03);
+    padding: 12px 14px;
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+  }
+  .mob-user-avatar {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #3b82f6, #1d4ed8);
+    color: #fff;
+    font-weight: 800;
+    font-size: 1rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .mob-user-avatar.avatar-admin { background: linear-gradient(135deg, #ef4444, #b91c1c); }
+  .mob-user-avatar.avatar-spv   { background: linear-gradient(135deg, #a855f7, #7e22ce); }
+  .mob-user-avatar.avatar-dc    { background: linear-gradient(135deg, #6366f1, #3730a3); }
+  .mob-user-avatar.avatar-ts    { background: linear-gradient(135deg, #3b82f6, #1d4ed8); }
+  .mob-user-avatar.avatar-agent { background: linear-gradient(135deg, #10b981, #047857); }
+  .mob-user-content {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .mob-user-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .mob-user-name {
+    margin: 0;
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: #0f172a;
+    line-height: 1.3;
+    word-break: break-word;
+  }
+  .mob-icon-del {
+    background: #fef2f2;
+    border: 1px solid #fee2e2;
+    color: #dc2626;
+    border-radius: 8px;
+    padding: 6px 8px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .mob-icon-del:active {
+    background: #fecaca;
+  }
+  .mob-user-meta-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .mob-meta-account {
+    font-family: monospace;
+    font-size: 0.76rem;
+    background: #f1f5f9;
+    color: #2563eb;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-weight: 600;
+  }
+  .mob-user-roles {
+    margin-top: 2px;
+  }
+
   .desktop-pagination-inner {
     display: none !important;
   }
@@ -634,243 +1928,6 @@ async function deleteUser(user) {
   .mob-pg-total {
     font-size: 0.72rem;
     color: #64748b;
-  }
-}
-.toast-enter-active { animation: slideIn 0.3s ease; }
-.toast-leave-active { animation: slideIn 0.25s ease reverse; }
-@keyframes slideIn {
-  from { opacity: 0; transform: translateX(40px); }
-  to   { opacity: 1; transform: translateX(0); }
-}
-@keyframes spin {
-  from { transform: rotate(0deg); }
-  to   { transform: rotate(360deg); }
-}
-/* Modal */
-.modal-overlay {
-  position: fixed; inset: 0; background: rgba(0,0,0,0.45);
-  display: flex; align-items: center; justify-content: center;
-  z-index: 9000; padding: 20px; box-sizing: border-box;
-}
-.modal-box {
-  background: white; border-radius: 16px;
-  box-shadow: 0 25px 50px -12px rgba(0,0,0,0.25);
-  width: 100%; max-width: 800px;
-  display: flex; flex-direction: column;
-  max-height: 90vh; overflow: hidden;
-}
-.modal-fade-enter-active { animation: modalIn 0.25s ease; }
-.modal-fade-leave-active { animation: modalIn 0.2s ease reverse; }
-@keyframes modalIn {
-  from { opacity: 0; transform: scale(0.95) translateY(-20px); }
-  to   { opacity: 1; transform: scale(1) translateY(0); }
-}
-
-/* ─── Role Chips ─── */
-.role-chip {
-  display: inline-block;
-  padding: 3px 8px;
-  border-radius: 6px;
-  font-size: 0.72rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  margin-right: 4px;
-}
-.role-chip.admin { background: #fef2f2; color: #dc2626; border: 1px solid #fee2e2; }
-.role-chip.ts { background: #eff6ff; color: #2563eb; border: 1px solid #dbeafe; }
-.role-chip.agent { background: #ecfdf5; color: #059669; border: 1px solid #d1fae5; }
-.role-chip.default { background: #f1f5f9; color: #475569; }
-
-.btn-table-del {
-  background: none;
-  border: 1px solid #fee2e2;
-  color: #dc2626;
-  border-radius: 6px;
-  padding: 4px 10px;
-  cursor: pointer;
-  font-size: 0.8rem;
-  font-weight: 600;
-  transition: all 0.15s;
-}
-.btn-table-del:hover {
-  background: #dc2626;
-  color: #fff;
-}
-
-/* ─── Toolbar ─── */
-.user-toolbar-wrap {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  margin-bottom: 14px;
-  flex-wrap: wrap;
-}
-.user-search-box {
-  position: relative;
-  flex: 1;
-  min-width: 220px;
-}
-.user-search-input {
-  width: 100%;
-  padding: 9px 12px 9px 36px;
-  border: 1.5px solid #e2e8f0;
-  border-radius: 10px;
-  font-size: 0.88rem;
-  outline: none;
-  background: #fff;
-  box-sizing: border-box;
-  margin: 0;
-}
-.user-search-input:focus {
-  border-color: #2563eb;
-}
-.user-search-icon {
-  position: absolute;
-  left: 12px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: #94a3b8;
-  font-size: 0.85rem;
-}
-.user-toolbar-sub {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.user-count-badge {
-  font-size: 0.82rem;
-  color: #64748b;
-  white-space: nowrap;
-}
-.user-perpage-select {
-  padding: 8px 12px;
-  border: 1.5px solid #e2e8f0;
-  border-radius: 8px;
-  font-size: 0.84rem;
-  background: #fff;
-  cursor: pointer;
-  color: #334155;
-  margin: 0;
-  width: auto;
-}
-
-/* ─── Mobile Cards List ─── */
-.mobile-user-list {
-  display: none;
-}
-
-@media (max-width: 768px) {
-  .desktop-user-table {
-    display: none !important;
-  }
-  .mobile-user-list {
-    display: flex !important;
-    flex-direction: column;
-    gap: 10px;
-    margin-bottom: 12px;
-  }
-  .mob-user-card {
-    background: #ffffff;
-    border-radius: 12px;
-    border: 1px solid #e2e8f0;
-    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.03);
-    padding: 12px 14px;
-    display: flex;
-    gap: 12px;
-    align-items: flex-start;
-  }
-  .mob-user-avatar {
-    width: 38px;
-    height: 38px;
-    border-radius: 50%;
-    background: linear-gradient(135deg, #3b82f6, #1d4ed8);
-    color: #fff;
-    font-weight: 800;
-    font-size: 1rem;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-  .mob-user-content {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .mob-user-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-  }
-  .mob-user-name {
-    margin: 0;
-    font-size: 0.92rem;
-    font-weight: 700;
-    color: #0f172a;
-    line-height: 1.3;
-  }
-  .mob-icon-del {
-    background: #fef2f2;
-    border: 1px solid #fee2e2;
-    color: #dc2626;
-    border-radius: 8px;
-    padding: 6px 8px;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-  .mob-icon-del:active {
-    background: #fecaca;
-  }
-  .mob-user-meta-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .mob-meta-account {
-    font-family: monospace;
-    font-size: 0.76rem;
-    background: #f1f5f9;
-    color: #2563eb;
-    padding: 2px 6px;
-    border-radius: 4px;
-    font-weight: 600;
-  }
-  .mob-meta-tag {
-    font-size: 0.72rem;
-    color: #475569;
-    background: #f8fafc;
-    border: 1px solid #e2e8f0;
-    padding: 2px 6px;
-    border-radius: 4px;
-    font-weight: 600;
-  }
-  .mob-meta-gender {
-    font-size: 0.72rem;
-    color: #64748b;
-  }
-  .mob-user-roles {
-    margin-top: 2px;
-  }
-
-  .user-toolbar-wrap {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
-  }
-  .user-search-box {
-    width: 100%;
-  }
-  .user-toolbar-sub {
-    justify-content: space-between;
-    width: 100%;
   }
 }
 </style>

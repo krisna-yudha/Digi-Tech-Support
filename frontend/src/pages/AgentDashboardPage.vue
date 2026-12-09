@@ -98,8 +98,19 @@ onMounted(async () => {
           <span class="pulse-indicator" :class="{ 'pulse-amber': breakTimer.isRunning.value }"></span>
           <span>{{ breakTimer.isRunning.value ? `Sedang Break (${breakTimer.formattedRemaining.value})` : 'Agent On Duty' }}</span>
         </div>
-        <h2 class="agent-title">Halo, {{ auth.user?.name || 'Agent' }}</h2>
-        <p class="agent-subtitle">Pantau status terkini dan riwayat pelaporan gangguan pelanggan.</p>
+        <div class="agent-meta-badges">
+          <span v-if="auth.userLayanan" class="agent-layanan-badge">
+            <span class="layanan-pulse-dot"></span>
+            Layanan: <strong>{{ auth.userLayanan }}</strong>
+          </span>
+          <span v-if="auth.accountName" class="agent-account-badge">
+            SIP: <code>{{ auth.accountName }}</code>
+          </span>
+        </div>
+        <h2 class="agent-title">Halo, {{ auth.user?.name || 'Agent' }} 👋</h2>
+        <p class="agent-subtitle">
+          Layanan: <strong style="color: #2563eb;">{{ auth.userLayanan || 'CSO' }}</strong> &bull; Pantau status terkini dan riwayat pelaporan gangguan pelanggan.
+        </p>
       </div>
 
       <RouterLink to="/gangguan/create" class="btn-primary btn-new-report-header">
@@ -785,6 +796,52 @@ onMounted(async () => {
   align-items: flex-end;
   gap: 16px;
   flex-wrap: wrap;
+}
+
+.agent-meta-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.agent-layanan-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.layanan-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3b82f6;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+}
+
+.agent-account-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.74rem;
+  color: #64748b;
+  background: #f8fafc;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid #e2e8f0;
+}
+.agent-account-badge code {
+  color: #0f172a;
+  font-weight: 700;
 }
 
 .agent-greeting-wrap {
@@ -2469,4 +2526,4 @@ onMounted(async () => {
     font-size: 0.78rem !important;
   }
 }
-</style>
+</style>

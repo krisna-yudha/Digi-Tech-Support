@@ -49,7 +49,9 @@ class AuthController extends Controller
                   ->orWhereRaw('LOWER(email) = ?', [$withDot . '@ts.internal'])
                   ->orWhereRaw('LOWER(email) = ?', [$withUnderscore . '@ts.internal'])
                   ->orWhereRaw('LOWER(name) = ?', [$inputLower])
-                  ->orWhereRaw('LOWER(name) = ?', [$withSpace]);
+                  ->orWhereRaw('LOWER(name) = ?', [$withSpace])
+                  ->orWhereRaw('LOWER(REPLACE(name, " ", ".")) = ?', [$localPart])
+                  ->orWhereRaw('LOWER(REPLACE(name, " ", "_")) = ?', [$localPart]);
 
                 // Match local-part before '@'
                 if (!$isSqlite) {
@@ -83,13 +85,14 @@ class AuthController extends Controller
             || Hash::check(ucfirst(strtolower($password)), $user->password)
             || Hash::check(lcfirst(strtoupper($password)), $user->password);
 
-        // Fallback jika password di-hash menggunakan nama akun user
+        // Fallback jika password di-hash menggunakan nama akun user atau default 12345
         if (!$passwordMatches && !empty($user->email)) {
             $accountPart = explode('@', $user->email)[0];
             $passwordMatches = (
-                (strcasecmp($password, $accountPart) === 0 && Hash::check($accountPart, $user->password))
-                || (strcasecmp($password, strtolower($accountPart)) === 0 && Hash::check(strtolower($accountPart), $user->password))
-                || (strcasecmp($password, strtoupper($accountPart)) === 0 && Hash::check(strtoupper($accountPart), $user->password))
+                (strcasecmp($password, $accountPart) === 0 && (Hash::check($accountPart, $user->password) || Hash::check('12345', $user->password)))
+                || (strcasecmp($password, strtolower($accountPart)) === 0 && (Hash::check(strtolower($accountPart), $user->password) || Hash::check('12345', $user->password)))
+                || (strcasecmp($password, strtoupper($accountPart)) === 0 && (Hash::check(strtoupper($accountPart), $user->password) || Hash::check('12345', $user->password)))
+                || (strcasecmp($password, '12345') === 0 && Hash::check('12345', $user->password))
             );
         }
 
@@ -100,16 +103,19 @@ class AuthController extends Controller
         }
 
         $remember = $request->boolean('remember');
-        $tokenDuration = $remember ? now()->addHours(24) : now()->addHours(4);
+        $tokenDuration = $remember ? now()->addDays(60) : now()->addDays(30);
         $token = $user->createToken('api-token', ['*'], $tokenDuration)->plainTextToken;
 
         return response()->json([
             'token' => $token,
             'user'  => [
-                'id'    => $user->id,
-                'name'  => $user->name,
-                'email' => $user->email,
-                'roles' => $user->getRoleNames()->values(),
+                'id'       => $user->id,
+                'name'     => $user->name,
+                'email'    => $user->email,
+                'gender'   => $user->gender,
+                'jabatan'  => $user->jabatan,
+                'layanan'  => $user->jabatan,
+                'roles'    => $user->getRoleNames()->values(),
             ],
         ]);
     }
@@ -128,10 +134,13 @@ class AuthController extends Controller
         $user = $request->user();
 
         return response()->json([
-            'id' => $user->id,
-            'name' => $user->name,
-            'email' => $user->email,
-            'roles' => $user->getRoleNames()->values(),
+            'id'       => $user->id,
+            'name'     => $user->name,
+            'email'    => $user->email,
+            'gender'   => $user->gender,
+            'jabatan'  => $user->jabatan,
+            'layanan'  => $user->jabatan,
+            'roles'    => $user->getRoleNames()->values(),
         ]);
     }
 

@@ -28,7 +28,11 @@ class User extends Authenticatable
         'password',
         'gender',
         'jabatan',
+        'join_date',
+        'finger_id',
+        'team_leader',
         'signature',
+        'ploting_history',
     ];
 
     /**
@@ -62,7 +66,9 @@ class User extends Authenticatable
     {
         return [
             'email_verified_at' => 'datetime',
+            'join_date' => 'date:Y-m-d',
             'password' => 'hashed',
+            'ploting_history' => 'array',
         ];
     }
 }

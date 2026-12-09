@@ -4,6 +4,7 @@
 :root {
   --bg:           #f0ede6;
   --bg-card:      #fdfcf9;
+  --border:       #e2e8f0;
   --text:         #1a2230;
   --muted:        #5a6473;
   --primary:      #2695ef;
@@ -17,9 +18,11 @@
   --danger:       #b42318;
   --danger-lt:    #fde8e8;
   --info:         #234a92;
+  --info-lt:      #eff6ff;
   --shadow:       0 2px 8px rgba(0,0,0,.04);
   --shadow-hover: 0 8px 24px rgba(0,0,0,.08);
   --radius:       16px;
+  --radius-md:    12px;
   --radius-sm:    8px;
 }
 

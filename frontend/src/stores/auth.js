@@ -1,4 +1,6 @@
 import { defineStore } from 'pinia';
+import axios from 'axios';
+import { API_BASE_URL } from '../services/api';
 
 const TOKEN_KEY = 'auth_token';
 const USER_KEY  = 'auth_user';
@@ -48,7 +50,9 @@ export const useAuthStore = defineStore('auth', {
       if (!roles.length) return '';
       const first = roles[0];
       return typeof first === 'object' ? first.name : first;
-    }
+    },
+    userLayanan: (state) => state.user?.layanan || state.user?.jabatan || '',
+    accountName: (state) => state.user?.email ? state.user.email.replace('@ts.internal', '') : '',
   },
   actions: {
     /**
@@ -64,6 +68,21 @@ export const useAuthStore = defineStore('auth', {
       const maxAge = remember ? 86400 : undefined; // 24 jam atau session
       setCookie(TOKEN_KEY, payload.token, maxAge);
       setCookie(USER_KEY,  JSON.stringify(payload.user), maxAge);
+    },
+    updateUser(user) {
+      this.user = { ...this.user, ...user };
+      setCookie(USER_KEY, JSON.stringify(this.user));
+    },
+    async fetchMe() {
+      if (!this.token) return;
+      try {
+        const { data } = await axios.get(`${API_BASE_URL}/me`, {
+          headers: { Authorization: `Bearer ${this.token}` }
+        });
+        if (data) this.updateUser(data);
+      } catch (err) {
+        // ignore
+      }
     },
     logout() {
       this.token = '';

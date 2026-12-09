@@ -29,7 +29,14 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::delete('/operational-templates/{operationalTemplate}', [\App\Http\Controllers\Api\OperationalTemplateController::class, 'destroy']);
     });
 
-    Route::middleware('role:Agent|TS|Admin,sanctum')->group(function () {
+    Route::middleware('role:Agent|TS|Admin|SPV|DC,sanctum')->group(function () {
+        // Monitoring Cuti: Rekap, List Requests, & Input Permohonan Cuti/Req OFF
+        Route::get('/cuti/settings', [\App\Http\Controllers\Api\CutiController::class, 'getSettings']);
+        Route::get('/cuti/rekap', [\App\Http\Controllers\Api\CutiController::class, 'rekap']);
+        Route::get('/cuti/requests', [\App\Http\Controllers\Api\CutiController::class, 'listRequests']);
+        Route::get('/cuti/schedule-matrix', [\App\Http\Controllers\Api\CutiController::class, 'scheduleMatrix']);
+        Route::post('/cuti/requests', [\App\Http\Controllers\Api\CutiController::class, 'storeRequest']);
+
         // Active Incidents check & Me-Too button
         Route::get('/gangguan/active-incidents', [GangguanController::class, 'activeIncidents']);
         Route::post('/gangguan/{gangguan}/join-incident', [GangguanController::class, 'joinIncident']);
@@ -37,7 +44,25 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/cubicles', [\App\Http\Controllers\Api\CubicleController::class, 'index']);
     });
 
-    Route::middleware('role:Admin|TS,sanctum')->group(function () {
+    Route::middleware('role:Admin|SPV|DC,sanctum')->group(function () {
+        // Setting Kuota & Rules Kelayakan Cuti + TMT Naker & Profil Operasional
+        Route::post('/cuti/settings', [\App\Http\Controllers\Api\CutiController::class, 'updateSettings']);
+        Route::post('/cuti/naker-tenure', [\App\Http\Controllers\Api\CutiController::class, 'updateNakerTenure']);
+        Route::post('/cuti/naker-profile', [\App\Http\Controllers\Api\CutiController::class, 'updateNakerProfile']);
+        // Approval & Switch Jadwal Cuti oleh DC
+        Route::post('/cuti/requests/{cutiRequest}/approve', [\App\Http\Controllers\Api\CutiController::class, 'approveRequest']);
+        // Input CTD (Cuti Mendadak) memotong saldo cuti
+        Route::post('/cuti/ctd', [\App\Http\Controllers\Api\CutiController::class, 'storeCtd']);
+        // Edit / Custom Jadwal Per Kolom (Sel Matriks)
+        Route::post('/cuti/update-schedule-cell', [\App\Http\Controllers\Api\CutiController::class, 'updateScheduleCell']);
+        // ACC Perusahaan (Forecast -> Jadwal Actual)
+        Route::post('/cuti/batch-approve-company', [\App\Http\Controllers\Api\CutiController::class, 'batchApproveCompany']);
+    });
+
+    Route::middleware('role:Admin|SPV|TS|DC,sanctum')->group(function () {
+        // Desk Control Overview API
+        Route::get('/dc/overview', [\App\Http\Controllers\Api\DeskControlController::class, 'overview']);
+
         // Spike alerts & Bulk merge (Must be above /gangguan/{gangguan})
         Route::get('/gangguan/spike-alerts', [GangguanController::class, 'spikeAlerts']);
         Route::post('/gangguan/bulk-merge', [GangguanController::class, 'bulkMerge']);
@@ -55,14 +80,14 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::delete('/users/{user}', [\App\Http\Controllers\Api\UserController::class, 'destroy']);
     });
 
-    Route::middleware('role:TS|Agent|Admin,sanctum')->group(function () {
+    Route::middleware('role:TS|Agent|Admin|SPV|DC,sanctum')->group(function () {
         Route::put('/gangguan/{gangguan}', [GangguanController::class, 'update']);
         Route::patch('/gangguan/{gangguan}', [GangguanController::class, 'update']);
         Route::post('/gangguan/{gangguan}/upload', [EvidenceController::class, 'upload']);
         Route::delete('/evidence/{evidence}', [EvidenceController::class, 'destroy']);
     });
 
-    Route::middleware('role:Admin|TS,sanctum')->group(function () {
+    Route::middleware('role:Admin|SPV|TS|DC,sanctum')->group(function () {
         Route::get('/summary', [SummaryController::class, 'index']);
         Route::get('/summary/daily', [SummaryController::class, 'daily']);
         Route::get('/summary/weekly', [SummaryController::class, 'weekly']);
@@ -74,7 +99,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::delete('/users/signature', [\App\Http\Controllers\Api\UserController::class, 'deleteSignature']);
     });
 
-    Route::middleware('role:Admin,sanctum')->group(function () {
+    Route::middleware('role:Admin|SPV,sanctum')->group(function () {
         Route::get('/backups', [BackupController::class, 'index']);
         Route::post('/backups/download', [BackupController::class, 'download']);
         Route::post('/backups/restore', [BackupController::class, 'restore']);

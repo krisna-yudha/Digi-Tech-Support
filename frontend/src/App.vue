@@ -16,73 +16,60 @@ const showNav = computed(() => route.name !== 'login' && !isFullscreenClock.valu
 // Mulai jam BMKG dan sinkronisasi tanda waktu resmi
 onMounted(() => {
   bmkgTime.startBmkgClock();
+  bmkgTime.skipInitialTitlePhase();
 
-  // Jika dibuka khusus sebagai tab jam terpisah (?only=1 atau /jam), langsung tampilkan jam beserta detiknya
-  if (route.query.only === '1' || route.query.only === 'true' || route.path === '/jam') {
-    bmkgTime.skipInitialTitlePhase();
-  } else {
-    // Tampilkan title aplikasi dulu untuk preview web & tab browser ("TS Monitoring" selama 60 detik / 1 menit), lalu otomatis berpindah ke jam realtime dengan detik
-    document.title = 'TS Monitoring';
-    bmkgTime.initInitialTitlePhase(60000);
+  if (auth.isAuthenticated) {
+    auth.fetchMe();
   }
 });
 
-// Update title tab browser: tampilkan langsung jam realtime BMKG beserta detiknya
+// Update title tab browser: tampilkan langsung "Time : (waktu)" seketika
 watch(
   [
-    () => bmkgTime.isInitialTitlePhase.value,
     () => bmkgTime.timeString.value,
     () => bmkgTime.shortTimeString.value,
     () => bmkgTime.showSecondsInTitle.value,
-    () => bmkgTime.titleMode.value,
     () => breakTimer.isRunning.value,
     () => breakTimer.titleSnippet.value
   ],
   () => {
-    if (bmkgTime.isInitialTitlePhase.value) {
-      document.title = 'TS Monitoring';
-      return;
-    }
-
     const timeDisplay = bmkgTime.showSecondsInTitle.value
       ? bmkgTime.timeString.value
       : bmkgTime.shortTimeString.value;
 
     if (breakTimer.isRunning.value && breakTimer.titleSnippet.value) {
-      // Mode Break: Tampilkan sisa waktu break dan jam operasional
-      if (bmkgTime.titleMode.value === 'time_with_app') {
-        document.title = `${breakTimer.titleSnippet.value} • ${timeDisplay} - TS Monitoring`;
-      } else {
-        document.title = `${breakTimer.titleSnippet.value} • ${timeDisplay}`;
-      }
+      document.title = `${breakTimer.titleSnippet.value} • Time : ${timeDisplay} WIB`;
     } else {
-      // Mode Normal: Langsung jam beserta detik (contoh: 08:48:28) atau dengan nama app
-      if (bmkgTime.titleMode.value === 'time_with_app') {
-        document.title = `${timeDisplay} - TS Monitoring`;
-      } else {
-        // Langsung jam saja beserta detiknya pada tab title
-        document.title = timeDisplay;
-      }
+      document.title = `Time : ${timeDisplay} WIB`;
     }
   },
   { immediate: true }
 );
 
 const navItems = computed(() => {
-  if (auth.hasRole('Admin')) return [
+  if (auth.hasRole('Admin') || auth.hasRole('SPV')) return [
     { to: '/dashboard', label: 'Dashboard', mobileLabel: 'Dashboard', icon: 'dashboard' },
+    { to: '/digi-dc',   label: 'Digi DC',   mobileLabel: 'Digi DC',   icon: 'monitor'   },
     { to: '/gangguan',  label: 'Gangguan',  mobileLabel: 'Gangguan',  icon: 'gangguan'  },
     { to: '/gangguan/create', label: 'Input Gangguan', mobileLabel: 'Tambah', icon: 'create', isPrimary: true },
     { to: '/settings',  label: 'Settings',  mobileLabel: 'Settings',  icon: 'settings'  },
   ];
+  if (auth.hasRole('DC')) return [
+    { to: '/digi-dc',   label: 'Digi DC',   mobileLabel: 'Digi DC',   icon: 'monitor'   },
+    { to: '/dashboard', label: 'Dashboard', mobileLabel: 'Dashboard', icon: 'dashboard' },
+    { to: '/gangguan',  label: 'Gangguan',  mobileLabel: 'Gangguan',  icon: 'gangguan'  },
+    { to: '/gangguan/create', label: 'Input Gangguan', mobileLabel: 'Tambah', icon: 'create', isPrimary: true },
+  ];
   if (auth.hasRole('TS')) return [
     { to: '/dashboard', label: 'Dashboard', mobileLabel: 'Dashboard', icon: 'dashboard' },
+    { to: '/digi-dc',   label: 'Cuti & OFF', mobileLabel: 'Cuti',     icon: 'calendar'  },
     { to: '/gangguan',  label: 'Gangguan',  mobileLabel: 'Gangguan',  icon: 'gangguan'  },
     { to: '/gangguan/create', label: 'Input Gangguan', mobileLabel: 'Tambah', icon: 'create', isPrimary: true },
     { to: '/profil-ts', label: 'Digi TS',   mobileLabel: 'Digi TS',   icon: 'profil'    },
   ];
   if (auth.hasRole('Agent')) return [
     { to: '/agent-dashboard',  label: 'Dashboard',       mobileLabel: 'Dashboard', icon: 'dashboard' },
+    { to: '/digi-dc',          label: 'Cuti & OFF',      mobileLabel: 'Cuti',      icon: 'calendar' },
     { to: '/gangguan/create',  label: 'Tambah Gangguan', mobileLabel: 'Tambah',    icon: 'create', isPrimary: true },
     { to: '/agent/templates',  label: 'Template',        mobileLabel: 'Template',  icon: 'template' },
     { to: '/agent/shortcuts',  label: 'Link Eskalasi',   mobileLabel: 'Link Cepat', icon: 'link' },
@@ -128,7 +115,12 @@ const roleLabel = computed(() => auth.primaryRole);
         <div v-if="auth.isAuthenticated" class="header-actions">
           <div class="user-info-text">
             <p class="user-name">{{ auth.user?.name }}</p>
-            <p class="user-role">{{ roleLabel }}</p>
+            <div class="user-meta-sub">
+              <span class="user-role">{{ roleLabel }}</span>
+              <span v-if="auth.userLayanan" class="header-layanan-badge" :title="'Layanan: ' + auth.userLayanan">
+                {{ auth.userLayanan }}
+              </span>
+            </div>
           </div>
           <div class="header-divider"></div>
           <button class="btn-logout" @click="auth.logout()" title="Keluar dari akun">
@@ -162,6 +154,21 @@ const roleLabel = computed(() => auth.primaryRole);
           <rect x="14" y="3" width="7" height="5"></rect>
           <rect x="14" y="12" width="7" height="9"></rect>
           <rect x="3" y="16" width="7" height="5"></rect>
+        </svg>
+
+        <!-- Digi DC / Monitor Icon -->
+        <svg v-else-if="item.icon === 'monitor' || item.icon === 'dc'" class="nav-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+          <line x1="8" y1="21" x2="16" y2="21"></line>
+          <line x1="12" y1="17" x2="12" y2="21"></line>
+        </svg>
+
+        <!-- Calendar / Cuti Icon -->
+        <svg v-else-if="item.icon === 'calendar'" class="nav-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
+          <line x1="16" y1="2" x2="16" y2="6"></line>
+          <line x1="8" y1="2" x2="8" y2="6"></line>
+          <line x1="3" y1="10" x2="21" y2="10"></line>
         </svg>
 
         <!-- Gangguan Icon -->
@@ -286,7 +293,30 @@ const roleLabel = computed(() => auth.primaryRole);
   text-transform: uppercase;
   letter-spacing: 0.04em;
   font-weight: 600;
-  margin: 2px 0 0;
+  margin: 0;
+}
+
+.user-meta-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.header-layanan-badge {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: #1d4ed8;
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  border-radius: 99px;
+  padding: 1px 7px;
+  max-width: 150px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  letter-spacing: 0.02em;
 }
 
 .btn-logout {

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import UserManagementPage from './UserManagementPage.vue';
 import CubiclesPage from './CubiclesPage.vue';
 import BaTemplateSettingsPage from './BaTemplateSettingsPage.vue';
+import CutiSettingsRulesPanel from '../components/CutiSettingsRulesPanel.vue';
 
 const route  = useRoute();
 const router = useRouter();
@@ -11,7 +12,7 @@ const router = useRouter();
 const activeTab = ref('users');
 
 onMounted(() => {
-  if (route.query.tab && ['users', 'cubicles', 'template_ba'].includes(route.query.tab)) {
+  if (route.query.tab && ['users', 'cubicles', 'template_ba', 'cuti_rules'].includes(route.query.tab)) {
     activeTab.value = route.query.tab;
   } else {
     activeTab.value = 'users';
@@ -19,7 +20,7 @@ onMounted(() => {
 });
 
 watch(() => route.query.tab, (newTab) => {
-  if (newTab && ['users', 'cubicles', 'template_ba'].includes(newTab)) {
+  if (newTab && ['users', 'cubicles', 'template_ba', 'cuti_rules'].includes(newTab)) {
     activeTab.value = newTab;
   } else {
     activeTab.value = 'users';
@@ -40,7 +41,7 @@ function setTab(tab) {
         <div class="settings-icon-badge">⚙️</div>
         <div>
           <h2 class="settings-main-title">Settings</h2>
-          <p class="settings-main-subtitle">Kelola pengguna, cubicles, dan konfigurasi template Berita Acara.</p>
+          <p class="settings-main-subtitle">Kelola pengguna, cubicles, aturan kuota cuti, dan konfigurasi template Berita Acara.</p>
         </div>
       </div>
 
@@ -90,6 +91,21 @@ function setTab(tab) {
           <span class="desktop-tab-label">Template Berita Acara</span>
           <span class="mobile-tab-label">Template BA</span>
         </button>
+
+        <button 
+          class="seg-tab-btn" 
+          :class="{ active: activeTab === 'cuti_rules' }" 
+          @click="setTab('cuti_rules')"
+        >
+          <svg class="seg-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
+            <line x1="16" y1="2" x2="16" y2="6"></line>
+            <line x1="8" y1="2" x2="8" y2="6"></line>
+            <line x1="3" y1="10" x2="21" y2="10"></line>
+          </svg>
+          <span class="desktop-tab-label">Kuota &amp; Rules Cuti</span>
+          <span class="mobile-tab-label">Kuota Cuti</span>
+        </button>
       </div>
     </div>
 
@@ -105,6 +121,10 @@ function setTab(tab) {
 
       <div v-else-if="activeTab === 'template_ba'">
         <BaTemplateSettingsPage />
+      </div>
+
+      <div v-else-if="activeTab === 'cuti_rules'">
+        <CutiSettingsRulesPanel />
       </div>
     </div>
   </div>
@@ -150,11 +170,13 @@ function setTab(tab) {
 /* ─── Desktop Segmented Tab Bar ─── */
 .settings-segmented-nav {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   background: #f1f5f9;
   padding: 5px;
   border-radius: 12px;
   width: fit-content;
+  max-width: 100%;
   border: 1px solid #e2e8f0;
 }
 
@@ -162,14 +184,15 @@ function setTab(tab) {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 9px 18px;
+  padding: 9px 16px;
   border: none;
   background: transparent;
   color: #64748b;
   font-weight: 600;
-  font-size: 0.88rem;
+  font-size: 0.86rem;
   border-radius: 9px;
   cursor: pointer;
+  white-space: nowrap;
   transition: all 0.2s ease;
   user-select: none;
 }
@@ -224,10 +247,10 @@ function setTab(tab) {
 
   .settings-segmented-nav {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(2, 1fr);
     width: 100%;
-    padding: 3px;
-    gap: 3px;
+    padding: 4px;
+    gap: 4px;
     border-radius: 11px;
     background: #f1f5f9;
     box-sizing: border-box;

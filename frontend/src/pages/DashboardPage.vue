@@ -95,9 +95,21 @@ onMounted(fetchSummary);
     <div class="dash-header-card">
       <div class="dash-header-inner">
         <div class="dash-icon-badge">📊</div>
-        <div>
+        <div class="dash-header-meta">
           <h2 class="dash-title">Dashboard Overview</h2>
-          <p class="dash-subtitle">Selamat Datang, <b>{{ auth.user?.name || 'User' }}</b> 👋 &bull; Ringkasan status sistem.</p>
+          <div class="dash-user-bar">
+            <span class="dash-welcome">Selamat Datang, <b>{{ auth.user?.name || 'User' }}</b> 👋</span>
+            <span class="dash-role-badge" :class="(auth.primaryRole || 'user').toLowerCase()">
+              {{ auth.primaryRole || 'User' }}
+            </span>
+            <span v-if="auth.userLayanan" class="dash-layanan-badge">
+              <span class="layanan-dot"></span>
+              Layanan: <strong>{{ auth.userLayanan }}</strong>
+            </span>
+            <span v-if="auth.accountName" class="dash-account-badge">
+              Account: <code>{{ auth.accountName }}</code>
+            </span>
+          </div>
         </div>
       </div>
     </div>
@@ -321,6 +333,74 @@ onMounted(fetchSummary);
   font-size: 1.75rem;
   font-weight: 800;
   color: #0f172a;
+}
+
+.dash-header-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dash-user-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 0.9rem;
+  color: #64748b;
+}
+
+.dash-welcome {
+  color: #334155;
+}
+
+.dash-role-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 0.74rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.dash-role-badge.admin { background: #fef2f2; color: #dc2626; border: 1px solid #fee2e2; }
+.dash-role-badge.spv { background: #fdf4ff; color: #9333ea; border: 1px solid #f5d0fe; }
+.dash-role-badge.ts { background: #eff6ff; color: #2563eb; border: 1px solid #dbeafe; }
+.dash-role-badge.agent { background: #ecfdf5; color: #059669; border: 1px solid #d1fae5; }
+.dash-role-badge.user { background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }
+
+.dash-layanan-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  background: #f0fdf4;
+  color: #166534;
+  border: 1px solid #bbf7d0;
+  border-radius: 99px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.layanan-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+}
+
+.dash-account-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.78rem;
+  color: #64748b;
+}
+.dash-account-badge code {
+  background: #f1f5f9;
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: #2563eb;
+  font-weight: 700;
 }
 
 .dash-subtitle {

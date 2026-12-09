@@ -24,8 +24,10 @@ async function submit() {
     auth.setAuth(data, form.remember);
     const roles = data.user.roles || [];
     const roleNames = roles.map(r => typeof r === 'object' ? r.name : r);
-    if (roleNames.includes('Agent')) { router.push({ name: 'agent-dashboard' }); return; }
+    if (roleNames.includes('Admin') || roleNames.includes('SPV')) { router.push({ name: 'dashboard' }); return; }
+    if (roleNames.includes('DC'))    { router.push({ name: 'digi-dc' }); return; }
     if (roleNames.includes('TS'))    { router.push({ name: 'gangguan-list'   }); return; }
+    if (roleNames.includes('Agent')) { router.push({ name: 'agent-dashboard' }); return; }
     router.push({ name: 'dashboard' });
   } catch (err) {
     error.value = err.response?.data?.message || 'Login gagal. Periksa email dan password Anda.';

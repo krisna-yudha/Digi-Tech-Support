@@ -1,0 +1,6752 @@
+<script setup>
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
+import api from '../services/api';
+import { useAuthStore } from '../stores/auth';
+import { useBmkgTime } from '../composables/useBmkgTime';
+import CutiSettingsRulesPanel from '../components/CutiSettingsRulesPanel.vue';
+import { exportDigiDcMatrixExcel, exportRekapCutiExcel } from '../utils/digiDcExcelExport';
+
+const auth = useAuthStore();
+const { timeDisplay, isServerSynced } = useBmkgTime();
+
+// ─── HAK AKSES PERAN ──────────────────────────────────────────────
+const isDcOrAdmin = computed(() => {
+  return auth.hasRole('DC') || auth.hasRole('SPV') || auth.hasRole('Admin');
+});
+
+// ─── ACTIVE MAIN TAB ──────────────────────────────────────────────
+// 'sisa_cuti' | 'rekap_bulan' | 'input_request' | 'jadwal_matriks' | 'approval_dc' | 'input_ctd'
+const activeTab = ref((auth.hasRole('DC') || auth.hasRole('SPV') || auth.hasRole('Admin')) ? 'jadwal_matriks' : 'sisa_cuti');
+
+// ─── STATE UMUM & ALERTS ──────────────────────────────────────────
+const loading = ref(false);
+const errorMsg = ref('');
+const successMsg = ref('');
+const myKuota = ref(null);
+const mySubmissionKuota = ref(null);
+const myRequestsList = ref([]);
+const loadingMyRequests = ref(false);
+const cutiRules = ref({
+  annual_quota: 12,
+  min_tenure_enabled: true,
+  min_tenure_months: 12,
+  null_join_date_eligible: true,
+  allow_req_off_below_tenure: true,
+});
+
+const monthNamesFullId = [
+  'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+  'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
+];
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function formatYmdLocal(d) {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function getLocalTodayIso() {
+  return formatYmdLocal(new Date());
+}
+
+function getLocalNextMonthPeriod() {
+  const now = new Date();
+  const start = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  const end = new Date(start.getFullYear(), start.getMonth() + 1, 0);
+  return {
+    year: start.getFullYear(),
+    month: start.getMonth() + 1,
+    start_date: formatYmdLocal(start),
+    end_date: formatYmdLocal(end),
+    label: `${monthNamesFullId[start.getMonth()]} ${start.getFullYear()}`,
+    current_month_label: `${monthNamesFullId[now.getMonth()]} ${now.getFullYear()}`,
+  };
+}
+
+const submissionPeriod = ref(getLocalNextMonthPeriod());
+
+// ─── TAB 1: SISA CUTI PER TAHUN ──────────────────────────────────
+const nowDate = new Date();
+const currentYearDefault = nowDate.getFullYear();
+const currentMonthDefault = nowDate.getMonth() + 1;
+const rekapTahun = ref(currentYearDefault);
+const rekapYearOptions = computed(() => {
+  return Array.from(new Set([currentYearDefault - 1, currentYearDefault, submissionPeriod.value.year])).sort((a, b) => a - b);
+});
+const summary = ref({
+  total_naker: 0,
+  total_hak_cuti: 0,
+  total_cuti_diambil: 0,
+  total_sisa_cuti: 0,
+  hampir_habis_count: 0,
+  aman_count: 0,
+  total_ctd: 0,
+});
+const nakerList = ref([]);
+const layanansList = ref([]);
+const teamLeadersList = ref([]);
+const currentPage = ref(1);
+const totalPages = ref(1);
+const totalRecords = ref(0);
+const perPage = ref(15);
+const filterNama = ref('');
+const filterLayanan = ref('');
+const filterStatus = ref('');
+const exportingExcel = ref(false);
+
+// Modal Edit Profil Operasional Naker (Finger ID, Team Leader, Gender, Layanan)
+const showProfileModal = ref(false);
+const savingProfile = ref(false);
+const profileForm = ref({
+  kuota_id: null,
+  user_id: null,
+  nama: '',
+  username_sip: '',
+  finger_id: '',
+  team_leader: '',
+  gender: 'PRIA',
+  layanan: '',
+});
+
+// Modal Bulk Set Team Leader per Layanan
+const showBulkTlModal = ref(false);
+const savingBulkTl = ref(false);
+const bulkTlForm = ref({
+  layanan: '',
+  team_leader: '',
+});
+
+// ─── TAB 2: REKAP BULANAN ─────────────────────────────────────────
+const monthKeys = ['JAN', 'FEB', 'MAR', 'APR', 'MEI', 'JUN', 'JUL', 'AGU', 'SEP', 'OKT', 'NOV', 'DES'];
+
+// ─── TAB 3: FORM PENGAJUAN CUTI & REQ OFF ─────────────────────────
+const allNakersForSelect = ref([]);
+const nakersForSubmission = ref([]);
+const reqForm = ref({
+  nama: auth.user?.name || '',
+  layanan: auth.user?.jabatan || '',
+  request_type: 'REQ_OFF', // Default ke REQ_OFF sesuai kebutuhan user
+  start_date: submissionPeriod.value.start_date,
+  end_date: submissionPeriod.value.start_date,
+  specific_dates_text: '',
+  total_days: 1,
+  alasan: '',
+});
+const submittingReq = ref(false);
+
+const submissionNakerOptions = computed(() => {
+  return nakersForSubmission.value.length > 0 ? nakersForSubmission.value : allNakersForSelect.value;
+});
+
+const selectedNakerStats = computed(() => {
+  if (!reqForm.value.nama) return null;
+  const norm = reqForm.value.nama.trim().toLowerCase();
+  return submissionNakerOptions.value.find(n => (n.nama || '').trim().toLowerCase() === norm) || null;
+});
+
+const activeReqNakerStats = computed(() => {
+  return selectedNakerStats.value || (!isDcOrAdmin.value ? (mySubmissionKuota.value || myKuota.value) : null);
+});
+
+const isReqNakerEligibleForCuti = computed(() => {
+  const s = activeReqNakerStats.value;
+  return !s || s.eligible_cuti !== false;
+});
+
+const selectedCtdNakerStats = computed(() => {
+  if (!ctdForm.value.nama) return null;
+  const norm = ctdForm.value.nama.trim().toLowerCase();
+  return allNakersForSelect.value.find(n => (n.nama || '').trim().toLowerCase() === norm) || null;
+});
+
+// ─── TAB 4: JADWAL & MATRIKS REQUEST (TABEL & KALENDER HARIAN) ────
+const currentMonthKey = monthKeys[nowDate.getMonth()];
+
+const matrixLoading = ref(false);
+const matrixData = ref({
+  month: submissionPeriod.value.month,
+  year: submissionPeriod.value.year,
+  month_name: '',
+  days_in_month: 31,
+  status_filter: 'PENDING',
+  dates: [],
+  nakers: [],
+  daily_summary: {},
+  summary: {
+    total_naker_requesting: 0,
+    total_pending: 0,
+    total_approved: 0,
+    total_rejected: 0,
+    total_days_l: 0,
+    total_days_cuti: 0,
+    total_days_off: 0,
+  },
+  layanans: [],
+});
+
+const matrixMonth = ref(submissionPeriod.value.month);
+const matrixYear = ref(submissionPeriod.value.year);
+const isMatrixCurrentMonth = computed(() => Number(matrixMonth.value) === currentMonthDefault && Number(matrixYear.value) === currentYearDefault);
+const isMatrixNextMonth = computed(() => Number(matrixMonth.value) === Number(submissionPeriod.value.month) && Number(matrixYear.value) === Number(submissionPeriod.value.year));
+const specificDatesPlaceholder = computed(() => {
+  const ym = submissionPeriod.value.start_date.slice(0, 7);
+  return `Contoh: ${ym}-04, ${ym}-05, ${ym}-11`;
+});
+// 'PENDING' = Pengajuan Naker | 'FORECAST' = Forecast DC (ACC DC) | 'ACTUAL' = Jadwal Actual (ACC Perusahaan) | '' = Semua Status
+const matrixStatus = ref('PENDING');
+// 'excel' = Kalender Matriks Harian | 'table' = Daftar Baris Permohonan
+const matrixViewMode = ref('excel');
+const matrixLayanan = ref('');
+const matrixSearch = ref('');
+const matrixOnlyRequested = ref(true);
+const showExcelMetadataCols = ref(false);
+
+// ─── MODAL EDIT & CUSTOM JADWAL PER KOLOM / SEL (EASY-USE) ────────
+const showCellEditorModal = ref(false);
+const showAdvancedCellCustom = ref(false);
+const cellEditorForm = ref({
+  naker_nama: '',
+  naker_layanan: '',
+  naker_sisa_cuti: 12,
+  dayNum: 1,
+  date: '',
+  end_date: '',
+  action: 'SET', // 'SET' | 'CLEAR'
+  request_type: 'REQ_OFF', // 'REQ_OFF' | 'CUTI_TAHUNAN' | 'CTD'
+  schedule_status: 'FORECAST', // 'PENDING' | 'FORECAST' | 'ACTUAL'
+  notes: '',
+  has_existing: false,
+  existing_req_id: null,
+  existing_status: '',
+  existing_company_approved: false,
+  existing_type: '',
+});
+const savingCell = ref(false);
+
+// ─── TAB 5: VALIDASI & APPROVAL DESK CONTROL (DC) ─────────────────
+const requestsList = ref([]);
+const filterReqStatus = ref('PENDING');
+const filterReqLayanan = ref('');
+const filterReqType = ref('');
+const filterReqSearch = ref('');
+const reqViewMode = ref('list'); // Default ke 'list' (Tabel) sesuai permintaan user
+const reqPage = ref(1);
+const reqPerPage = ref(15);
+const reqTotalPages = ref(1);
+const reqTotalRecords = ref(0);
+const reqStatusCounts = ref({
+  pending: 0,
+  approved_sesuai: 0,
+  approved_switch: 0,
+  approved_total: 0,
+  rejected: 0,
+  all: 0,
+});
+const loadingRequests = ref(false);
+const submittingApproval = ref(false);
+
+// Modal Switch Tanggal oleh DC
+const showSwitchModal = ref(false);
+const switchTarget = ref(null);
+const switchDatesText = ref('');
+const switchNotes = ref('');
+
+// ─── TAB 6: FORM & RIWAYAT CTD (CUTI MENDADAK) ───────────────────
+const ctdForm = ref({
+  nama: auth.user?.name || '',
+  layanan: auth.user?.jabatan || '',
+  tanggal: getLocalTodayIso(),
+  alasan: '',
+});
+const ctdFormYear = computed(() => {
+  const t = (ctdForm.value.tanggal || '').trim();
+  return /^\d{4}/.test(t) ? t.slice(0, 4) : String(currentYearDefault);
+});
+const submittingCtd = ref(false);
+const ctdHistoryList = ref([]);
+
+// ─── MONTH OPTIONS ────────────────────────────────────────────────
+const monthOptions = [
+  { value: 1, label: 'Januari' },
+  { value: 2, label: 'Februari' },
+  { value: 3, label: 'Maret' },
+  { value: 4, label: 'April' },
+  { value: 5, label: 'Mei' },
+  { value: 6, label: 'Juni' },
+  { value: 7, label: 'Juli' },
+  { value: 8, label: 'Agustus' },
+  { value: 9, label: 'September' },
+  { value: 10, label: 'Oktober' },
+  { value: 11, label: 'November' },
+  { value: 12, label: 'Desember' },
+];
+
+// ─── METHODS: FETCH DATA ──────────────────────────────────────────
+
+async function fetchRekap() {
+  loading.value = true;
+  errorMsg.value = '';
+  try {
+    const params = {
+      tahun: rekapTahun.value,
+      page: currentPage.value,
+      per_page: perPage.value,
+    };
+    if (filterNama.value) params.search = filterNama.value;
+    if (filterLayanan.value) params.layanan = filterLayanan.value;
+    if (filterStatus.value) params.status = filterStatus.value;
+
+    const { data } = await api.get('/cuti/rekap', { params });
+    if (data.submission_period) {
+      submissionPeriod.value = data.submission_period;
+      if (
+        reqForm.value.start_date < data.submission_period.start_date ||
+        reqForm.value.start_date > data.submission_period.end_date
+      ) {
+        reqForm.value.start_date = data.submission_period.start_date;
+      }
+      if (
+        reqForm.value.end_date < data.submission_period.start_date ||
+        reqForm.value.end_date > data.submission_period.end_date ||
+        reqForm.value.end_date < reqForm.value.start_date
+      ) {
+        reqForm.value.end_date = reqForm.value.start_date;
+      }
+    }
+
+    summary.value      = data.summary;
+    nakerList.value    = data.data;
+    myKuota.value      = data.my_kuota || null;
+    if (!isDcOrAdmin.value) {
+      if (Number(rekapTahun.value) === Number(submissionPeriod.value.year)) {
+        mySubmissionKuota.value = myKuota.value;
+      } else {
+        api.get('/cuti/rekap', { params: { tahun: submissionPeriod.value.year, per_page: 1 } })
+          .then((res) => {
+            mySubmissionKuota.value = res.data?.my_kuota || null;
+          })
+          .catch(() => {});
+      }
+    }
+    if (data.rules) {
+      cutiRules.value = { ...cutiRules.value, ...data.rules };
+    }
+    layanansList.value = data.layanans || [];
+    if (Array.isArray(data.team_leaders)) {
+      teamLeadersList.value = data.team_leaders;
+    }
+    currentPage.value  = data.current_page;
+    totalPages.value   = data.last_page;
+    totalRecords.value = data.total;
+
+    if (!isDcOrAdmin.value && myKuota.value) {
+      reqForm.value.nama = myKuota.value.nama;
+      reqForm.value.layanan = myKuota.value.layanan || reqForm.value.layanan;
+    }
+
+    // Simpan semua naker untuk dropdown form pengelola (DC/SPV/Admin)
+    if (isDcOrAdmin.value && allNakersForSelect.value.length === 0) {
+      fetchAllNakersList();
+    }
+  } catch (err) {
+    console.error('Failed to fetch rekap cuti:', err);
+    errorMsg.value = err.response?.data?.message || 'Gagal memuat data rekap cuti.';
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function fetchAllNakersList() {
+  try {
+    const subYear = Number(submissionPeriod.value.year);
+    const reqs = [
+      api.get('/cuti/rekap', { params: { tahun: currentYearDefault, per_page: 1000 } }),
+    ];
+    if (subYear !== currentYearDefault) {
+      reqs.push(api.get('/cuti/rekap', { params: { tahun: subYear, per_page: 1000 } }));
+    }
+    const responses = await Promise.all(reqs);
+    allNakersForSelect.value = responses[0]?.data?.data || [];
+    nakersForSubmission.value = subYear !== currentYearDefault
+      ? (responses[1]?.data?.data || [])
+      : allNakersForSelect.value;
+
+    // Samakan reqForm.nama & ctdForm.nama secara case-insensitive agar akun DC/naker langsung terpilih
+    if (submissionNakerOptions.value.length && reqForm.value.nama) {
+      const targetNorm = reqForm.value.nama.trim().toLowerCase();
+      const matched = submissionNakerOptions.value.find(n => (n.nama || '').trim().toLowerCase() === targetNorm);
+      if (matched) {
+        reqForm.value.nama = matched.nama;
+        reqForm.value.layanan = matched.layanan || reqForm.value.layanan;
+      }
+    }
+    if (allNakersForSelect.value.length && ctdForm.value.nama) {
+      const ctdNorm = ctdForm.value.nama.trim().toLowerCase();
+      const matchedCtd = allNakersForSelect.value.find(n => (n.nama || '').trim().toLowerCase() === ctdNorm);
+      if (matchedCtd) {
+        ctdForm.value.nama = matchedCtd.nama;
+        ctdForm.value.layanan = matchedCtd.layanan || ctdForm.value.layanan;
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load all nakers list:', err);
+  }
+}
+
+async function fetchMyRequests() {
+  loadingMyRequests.value = true;
+  try {
+    const { data } = await api.get('/cuti/requests', { params: { mine: 1, per_page: 30 } });
+    myRequestsList.value = data?.data || [];
+  } catch (err) {
+    console.error('Failed to fetch my requests:', err);
+  } finally {
+    loadingMyRequests.value = false;
+  }
+}
+
+async function fetchScheduleMatrix() {
+  matrixLoading.value = true;
+  try {
+    const params = {
+      month: matrixMonth.value,
+      year: matrixYear.value,
+      status: matrixStatus.value,
+      only_requested: matrixOnlyRequested.value,
+    };
+    if (matrixLayanan.value) params.layanan = matrixLayanan.value;
+    if (matrixSearch.value) params.search = matrixSearch.value;
+
+    const { data } = await api.get('/cuti/schedule-matrix', { params });
+    matrixData.value = data;
+    if (Array.isArray(data.team_leaders) && data.team_leaders.length > 0) {
+      teamLeadersList.value = data.team_leaders;
+    }
+  } catch (err) {
+    console.error('Failed to fetch schedule matrix:', err);
+    errorMsg.value = err.response?.data?.message || 'Gagal memuat jadwal & matriks cuti/OFF.';
+  } finally {
+    matrixLoading.value = false;
+  }
+}
+
+let matrixSearchTimer = null;
+function onMatrixSearchInput() {
+  clearTimeout(matrixSearchTimer);
+  matrixSearchTimer = setTimeout(() => {
+    fetchScheduleMatrix();
+  }, 200);
+}
+
+function clearMatrixSearch() {
+  matrixSearch.value = '';
+  clearTimeout(matrixSearchTimer);
+  fetchScheduleMatrix();
+}
+
+function onLayananChange() {
+  // Bila user memilih layanan spesifik, tampilkan seluruh naker di tim/layanan tersebut agar tabel matriks tetap utuh
+  if (matrixLayanan.value) {
+    matrixOnlyRequested.value = false;
+  }
+  fetchScheduleMatrix();
+}
+
+async function fetchRequests() {
+  if (!isDcOrAdmin.value) {
+    return fetchMyRequests();
+  }
+  loadingRequests.value = true;
+  try {
+    const params = {
+      page: reqPage.value,
+      per_page: reqPerPage.value,
+    };
+    if (filterReqStatus.value) params.status = filterReqStatus.value;
+    if (filterReqLayanan.value) params.layanan = filterReqLayanan.value;
+    if (filterReqType.value) params.request_type = filterReqType.value;
+    if (filterReqSearch.value) params.search = filterReqSearch.value;
+
+    const { data } = await api.get('/cuti/requests', { params });
+    if (data && data.data) {
+      requestsList.value = data.data;
+      reqPage.value = data.current_page || 1;
+      reqTotalPages.value = data.last_page || 1;
+      reqTotalRecords.value = data.total || 0;
+      if (data.counts) {
+        reqStatusCounts.value = data.counts;
+      }
+    } else {
+      const list = Array.isArray(data) ? data : [];
+      requestsList.value = list;
+      reqTotalRecords.value = list.length;
+    }
+  } catch (err) {
+    console.error('Failed to fetch requests:', err);
+  } finally {
+    loadingRequests.value = false;
+  }
+}
+
+async function fetchCtdHistory() {
+  if (!isDcOrAdmin.value) return;
+  try {
+    const { data } = await api.get('/cuti/requests', {
+      params: { request_type: 'CTD', per_page: 20 },
+    });
+    ctdHistoryList.value = Array.isArray(data?.data) ? data.data : [];
+    if (data?.counts) {
+      reqStatusCounts.value = data.counts;
+    }
+  } catch (err) {
+    console.error('Failed to fetch CTD history:', err);
+  }
+}
+
+function refreshAfterMutation() {
+  fetchScheduleMatrix();
+  fetchMyRequests();
+  fetchRekap();
+  if (isDcOrAdmin.value) {
+    fetchRequests();
+    fetchCtdHistory();
+    fetchAllNakersList();
+  }
+}
+
+function handleTabChange(tab) {
+  if (!isDcOrAdmin.value && (tab === 'approval_dc' || tab === 'input_ctd' || tab === 'cuti_settings')) {
+    return;
+  }
+  activeTab.value = tab;
+  errorMsg.value = '';
+  successMsg.value = '';
+  if (tab === 'sisa_cuti' || tab === 'rekap_bulan') {
+    fetchRekap();
+  } else if (tab === 'jadwal_matriks') {
+    fetchScheduleMatrix();
+  } else if (tab === 'input_request') {
+    fetchMyRequests();
+    fetchRekap();
+  } else if (tab === 'approval_dc') {
+    fetchRequests();
+  } else if (tab === 'input_ctd') {
+    fetchCtdHistory();
+  }
+}
+
+function onCutiSettingsUpdated() {
+  fetchRekap();
+  if (isDcOrAdmin.value) {
+    fetchAllNakersList();
+    fetchRequests();
+    fetchCtdHistory();
+  }
+  fetchScheduleMatrix();
+  fetchMyRequests();
+}
+
+watch(isReqNakerEligibleForCuti, (eligible) => {
+  if (!eligible && reqForm.value.request_type === 'CUTI_TAHUNAN' && cutiRules.value.allow_req_off_below_tenure) {
+    reqForm.value.request_type = 'REQ_OFF';
+  }
+});
+
+// ─── METHODS: FORM PENGAJUAN CUTI & REQ OFF ───────────────────────
+
+function onNakerSelectForReq() {
+  const selected = submissionNakerOptions.value.find(n => n.nama === reqForm.value.nama);
+  if (selected) {
+    reqForm.value.layanan = selected.layanan || '';
+  }
+}
+
+function onNakerSelectForCtd() {
+  const selected = allNakersForSelect.value.find(n => n.nama === ctdForm.value.nama);
+  if (selected) {
+    ctdForm.value.layanan = selected.layanan || '';
+  }
+}
+
+function updateReqDays() {
+  if (reqForm.value.specific_dates_text.trim()) {
+    const arr = reqForm.value.specific_dates_text.split(',').map(s => s.trim()).filter(Boolean);
+    reqForm.value.total_days = arr.length > 0 ? arr.length : 1;
+    return;
+  }
+  if (reqForm.value.start_date && reqForm.value.end_date) {
+    if (reqForm.value.end_date < reqForm.value.start_date) {
+      reqForm.value.end_date = reqForm.value.start_date;
+    }
+    const s = new Date(reqForm.value.start_date);
+    const e = new Date(reqForm.value.end_date);
+    const diff = Math.round((e - s) / (1000 * 60 * 60 * 24)) + 1;
+    reqForm.value.total_days = diff > 0 ? diff : 1;
+  }
+}
+
+async function submitCutiRequest() {
+  if (!isDcOrAdmin.value && !reqForm.value.nama) {
+    reqForm.value.nama = auth.user?.name || '';
+    reqForm.value.layanan = myKuota.value?.layanan || reqForm.value.layanan || '';
+  }
+  if (!reqForm.value.nama) {
+    alert('Harap pilih nama tenaga kerja (naker).');
+    return;
+  }
+  if (!reqForm.value.alasan) {
+    alert('Harap isi alasan permohonan.');
+    return;
+  }
+
+  let datesArr = [];
+  if (reqForm.value.specific_dates_text.trim()) {
+    datesArr = reqForm.value.specific_dates_text.split(',').map(s => s.trim()).filter(Boolean);
+    const badFormat = datesArr.find(d => !/^\d{4}-\d{2}-\d{2}$/.test(d));
+    if (badFormat) {
+      errorMsg.value = `Format tanggal '${badFormat}' tidak valid. Gunakan format YYYY-MM-DD.`;
+      return;
+    }
+    const outOfRange = datesArr.find(d => d < submissionPeriod.value.start_date || d > submissionPeriod.value.end_date);
+    if (outOfRange) {
+      errorMsg.value = `Pengajuan Naker hanya dibuka untuk periode bulan depan (${submissionPeriod.value.label}: ${submissionPeriod.value.start_date} s/d ${submissionPeriod.value.end_date}). Tanggal ${outOfRange} berada di luar periode.`;
+      return;
+    }
+  } else {
+    if (!reqForm.value.start_date || !reqForm.value.end_date) {
+      errorMsg.value = 'Harap tentukan tanggal mulai dan tanggal selesai.';
+      return;
+    }
+    if (
+      reqForm.value.start_date < submissionPeriod.value.start_date ||
+      reqForm.value.start_date > submissionPeriod.value.end_date ||
+      reqForm.value.end_date < submissionPeriod.value.start_date ||
+      reqForm.value.end_date > submissionPeriod.value.end_date
+    ) {
+      errorMsg.value = `Jadwal pengajuan Naker hanya dibuka untuk bulan depan (${submissionPeriod.value.label}: ${submissionPeriod.value.start_date} s/d ${submissionPeriod.value.end_date}).`;
+      return;
+    }
+  }
+
+  submittingReq.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+
+  try {
+    const payload = {
+      nama: reqForm.value.nama,
+      layanan: reqForm.value.layanan,
+      request_type: reqForm.value.request_type,
+      start_date: reqForm.value.start_date,
+      end_date: reqForm.value.end_date,
+      dates_requested: datesArr.length > 0 ? datesArr : null,
+      total_days: reqForm.value.total_days,
+      alasan: reqForm.value.alasan,
+    };
+
+    const { data } = await api.post('/cuti/requests', payload);
+    successMsg.value = data.message || 'Permohonan berhasil dikirim ke antrean validasi Desk Control.';
+    reqForm.value.alasan = '';
+    reqForm.value.specific_dates_text = '';
+
+    // Arahkan filter matriks ke bulan pengajuan agar pengajuan langsung terlihat
+    const refDateStr = (datesArr[0] || reqForm.value.start_date || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(refDateStr)) {
+      matrixYear.value = Number(refDateStr.slice(0, 4));
+      matrixMonth.value = Number(refDateStr.slice(5, 7));
+    }
+
+    refreshAfterMutation();
+    if (isDcOrAdmin.value) {
+      // Auto pindah ke tab Jadwal & Matriks agar DC langsung melihat permohonan barunya
+      activeTab.value = 'jadwal_matriks';
+    }
+  } catch (err) {
+    errorMsg.value = err.response?.data?.message || 'Gagal mengajukan permohonan.';
+  } finally {
+    submittingReq.value = false;
+  }
+}
+
+// ─── METHODS: INPUT CTD (CUTI MENDADAK) ───────────────────────────
+
+async function submitCtd() {
+  if (!ctdForm.value.nama) {
+    alert('Harap pilih nama tenaga kerja yang mengambil CTD.');
+    return;
+  }
+  if (!confirm(`Konfirmasi CTD untuk ${ctdForm.value.nama} pada tanggal ${ctdForm.value.tanggal}? Kuota cuti tahunan akan langsung dipotong 1 hari.`)) {
+    return;
+  }
+
+  submittingCtd.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const { data } = await api.post('/cuti/ctd', ctdForm.value);
+    successMsg.value = data.message || 'Cuti Mendadak (CTD) berhasil dicatat dan memotong jatah cuti.';
+    ctdForm.value.alasan = '';
+    refreshAfterMutation();
+  } catch (err) {
+    errorMsg.value = err.response?.data?.message || 'Gagal mencatat CTD.';
+  } finally {
+    submittingCtd.value = false;
+  }
+}
+
+// ─── METHODS: APPROVAL & SWITCH JADWAL OLEH DESK CONTROL (DC) ────
+
+async function approveSesuai(reqItem) {
+  if (!confirm(`Setujui permohonan ${reqItem.request_type === 'REQ_OFF' ? 'Request OFF' : 'Cuti'} untuk ${reqItem.nama} SESUAI tanggal yang diajukan?`)) return;
+  submittingApproval.value = true;
+  try {
+    const { data } = await api.post(`/cuti/requests/${reqItem.id}/approve`, {
+      action: 'APPROVE_SESUAI',
+    });
+    alert(data.message);
+    refreshAfterMutation();
+  } catch (err) {
+    alert(err.response?.data?.message || 'Gagal memproses approval.');
+  } finally {
+    submittingApproval.value = false;
+  }
+}
+
+function openSwitchModal(reqItem) {
+  switchTarget.value = reqItem;
+  const activeDates = (reqItem.status === 'APPROVED_SWITCH' && reqItem.dates_approved?.length)
+    ? reqItem.dates_approved
+    : (reqItem.dates_requested?.length ? reqItem.dates_requested : [reqItem.start_date]);
+  switchDatesText.value = activeDates.join(', ');
+  switchNotes.value = reqItem.switch_notes || 'Jadwal cuti/OFF dialihkan/digeser oleh Desk Control untuk memenuhi kuota shift lantai operasional.';
+  showSwitchModal.value = true;
+}
+
+async function confirmSwitchApproval() {
+  if (!switchTarget.value) return;
+  const datesArr = switchDatesText.value
+    .split(',')
+    .map(s => s.trim())
+    .filter(s => s.length > 0);
+  if (datesArr.length === 0) {
+    alert('Harap masukkan minimal 1 tanggal format YYYY-MM-DD.');
+    return;
+  }
+
+  submittingApproval.value = true;
+  try {
+    const { data } = await api.post(`/cuti/requests/${switchTarget.value.id}/approve`, {
+      action: 'APPROVE_SWITCH',
+      dates_approved: datesArr,
+      switch_notes: switchNotes.value,
+    });
+    alert(data.message);
+    showSwitchModal.value = false;
+    refreshAfterMutation();
+  } catch (err) {
+    alert(err.response?.data?.message || 'Gagal menetapkan jadwal switch.');
+  } finally {
+    submittingApproval.value = false;
+  }
+}
+
+async function rejectRequest(reqItem) {
+  const reason = prompt(`Masukkan alasan penolakan permohonan ${reqItem.nama}:`);
+  if (reason === null) return;
+  submittingApproval.value = true;
+  try {
+    const { data } = await api.post(`/cuti/requests/${reqItem.id}/approve`, {
+      action: 'REJECT',
+      switch_notes: reason || 'Tidak disetujui oleh Desk Control.',
+    });
+    alert(data.message);
+    refreshAfterMutation();
+  } catch (err) {
+    alert(err.response?.data?.message || 'Gagal menolak permohonan.');
+  } finally {
+    submittingApproval.value = false;
+  }
+}
+
+// ─── METHODS: EDIT & CUSTOM JADWAL PER SEL / KOLOM (EASY-USE) ─────
+
+function openCellEditor(naker, dayNum, dateStr) {
+  if (!isDcOrAdmin.value) return;
+  const cell = naker.days?.[dayNum];
+  const targetDate = dateStr || `${matrixYear.value}-${String(matrixMonth.value).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+
+  const currentViewStatus = (matrixStatus.value === 'PENDING' || matrixStatus.value === 'ACTUAL')
+    ? matrixStatus.value
+    : 'FORECAST';
+
+  if (cell) {
+    cellEditorForm.value = {
+      naker_nama: naker.nama,
+      naker_layanan: naker.layanan,
+      naker_sisa_cuti: naker.sisa_cuti,
+      dayNum,
+      date: targetDate,
+      end_date: targetDate,
+      original_date: targetDate,
+      original_end_date: targetDate,
+      action: 'SET',
+      request_type: cell.request_type || (cell.type === 'L' ? 'REQ_OFF' : 'CUTI_TAHUNAN'),
+      schedule_status: cell.company_approved ? 'ACTUAL' : (cell.status === 'PENDING' ? 'PENDING' : 'FORECAST'),
+      notes: cell.company_notes || cell.switch_notes || cell.alasan || '',
+      has_existing: true,
+      existing_req_id: cell.request_id,
+      existing_status: cell.status,
+      existing_company_approved: cell.company_approved,
+      existing_type: cell.type || '',
+    };
+  } else {
+    // Empty cell: default ke status filter aktif saat ini
+    cellEditorForm.value = {
+      naker_nama: naker.nama,
+      naker_layanan: naker.layanan,
+      naker_sisa_cuti: naker.sisa_cuti,
+      dayNum,
+      date: targetDate,
+      end_date: targetDate,
+      original_date: targetDate,
+      original_end_date: targetDate,
+      action: 'SET',
+      request_type: 'REQ_OFF',
+      schedule_status: currentViewStatus,
+      notes: '',
+      has_existing: false,
+      existing_req_id: null,
+      existing_status: '',
+      existing_company_approved: false,
+      existing_type: '',
+    };
+  }
+  showAdvancedCellCustom.value = false;
+  showCellEditorModal.value = true;
+}
+
+function onStartDateChange() {
+  if (!cellEditorForm.value.date) return;
+  // Pertahankan durasi hari yang telah dipilih sebelumnya (default 1 hari)
+  const duration = cellDurationCount.value > 0 ? cellDurationCount.value : 1;
+  const d = new Date(cellEditorForm.value.date);
+  d.setDate(d.getDate() + (duration - 1));
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  cellEditorForm.value.end_date = `${yyyy}-${mm}-${dd}`;
+}
+
+function onEndDateChange() {
+  if (!cellEditorForm.value.date || !cellEditorForm.value.end_date) return;
+  if (cellEditorForm.value.end_date < cellEditorForm.value.date) {
+    cellEditorForm.value.end_date = cellEditorForm.value.date;
+  }
+}
+
+function setCellDuration(days) {
+  if (!cellEditorForm.value.date) return;
+  const d = new Date(cellEditorForm.value.date);
+  d.setDate(d.getDate() + (days - 1));
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  cellEditorForm.value.end_date = `${yyyy}-${mm}-${dd}`;
+}
+
+const cellDurationCount = computed(() => {
+  if (!cellEditorForm.value.date || !cellEditorForm.value.end_date) return 1;
+  const d1 = new Date(cellEditorForm.value.date);
+  const d2 = new Date(cellEditorForm.value.end_date);
+  const diffTime = d2.getTime() - d1.getTime();
+  const diffDays = Math.round(diffTime / (1000 * 3600 * 24)) + 1;
+  return diffDays > 0 ? diffDays : 1;
+});
+
+const isDateShifted = computed(() => {
+  if (!cellEditorForm.value.original_date || !cellEditorForm.value.date) return false;
+  return cellEditorForm.value.date !== cellEditorForm.value.original_date ||
+    (cellEditorForm.value.end_date && cellEditorForm.value.original_end_date && cellEditorForm.value.end_date !== cellEditorForm.value.original_end_date);
+});
+
+async function quickApplyCell(type, statusOverride = null, action = 'SET') {
+  cellEditorForm.value.action = action;
+  if (action === 'SET') {
+    cellEditorForm.value.request_type = type;
+    if (statusOverride) {
+      cellEditorForm.value.schedule_status = statusOverride;
+    } else if (!cellEditorForm.value.schedule_status) {
+      cellEditorForm.value.schedule_status = (matrixStatus.value === 'PENDING' || matrixStatus.value === 'ACTUAL')
+        ? matrixStatus.value
+        : 'FORECAST';
+    }
+  }
+  await submitCellEditor();
+}
+
+async function quickClearCell() {
+  cellEditorForm.value.action = 'CLEAR';
+  await submitCellEditor();
+}
+
+// Kompatibilitas untuk pemanggilan lama jika ada
+function onCellClick(naker, dayNum) {
+  openCellEditor(naker, dayNum);
+}
+
+async function submitCellEditor() {
+  savingCell.value = true;
+  try {
+    const targetStatus = cellEditorForm.value.schedule_status || ((matrixStatus.value === 'PENDING' || matrixStatus.value === 'ACTUAL') ? matrixStatus.value : 'FORECAST');
+    const isShifted = isDateShifted.value;
+    const payload = {
+      nama: cellEditorForm.value.naker_nama,
+      date: cellEditorForm.value.date,
+      end_date: cellEditorForm.value.end_date || cellEditorForm.value.date,
+      original_date: cellEditorForm.value.has_existing ? cellEditorForm.value.original_date : null,
+      original_end_date: cellEditorForm.value.has_existing ? cellEditorForm.value.original_end_date : null,
+      action: cellEditorForm.value.action,
+      request_type: cellEditorForm.value.request_type,
+      schedule_status: targetStatus,
+      notes: cellEditorForm.value.notes,
+      layanan: cellEditorForm.value.naker_layanan,
+      existing_req_id: cellEditorForm.value.existing_req_id,
+      is_shifted: isShifted,
+    };
+    const { data } = await api.post('/cuti/update-schedule-cell', payload);
+    showCellEditorModal.value = false;
+
+    // KUNCI UTAMA: Jika status jadwal yang baru disimpan berbeda dengan filter matriks saat ini,
+    // alihkan matrixStatus ke status tersebut agar sel yang baru ditandai LANGSUNG TERLIHAT!
+    if (payload.action === 'SET' && matrixStatus.value !== '' && matrixStatus.value !== targetStatus) {
+      matrixStatus.value = targetStatus;
+    }
+
+    await fetchScheduleMatrix();
+    fetchMyRequests();
+    fetchRekap();
+    if (isDcOrAdmin.value) {
+      fetchRequests();
+      fetchCtdHistory();
+      fetchAllNakersList();
+    }
+  } catch (err) {
+    console.error('Failed to update schedule cell:', err);
+    alert(err.response?.data?.message || 'Gagal memperbarui jadwal.');
+  } finally {
+    savingCell.value = false;
+  }
+}
+
+async function clearCellSchedule() {
+  await quickClearCell();
+}
+
+async function setCellToActual() {
+  cellEditorForm.value.schedule_status = 'ACTUAL';
+  cellEditorForm.value.action = 'SET';
+  await submitCellEditor();
+}
+
+function onModalKeyDown(e) {
+  if (showProfileModal.value && e.key === 'Escape') {
+    e.preventDefault();
+    showProfileModal.value = false;
+    return;
+  }
+  if (showBulkTlModal.value && e.key === 'Escape') {
+    e.preventDefault();
+    showBulkTlModal.value = false;
+    return;
+  }
+  if (showSwitchModal.value && e.key === 'Escape') {
+    e.preventDefault();
+    showSwitchModal.value = false;
+    return;
+  }
+  if (!showCellEditorModal.value) return;
+  if (['TEXTAREA', 'INPUT', 'SELECT', 'BUTTON'].includes(e.target?.tagName)) {
+    if (e.key === 'Escape') {
+      showCellEditorModal.value = false;
+    }
+    return;
+  }
+
+  if (e.key === '1' || e.key === 'l' || e.key === 'L') {
+    e.preventDefault();
+    quickApplyCell('REQ_OFF');
+  } else if (e.key === '2' || e.key === 'c' || e.key === 'C') {
+    e.preventDefault();
+    quickApplyCell('CUTI_TAHUNAN');
+  } else if (e.key === '3' || e.key === 'm' || e.key === 'M') {
+    e.preventDefault();
+    quickApplyCell('CTD');
+  } else if (e.key === '4' || e.key === 'a' || e.key === 'A') {
+    e.preventDefault();
+    quickApplyCell(cellEditorForm.value.request_type || 'REQ_OFF', 'ACTUAL');
+  } else if (e.key === 'Delete' || e.key === 'Backspace' || e.key === '0') {
+    e.preventDefault();
+    quickClearCell();
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    submitCellEditor();
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    showCellEditorModal.value = false;
+  }
+}
+
+async function confirmBatchApproveCompany() {
+  if (!confirm(`Sahkan seluruh jadwal Forecast pada periode ${matrixData.value.month_name} menjadi Jadwal Actual (ACC Perusahaan)?`)) {
+    return;
+  }
+  try {
+    const { data } = await api.post('/cuti/batch-approve-company', {
+      month: matrixMonth.value,
+      year: matrixYear.value,
+      notes: 'Disetujui Resmi oleh Manajemen Perusahaan',
+    });
+    alert(data.message);
+    await fetchScheduleMatrix();
+    fetchMyRequests();
+    if (isDcOrAdmin.value) {
+      fetchRequests();
+      fetchCtdHistory();
+    }
+  } catch (err) {
+    alert(err.response?.data?.message || 'Gagal mengesahkan jadwal ke Actual.');
+  }
+}
+
+async function approveCompanySingle(reqItem) {
+  try {
+    const { data } = await api.post('/cuti/batch-approve-company', {
+      request_ids: [reqItem.id],
+      notes: 'Disetujui Resmi oleh Perusahaan',
+    });
+    alert(data.message);
+    if (showCellEditorModal.value) showCellEditorModal.value = false;
+    await fetchScheduleMatrix();
+    fetchMyRequests();
+    if (isDcOrAdmin.value) {
+      fetchRequests();
+      fetchCtdHistory();
+    }
+  } catch (err) {
+    alert(err.response?.data?.message || 'Gagal mengesahkan jadwal.');
+  }
+}
+
+// ─── METHODS: NAVIGASI BULAN ──────────────────────────────────────
+
+function prevMonth() {
+  if (matrixMonth.value === 1) {
+    matrixMonth.value = 12;
+    matrixYear.value -= 1;
+  } else {
+    matrixMonth.value -= 1;
+  }
+  fetchScheduleMatrix();
+}
+
+function nextMonth() {
+  if (matrixMonth.value === 12) {
+    matrixMonth.value = 1;
+    matrixYear.value += 1;
+  } else {
+    matrixMonth.value += 1;
+  }
+  fetchScheduleMatrix();
+}
+
+function jumpToCurrentMonth() {
+  matrixMonth.value = currentMonthDefault;
+  matrixYear.value = currentYearDefault;
+  fetchScheduleMatrix();
+}
+
+function jumpToNextMonth() {
+  matrixMonth.value = Number(submissionPeriod.value.month);
+  matrixYear.value = Number(submissionPeriod.value.year);
+  fetchScheduleMatrix();
+}
+
+// ─── METHODS: PROFIL OPERASIONAL NAKER (FINGER & TEAM LEADER) ────
+
+function openProfileModal(item) {
+  if (!isDcOrAdmin.value) return;
+  profileForm.value = {
+    kuota_id: item.id || item.kuota_id || null,
+    user_id: item.user_id || null,
+    nama: item.nama || '',
+    username_sip: item.username_sip || '',
+    finger_id: item.finger_id || '',
+    team_leader: item.team_leader || '',
+    gender: item.gender || 'PRIA',
+    layanan: item.layanan || '',
+  };
+  showProfileModal.value = true;
+}
+
+async function saveNakerProfile() {
+  savingProfile.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const { data } = await api.post('/cuti/naker-profile', {
+      kuota_id: profileForm.value.kuota_id,
+      user_id: profileForm.value.user_id,
+      nama: profileForm.value.nama,
+      finger_id: profileForm.value.finger_id,
+      team_leader: profileForm.value.team_leader,
+      gender: profileForm.value.gender,
+      layanan: profileForm.value.layanan,
+    });
+    showProfileModal.value = false;
+    successMsg.value = data.message || 'Data operasional naker berhasil disimpan.';
+    refreshAfterMutation();
+  } catch (err) {
+    errorMsg.value = err.response?.data?.message || 'Gagal menyimpan data operasional naker.';
+  } finally {
+    savingProfile.value = false;
+  }
+}
+
+function openBulkTlModal() {
+  if (!isDcOrAdmin.value) return;
+  bulkTlForm.value = {
+    layanan: filterLayanan.value || layanansList.value[0] || '',
+    team_leader: '',
+  };
+  showBulkTlModal.value = true;
+}
+
+async function saveBulkTeamLeader() {
+  if (!bulkTlForm.value.layanan) return;
+  savingBulkTl.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const { data } = await api.post('/cuti/naker-profile', {
+      bulk_layanan: bulkTlForm.value.layanan,
+      team_leader: bulkTlForm.value.team_leader,
+    });
+    showBulkTlModal.value = false;
+    successMsg.value = data.message || 'Team Leader layanan berhasil diperbarui.';
+    refreshAfterMutation();
+  } catch (err) {
+    errorMsg.value = err.response?.data?.message || 'Gagal menetapkan Team Leader massal.';
+  } finally {
+    savingBulkTl.value = false;
+  }
+}
+
+// ─── METHODS: EXPORT EXCEL (.XLSX) ────────────────────────────────
+
+async function exportMatrixToExcel() {
+  if (!matrixData.value || !matrixData.value.nakers || exportingExcel.value) return;
+  exportingExcel.value = true;
+  errorMsg.value = '';
+  try {
+    await exportDigiDcMatrixExcel({
+      matrixData: matrixData.value,
+      selectedLayanan: matrixLayanan.value,
+      statusFilter: matrixStatus.value,
+      splitByLayanan: true,
+    });
+  } catch (err) {
+    console.error('Export matrix Excel error:', err);
+    errorMsg.value = 'Gagal mengekspor matriks ke Excel (.xlsx).';
+  } finally {
+    exportingExcel.value = false;
+  }
+}
+
+async function exportRekapExcel() {
+  if (exportingExcel.value) return;
+  exportingExcel.value = true;
+  errorMsg.value = '';
+  try {
+    const params = { tahun: rekapTahun.value, page: 1, per_page: 1000 };
+    if (filterNama.value) params.search = filterNama.value;
+    if (filterLayanan.value) params.layanan = filterLayanan.value;
+    if (filterStatus.value) params.status = filterStatus.value;
+    const { data } = await api.get('/cuti/rekap', { params });
+    await exportRekapCutiExcel({
+      nakers: data.data || [],
+      monthKeys,
+      title: filterLayanan.value
+        ? `REKAP CUTI ${rekapTahun.value} - ${filterLayanan.value.toUpperCase()}`
+        : `REKAP SISA CUTI & PEMAKAIAN BULANAN ${rekapTahun.value}`,
+    });
+  } catch (err) {
+    console.error('Export rekap Excel error:', err);
+    errorMsg.value = 'Gagal mengekspor rekap cuti ke Excel (.xlsx).';
+  } finally {
+    exportingExcel.value = false;
+  }
+}
+
+function formatRequestDates(req) {
+  if (!req) return '-';
+  const arr = Array.isArray(req.dates_requested) && req.dates_requested.length
+    ? req.dates_requested
+    : (req.start_date ? (req.end_date && req.end_date !== req.start_date ? [`${req.start_date} s/d ${req.end_date}`] : [req.start_date]) : []);
+  return arr.length ? arr.join(', ') : `Req #${req.id}`;
+}
+
+function formatDate(d) {
+  if (!d) return '-';
+  return new Date(d).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+// ─── LIFECYCLE ────────────────────────────────────────────────────
+onMounted(() => {
+  fetchScheduleMatrix();
+  fetchRekap();
+  fetchMyRequests();
+  if (isDcOrAdmin.value) {
+    fetchRequests();
+    fetchCtdHistory();
+  }
+  window.addEventListener('keydown', onModalKeyDown);
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onModalKeyDown);
+});
+</script>
+
+<template>
+  <div class="dc-cuti-page-wrap">
+
+    <!-- ─── 1. Header Sesuai Tema Aplikasi ─── -->
+    <div class="dc-page-header-card">
+      <div class="dc-header-left">
+        <div class="dc-brand-badges">
+          <span class="brand-chip chip-danantara">
+            <span class="danantara-dot"></span>
+            Danantara Indonesia
+          </span>
+          <span class="brand-chip chip-pln">
+            ⚡ PLN Icon Plus
+          </span>
+          <span class="brand-chip chip-iconnet">
+            📶 ICONNET SMG
+          </span>
+        </div>
+
+        <h1 class="dc-main-title">
+          {{ isDcOrAdmin ? 'Digi DC \u2014 Monitoring Cuti & Request OFF' : 'Monitoring Cuti & Request OFF' }}
+        </h1>
+        <p class="dc-main-subtitle">
+          <template v-if="isDcOrAdmin">
+            Rekap kuota cuti seluruh naker ({{ cutiRules.annual_quota }} hari/tahun), matriks jadwal cuti &amp; request libur (OFF), validasi Desk Control, dan pencatatan CTD.
+          </template>
+          <template v-else>
+            Standar cuti tahunan {{ cutiRules.annual_quota }} hari/tahun (syarat minimal kerja {{ cutiRules.min_tenure_months }} bulan). Ajukan Cuti atau Request OFF dan pantau jadwal Desk Control.
+          </template>
+        </p>
+      </div>
+
+      <div class="dc-header-right">
+        <!-- Live Clock BMKG Widget -->
+        <div class="bmkg-telemetry-badge" title="Jam Resmi BMKG">
+          <span class="clock-icon">🕒</span>
+          <span class="clock-text">{{ timeDisplay }} WIB</span>
+          <span class="sync-indicator" :class="{ 'synced': isServerSynced }"></span>
+        </div>
+
+        <!-- Refresh Button Sesuai Tema -->
+        <button class="btn-refresh-theme" @click="refreshAfterMutation()" :disabled="loading || matrixLoading" title="Refresh seluruh data">
+          <svg :class="{ 'spin-anim': loading || matrixLoading }" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <polyline points="1 20 1 14 7 14"></polyline>
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+          </svg>
+          <span>{{ loading || matrixLoading ? 'Memuat...' : 'Refresh' }}</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- ─── 1B. Kartu Saldo Cuti Pribadi (DC & Seluruh Naker) ─── -->
+    <div v-if="myKuota" class="my-quota-banner">
+      <div class="my-quota-identity">
+        <div class="my-quota-eyebrow">
+          <span class="role-chip-self" :class="isDcOrAdmin ? 'chip-dc' : 'chip-naker'">
+            {{ isDcOrAdmin ? `${auth.user?.role || 'DC'} • Pengelola & Naker` : `${auth.user?.role || 'Naker'} • Jatah ${cutiRules.annual_quota} Hari/Thn` }}
+          </span>
+          <span v-if="myKuota.layanan" class="layanan-chip-self">{{ myKuota.layanan }}</span>
+          <span v-if="myKuota.eligible_cuti === false" class="mqp-elig-chip is-blocked">
+            ✕ Belum {{ cutiRules.min_tenure_months }} Bln ({{ myKuota.tenure_label || 'Masa kerja kurang' }})
+          </span>
+          <span v-else-if="myKuota.join_date" class="mqp-elig-chip is-ok">
+            ✓ Masa Kerja {{ myKuota.tenure_label }}
+          </span>
+        </div>
+        <div class="my-quota-name-row">
+          <strong>Saldo Cuti Tahunan Saya:</strong>
+          <span>{{ myKuota.nama }}</span>
+        </div>
+      </div>
+
+      <div class="my-quota-stats">
+        <div class="my-quota-pill pill-hak">
+          <span class="mqp-label">Hak Tahunan</span>
+          <strong class="mqp-val">{{ myKuota.hak_cuti ?? 12 }} Hari</strong>
+        </div>
+        <div class="my-quota-pill pill-used">
+          <span class="mqp-label">Terpakai</span>
+          <strong class="mqp-val">{{ myKuota.cuti_diambil ?? 0 }} Hari</strong>
+        </div>
+        <div
+          class="my-quota-pill pill-rem"
+          :class="{ 'is-empty': (myKuota.sisa_cuti ?? 0) <= 0, 'is-low': (myKuota.sisa_cuti ?? 0) > 0 && (myKuota.sisa_cuti ?? 0) <= 3 }"
+        >
+          <span class="mqp-label">Sisa Cuti</span>
+          <strong class="mqp-val">{{ myKuota.sisa_cuti ?? 12 }} Hari</strong>
+        </div>
+        <button
+          type="button"
+          class="btn-submit-my-req"
+          @click="handleTabChange('input_request')"
+        >
+          + Ajukan Cuti / OFF
+        </button>
+      </div>
+    </div>
+
+    <!-- ─── 2. Segmented Navigation Tabs Sesuai Tema Aplikasi ─── -->
+    <div class="dc-nav-tab-container">
+      <div class="dc-segmented-nav">
+        <!-- TAB 1: Sisa Cuti 2026 -->
+        <button
+          class="seg-tab-btn"
+          :class="{ active: activeTab === 'sisa_cuti' }"
+          @click="handleTabChange('sisa_cuti')"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="9"></rect>
+            <rect x="14" y="3" width="7" height="5"></rect>
+            <rect x="14" y="12" width="7" height="9"></rect>
+            <rect x="3" y="16" width="7" height="5"></rect>
+          </svg>
+          <span>{{ isDcOrAdmin ? `Sisa Cuti ${rekapTahun}` : `Saldo Cuti Saya (${rekapTahun})` }}</span>
+        </button>
+
+        <!-- TAB 2: Rekap Bulanan -->
+        <button
+          class="seg-tab-btn"
+          :class="{ active: activeTab === 'rekap_bulan' }"
+          @click="handleTabChange('rekap_bulan')"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
+            <line x1="16" y1="2" x2="16" y2="6"></line>
+            <line x1="8" y1="2" x2="8" y2="6"></line>
+            <line x1="3" y1="10" x2="21" y2="10"></line>
+          </svg>
+          <span>Rekap Bulanan</span>
+        </button>
+
+        <!-- TAB 3: Form Pengajuan Cuti & Req OFF -->
+        <button
+          class="seg-tab-btn"
+          :class="{ active: activeTab === 'input_request' }"
+          @click="handleTabChange('input_request')"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 20h9"></path>
+            <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+          </svg>
+          <span>Pengajuan Cuti &amp; Req OFF</span>
+        </button>
+
+        <!-- TAB 4: JADWAL & MATRIKS REQUEST (TABEL & KALENDER HARIAN) -->
+        <button
+          class="seg-tab-btn highlight-tab"
+          :class="{ active: activeTab === 'jadwal_matriks' }"
+          @click="handleTabChange('jadwal_matriks')"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+            <line x1="3" y1="9" x2="21" y2="9"></line>
+            <line x1="3" y1="15" x2="21" y2="15"></line>
+            <line x1="9" y1="3" x2="9" y2="21"></line>
+            <line x1="15" y1="3" x2="15" y2="21"></line>
+          </svg>
+          <span>Jadwal &amp; Matriks Request</span>
+          <span v-if="matrixData.summary?.total_pending > 0" class="seg-badge-count" title="Permohonan belum di-ACC">
+            {{ matrixData.summary.total_pending }}
+          </span>
+        </button>
+
+        <!-- TAB 5: Validasi & Approval DC (Khusus DC / SPV / Admin) -->
+        <button
+          v-if="isDcOrAdmin"
+          class="seg-tab-btn"
+          :class="{ active: activeTab === 'approval_dc' }"
+          @click="handleTabChange('approval_dc')"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+          </svg>
+          <span>Validasi &amp; Approval DC</span>
+          <span v-if="reqStatusCounts.pending > 0" class="seg-badge-count">
+            {{ reqStatusCounts.pending }}
+          </span>
+        </button>
+
+        <!-- TAB 6: CTD (Cuti Mendadak - Khusus DC / SPV / Admin) -->
+        <button
+          v-if="isDcOrAdmin"
+          class="seg-tab-btn"
+          :class="{ active: activeTab === 'input_ctd' }"
+          @click="handleTabChange('input_ctd')"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+            <line x1="12" y1="9" x2="12" y2="13"></line>
+            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+          </svg>
+          <span>CTD (Cuti Mendadak)</span>
+        </button>
+
+        <!-- TAB 7: SETTING KUOTA & RULES (Khusus DC / SPV / Admin) -->
+        <button
+          v-if="isDcOrAdmin"
+          class="seg-tab-btn"
+          :class="{ active: activeTab === 'cuti_settings' }"
+          @click="handleTabChange('cuti_settings')"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>Setting Kuota &amp; Rules</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Feedback Alerts -->
+    <div v-if="successMsg" class="theme-alert alert-success">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
+      <span>{{ successMsg }}</span>
+      <button @click="successMsg=''" class="alert-close-btn">&times;</button>
+    </div>
+    <div v-if="errorMsg" class="theme-alert alert-danger">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+      <span>{{ errorMsg }}</span>
+      <button @click="errorMsg=''" class="alert-close-btn">&times;</button>
+    </div>
+
+    <!-- ═══════════════════════════════════════════════════
+         TAB 4: JADWAL & MATRIKS REQUEST (TABEL & KALENDER HARIAN)
+         Visualisasi persis seperti OUTPUT REQ CUTI & OFF.xlsx
+    ════════════════════════════════════════════════════ -->
+    <section v-if="activeTab === 'jadwal_matriks'" class="dc-tab-body">
+
+      <!-- Status Toggle: Pengajuan Naker (Pending) vs Forecast DC vs Actual Perusahaan vs Semua -->
+      <div class="matrix-status-header-card">
+        <div class="matrix-status-selector">
+          <button
+            class="matrix-status-pill"
+            :class="{ active: matrixStatus === 'PENDING' }"
+            @click="matrixStatus = 'PENDING'; fetchScheduleMatrix();"
+            title="Visualisasi jadwal mentah yang diajukan dari naker"
+          >
+            <span class="status-indicator-dot dot-pending"></span>
+            <span>⏳ Pengajuan Naker (Pending)</span>
+            <span class="status-pill-badge badge-pending">{{ matrixData.summary?.total_pending || 0 }}</span>
+          </button>
+
+          <button
+            class="matrix-status-pill"
+            :class="{ active: matrixStatus === 'FORECAST' || matrixStatus === 'APPROVED' }"
+            @click="matrixStatus = 'FORECAST'; fetchScheduleMatrix();"
+            title="Visualisasi jadwal yang sudah di-ACC DC (Forecast) untuk diajukan ke perusahaan"
+          >
+            <span class="status-indicator-dot dot-approved"></span>
+            <span>📊 Forecast DC (ACC DC)</span>
+            <span class="status-pill-badge badge-approved">{{ matrixData.summary?.total_forecast || matrixData.summary?.total_approved || 0 }}</span>
+          </button>
+
+          <button
+            class="matrix-status-pill"
+            :class="{ active: matrixStatus === 'ACTUAL' }"
+            @click="matrixStatus = 'ACTUAL'; fetchScheduleMatrix();"
+            title="Visualisasi jadwal final yang sudah resmi di-ACC dari Perusahaan"
+          >
+            <span class="status-indicator-dot dot-actual"></span>
+            <span>🏢 Jadwal Actual (ACC Perusahaan)</span>
+            <span class="status-pill-badge badge-actual">{{ matrixData.summary?.total_actual || 0 }}</span>
+          </button>
+
+          <button
+            class="matrix-status-pill"
+            :class="{ active: matrixStatus === '' }"
+            @click="matrixStatus = ''; fetchScheduleMatrix();"
+            title="Visualisasi gabungan seluruh permohonan & jadwal"
+          >
+            <span>📋 Semua Jadwal</span>
+            <span class="status-pill-badge badge-all">{{ matrixData.summary?.total_all || (matrixData.summary?.total_pending + matrixData.summary?.total_approved) || 0 }}</span>
+          </button>
+        </div>
+
+        <!-- Mode Tampilan: Kalender Matriks vs Tabel Permohonan -->
+        <div class="matrix-viewmode-toggle">
+          <button
+            class="view-mode-btn"
+            :class="{ active: matrixViewMode === 'excel' }"
+            @click="matrixViewMode = 'excel'"
+            title="Tampilan Kalender / Matriks Bulanan persis seperti file Excel"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+            <span>Kalender Matriks (Excel View)</span>
+          </button>
+          <button
+            class="view-mode-btn"
+            :class="{ active: matrixViewMode === 'table' }"
+            @click="matrixViewMode = 'table'"
+            title="Tampilan Tabel Rincian Permohonan"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+            <span>Daftar Tabel</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- KPI Summary Cards -->
+      <div class="dc-kpi-grid">
+        <div class="dc-kpi-card border-blue">
+          <span class="kpi-label">TOTAL NAKER TERJADWAL</span>
+          <div class="kpi-number">{{ matrixData.summary?.total_naker_requesting || 0 }} <span class="kpi-unit">Naker</span></div>
+          <span class="kpi-meta">
+            {{ matrixLayanan ? ((matrixData.summary?.total_nakers_in_layanan || matrixData.nakers?.length || 0) + ' Naker Terdaftar di ' + matrixLayanan) : 'Memiliki permohonan aktif' }}
+          </span>
+        </div>
+
+        <div class="dc-kpi-card border-sky">
+          <span class="kpi-label">REQUEST OFF / LIBUR (L)</span>
+          <div class="kpi-number text-sky">{{ matrixData.summary?.total_days_l || 0 }} <span class="kpi-unit">Hari</span></div>
+          <span class="kpi-meta">Disimbolkan sebagai huruf 'L'</span>
+        </div>
+
+        <div class="dc-kpi-card border-purple">
+          <span class="kpi-label">CUTI TAHUNAN &amp; CTD</span>
+          <div class="kpi-number text-purple">
+            {{ (matrixData.summary?.total_days_cuti || 0) + (matrixData.summary?.total_days_ctd || 0) }}
+            <span class="kpi-unit">Hari</span>
+          </div>
+          <span class="kpi-meta">
+            CUTI: {{ matrixData.summary?.total_days_cuti || 0 }} hr &bull; CTD: {{ matrixData.summary?.total_days_ctd || 0 }} hr
+          </span>
+        </div>
+
+        <div class="dc-kpi-card" :class="matrixStatus === 'PENDING' ? 'border-amber' : (matrixStatus === 'FORECAST' || matrixStatus === 'APPROVED') ? 'border-blue' : matrixStatus === 'ACTUAL' ? 'border-green' : 'border-slate'">
+          <span class="kpi-label">STATUS AKTIF YANG DITAMPILKAN</span>
+          <div class="kpi-number" :class="matrixStatus === 'PENDING' ? 'text-amber' : (matrixStatus === 'FORECAST' || matrixStatus === 'APPROVED') ? 'text-blue' : matrixStatus === 'ACTUAL' ? 'text-green' : 'text-slate'">
+            {{ matrixStatus === 'PENDING' ? 'PENGAJUAN NAKER' : (matrixStatus === 'FORECAST' || matrixStatus === 'APPROVED') ? 'FORECAST DC' : matrixStatus === 'ACTUAL' ? 'JADWAL ACTUAL' : 'SEMUA JADWAL' }}
+          </div>
+          <span class="kpi-meta">
+            {{ matrixStatus === 'PENDING' ? 'Jadwal mentah diajukan dari naker' : (matrixStatus === 'FORECAST' || matrixStatus === 'APPROVED') ? 'Jadwal di-ACC DC untuk diajukan ke perusahaan' : matrixStatus === 'ACTUAL' ? 'Jadwal final resmi disetujui perusahaan' : 'Gabungan seluruh status permohonan' }}
+          </span>
+        </div>
+      </div>
+
+      <!-- Toolbar Matriks: Navigasi Bulan, Filter Layanan, Search & Export -->
+      <div class="section-card card matrix-container-card">
+        <div class="matrix-toolbar-header">
+          <!-- Month & Year Controls -->
+          <div class="month-nav-group">
+            <button class="btn-month-nav" @click="prevMonth" title="Bulan Sebelumnya">&larr;</button>
+            <div class="month-selector-wrap">
+              <select v-model="matrixMonth" @change="fetchScheduleMatrix" class="matrix-select">
+                <option v-for="m in monthOptions" :key="m.value" :value="m.value">{{ m.label }}</option>
+              </select>
+              <input
+                v-model.number="matrixYear"
+                @change="fetchScheduleMatrix"
+                type="number"
+                min="2020"
+                max="2050"
+                class="matrix-year-input"
+              />
+            </div>
+            <button class="btn-month-nav" @click="nextMonth" title="Bulan Berikutnya">&rarr;</button>
+            <button
+              type="button"
+              class="btn-month-quick"
+              :class="{ active: isMatrixCurrentMonth }"
+              @click="jumpToCurrentMonth"
+              title="Lihat jadwal bulan berjalan"
+            >
+              Bulan Ini
+            </button>
+            <button
+              type="button"
+              class="btn-month-quick"
+              :class="{ active: isMatrixNextMonth }"
+              @click="jumpToNextMonth"
+              :title="`Lihat periode pengajuan aktif (${submissionPeriod.label})`"
+            >
+              Bulan Depan
+            </button>
+          </div>
+
+          <!-- Filter Layanan & Search Bar -->
+          <div class="matrix-filter-group">
+            <div class="filter-layanan-wrap">
+              <label class="filter-micro-label">Layanan:</label>
+              <select v-model="matrixLayanan" @change="onLayananChange" class="matrix-select">
+                <option value="">Semua Layanan</option>
+                <option v-for="lay in matrixData.layanans" :key="lay" :value="lay">{{ lay }}</option>
+              </select>
+            </div>
+
+            <!-- Search Bar -->
+            <div class="matrix-search-box">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#64748b" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input
+                v-model="matrixSearch"
+                @input="onMatrixSearchInput"
+                type="text"
+                placeholder="Cari nama naker, akun SIP..."
+                class="matrix-search-input"
+              />
+              <button v-if="matrixSearch" @click="clearMatrixSearch" class="btn-clear-search">&times;</button>
+            </div>
+
+            <!-- Checkbox Hanya Naker Bermohon -->
+            <label class="checkbox-naker-toggle" title="Sembunyikan naker yang tidak memiliki permohonan pada bulan ini">
+              <input type="checkbox" v-model="matrixOnlyRequested" @change="fetchScheduleMatrix" />
+              <span>Hanya yang bermohon</span>
+            </label>
+
+            <!-- Toggle Kolom Lengkap (Excel) -->
+            <label
+              v-if="matrixViewMode === 'excel'"
+              class="checkbox-naker-toggle"
+              title="Tampilkan seluruh kolom identitas Excel (Username SIP, No Finger, JK, Level, Team Leader)"
+            >
+              <input type="checkbox" v-model="showExcelMetadataCols" />
+              <span>Kolom Excel Lengkap</span>
+            </label>
+
+            <!-- Tombol Sahkan Forecast menjadi Actual (ACC Perusahaan) -->
+            <button
+              v-if="isDcOrAdmin"
+              class="btn-act-company-batch"
+              @click="confirmBatchApproveCompany"
+              title="Sahkan seluruh jadwal Forecast bulan ini menjadi Jadwal Actual (ACC Perusahaan)"
+            >
+              🏢 Sahkan Actual Perusahaan
+            </button>
+
+            <!-- Export Excel Button -->
+            <button
+              class="btn-export-excel"
+              @click="exportMatrixToExcel"
+              :disabled="exportingExcel"
+              title="Unduh Matriks Jadwal format lengkap ke file Excel (.xlsx)"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>{{ exportingExcel ? 'Mengekspor...' : 'Ekspor .xlsx (Format DC)' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Status Switcher Bar (Sticky di Toolbar agar selalu terlihat saat scroll) -->
+        <div class="matrix-sticky-status-bar">
+          <div class="mst-left">
+            <span class="mst-label">STATUS TAMPILAN:</span>
+            <div class="mst-pill-group">
+              <button
+                type="button"
+                class="mst-pill-btn"
+                :class="{ active: matrixStatus === 'PENDING' }"
+                @click="matrixStatus = 'PENDING'; fetchScheduleMatrix();"
+                title="Visualisasi jadwal mentah yang diajukan dari naker"
+              >
+                <span class="status-indicator-dot dot-pending"></span>
+                <span>⏳ Pengajuan Naker</span>
+                <span class="mst-badge badge-pending">{{ matrixData.summary?.total_pending || 0 }}</span>
+              </button>
+
+              <button
+                type="button"
+                class="mst-pill-btn"
+                :class="{ active: matrixStatus === 'FORECAST' || matrixStatus === 'APPROVED' }"
+                @click="matrixStatus = 'FORECAST'; fetchScheduleMatrix();"
+                title="Visualisasi jadwal yang sudah di-ACC DC (Forecast) untuk diajukan ke perusahaan"
+              >
+                <span class="status-indicator-dot dot-approved"></span>
+                <span>📊 Forecast DC</span>
+                <span class="mst-badge badge-approved">{{ matrixData.summary?.total_forecast || matrixData.summary?.total_approved || 0 }}</span>
+              </button>
+
+              <button
+                type="button"
+                class="mst-pill-btn"
+                :class="{ active: matrixStatus === 'ACTUAL' }"
+                @click="matrixStatus = 'ACTUAL'; fetchScheduleMatrix();"
+                title="Visualisasi jadwal final yang resmi disetujui perusahaan"
+              >
+                <span class="status-indicator-dot dot-actual"></span>
+                <span>🏢 Jadwal Actual</span>
+                <span class="mst-badge badge-actual">{{ matrixData.summary?.total_actual || 0 }}</span>
+              </button>
+
+              <button
+                type="button"
+                class="mst-pill-btn"
+                :class="{ active: matrixStatus === '' }"
+                @click="matrixStatus = ''; fetchScheduleMatrix();"
+                title="Visualisasi gabungan seluruh permohonan & jadwal"
+              >
+                <span>📋 Semua Jadwal</span>
+                <span class="mst-badge badge-all">{{ matrixData.summary?.total_all || 0 }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="mst-active-hint">
+            <span class="hint-prefix">Sedang Melihat:</span>
+            <strong class="hint-val" :class="matrixStatus === 'PENDING' ? 'text-amber' : (matrixStatus === 'FORECAST' || matrixStatus === 'APPROVED') ? 'text-blue' : matrixStatus === 'ACTUAL' ? 'text-green' : 'text-slate'">
+              {{ matrixStatus === 'PENDING' ? '⏳ Pengajuan Naker (Pending)' : (matrixStatus === 'FORECAST' || matrixStatus === 'APPROVED') ? '📊 Forecast DC (ACC DC)' : matrixStatus === 'ACTUAL' ? '🏢 Jadwal Actual (ACC Perusahaan)' : '📋 Semua Status Jadwal' }}
+            </strong>
+          </div>
+        </div>
+
+        <!-- Indikator Legend & Keterangan Warna -->
+        <div class="matrix-legend-bar">
+          <div class="legend-item">
+            <span class="legend-badge badge-l">L</span>
+            <span class="legend-text"><strong>Request OFF / Libur</strong></span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-badge badge-cuti">CUTI</span>
+            <span class="legend-text"><strong>Cuti Tahunan</strong></span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-badge badge-ctd">CTD</span>
+            <span class="legend-text"><strong>Cuti Mendadak</strong></span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-badge badge-pending-demo">⏳</span>
+            <span class="legend-text"><strong>Pengajuan Naker</strong> (Pending)</span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-badge badge-forecast-demo">📊</span>
+            <span class="legend-text"><strong>Forecast DC</strong> (ACC DC)</span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-badge badge-actual-demo">🏢✓</span>
+            <span class="legend-text"><strong>Jadwal Actual</strong> (ACC Perusahaan)</span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-badge badge-switch">🔄</span>
+            <span class="legend-text"><strong>Switch DC</strong></span>
+          </div>
+          <div v-if="isDcOrAdmin" class="legend-hint">
+            💡 <em>Klik pada sel tanggal manapun (berisi maupun kosong) untuk edit / custom jadwal langsung (khusus Desk Control).</em>
+          </div>
+          <div v-else class="legend-hint">
+            💡 <em>Matriks menampilkan jadwal libur (L) &amp; cuti resmi yang dikelola Desk Control. Klik tab Pengajuan Cuti &amp; Req OFF untuk mengajukan permohonan Anda.</em>
+          </div>
+        </div>
+
+        <!-- ─── 4A. TAMPILAN KALENDER MATRIKS HARIAN (EXCEL VIEW) ─── -->
+        <div v-if="matrixViewMode === 'excel'" class="matrix-table-scroll-wrapper">
+          <div v-if="matrixLoading" class="matrix-loading-overlay">
+            <svg class="spin-anim" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.5"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+            <span>Menyinkronkan Matriks Jadwal...</span>
+          </div>
+
+          <table class="matrix-grid-table" :class="{ 'mode-full-excel': showExcelMetadataCols }">
+            <colgroup>
+              <col class="col-width-no" />
+              <col class="col-width-nama" />
+              <template v-if="showExcelMetadataCols">
+                <col class="col-width-sip" />
+                <col class="col-width-finger" />
+                <col class="col-width-jk" />
+                <col class="col-width-level" />
+              </template>
+              <col class="col-width-layanan" />
+              <col v-if="showExcelMetadataCols" class="col-width-tl" />
+              <col class="col-width-sisa" />
+              <col v-for="d in matrixData.dates" :key="'col-d-' + d.day" class="col-width-day" />
+              <col class="col-width-sum" />
+              <col class="col-width-sum" />
+              <col class="col-width-sum" />
+              <col class="col-width-sum" />
+              <col class="col-width-cek" />
+            </colgroup>
+
+            <thead>
+              <!-- Level 1: Month Name & Metadata Banner (Selaras Excel A1:BH1) -->
+              <tr class="header-level-1">
+                <th class="th-sticky-col col-no th-dark-banner">
+                  <span class="banner-icon">📋</span>
+                </th>
+                <th
+                  class="th-sticky-col col-nama th-dark-banner"
+                  style="text-align: left;"
+                >
+                  <span class="banner-layanan-yellow">{{ matrixLayanan || 'ALL LAYANAN OPERASIONAL' }}</span>
+                </th>
+                <template v-if="showExcelMetadataCols">
+                  <th class="th-dark-banner"></th>
+                  <th class="th-dark-banner"></th>
+                  <th class="th-dark-banner"></th>
+                  <th class="th-dark-banner"></th>
+                </template>
+                <th :class="{ 'th-sticky-col col-layanan': !showExcelMetadataCols }" class="th-dark-banner"></th>
+                <th v-if="showExcelMetadataCols" class="th-dark-banner"></th>
+                <th :class="{ 'th-sticky-col col-sisa': !showExcelMetadataCols }" class="th-dark-banner"></th>
+
+                <th :colspan="matrixData.days_in_month" class="th-banner-month">
+                  <div class="th-banner-month-flex">
+                    <span>JADWAL BULAN: {{ matrixData.month_name.toUpperCase() }}</span>
+                    <span
+                      class="th-active-status-badge"
+                      :class="matrixStatus === 'PENDING' ? 'badge-amber' : (matrixStatus === 'FORECAST' || matrixStatus === 'APPROVED') ? 'badge-blue' : matrixStatus === 'ACTUAL' ? 'badge-green' : 'badge-slate'"
+                    >
+                      VIEW: {{ matrixStatus === 'PENDING' ? '⏳ PENGAJUAN NAKER' : (matrixStatus === 'FORECAST' || matrixStatus === 'APPROVED') ? '📊 FORECAST DC' : matrixStatus === 'ACTUAL' ? '🏢 JADWAL ACTUAL' : '📋 SEMUA JADWAL' }}
+                    </span>
+                  </div>
+                </th>
+                <th colspan="5" class="th-banner-summary">REKAP SHIFT &amp; KESESUAIAN</th>
+              </tr>
+
+              <!-- Level 2: Header Kolom Utama & Nama Hari -->
+              <tr class="header-level-2">
+                <th rowspan="2" class="th-sticky-col col-no th-head-col th-teal-head">NO</th>
+                <th rowspan="2" class="th-sticky-col col-nama th-head-col th-teal-head">NAMA</th>
+                <template v-if="showExcelMetadataCols">
+                  <th rowspan="2" class="th-head-col th-teal-head">USERNAME SIP</th>
+                  <th rowspan="2" class="th-head-col th-teal-head">NO AKUN FINGER</th>
+                  <th rowspan="2" class="th-head-col th-teal-head">JENIS KELAMIN</th>
+                  <th rowspan="2" class="th-head-col th-teal-head">LEVEL</th>
+                </template>
+                <th rowspan="2" :class="{ 'th-sticky-col col-layanan': !showExcelMetadataCols }" class="th-head-col th-teal-head">LAYANAN</th>
+                <th v-if="showExcelMetadataCols" rowspan="2" class="th-head-col th-teal-head">TEAM LEADER</th>
+                <th rowspan="2" :class="{ 'th-sticky-col col-sisa': !showExcelMetadataCols }" class="th-head-col th-teal-head">SISA</th>
+
+                <!-- Kolom Nama Hari (Sen, Sel, Rab...) -->
+                <th
+                  v-for="d in matrixData.dates"
+                  :key="'h-' + d.day"
+                  class="th-day-name th-teal-head"
+                  :class="{ 'is-weekend-head': d.is_weekend }"
+                >
+                  {{ d.day_name }}
+                </th>
+
+                <th rowspan="2" class="th-summary-col sum-head-l">L</th>
+                <th rowspan="2" class="th-summary-col sum-head-cuti">CUTI</th>
+                <th rowspan="2" class="th-summary-col sum-head-ctd">CTD</th>
+                <th rowspan="2" class="th-summary-col th-teal-head">TOTAL</th>
+                <th rowspan="2" class="th-summary-col th-teal-head">CEK</th>
+              </tr>
+
+              <!-- Level 3: Kolom Nomor Tanggal (1, 2, 3...) -->
+              <tr class="header-level-3">
+                <th
+                  v-for="d in matrixData.dates"
+                  :key="'d-' + d.day"
+                  class="th-day-number th-teal-head"
+                  :class="{ 'is-weekend-head': d.is_weekend }"
+                >
+                  {{ d.day }}
+                </th>
+              </tr>
+            </thead>
+
+            <tbody>
+              <!-- Empty Row Notice (Stays inside table so layout and headers are 100% maintained) -->
+              <tr v-if="matrixData.nakers.length === 0" class="matrix-row empty-data-row">
+                <td :colspan="(showExcelMetadataCols ? 9 : 4) + (matrixData.dates?.length || 30) + 5" class="empty-matrix-row-td">
+                  <div class="empty-matrix-inline-box">
+                    <span class="empty-glyph-mini">🗓️</span>
+                    <div class="empty-matrix-inline-text">
+                      <div class="empty-title">
+                        <template v-if="matrixSearch">
+                          Tidak ditemukan tenaga kerja dengan nama atau kata kunci "<strong>{{ matrixSearch }}</strong>".
+                        </template>
+                        <template v-else>
+                          Tidak ada tenaga kerja atau permohonan untuk filter <strong>{{ matrixLayanan || 'Semua Layanan' }}</strong> pada periode <strong>{{ matrixData.month_name }}</strong>.
+                        </template>
+                      </div>
+                      <div class="empty-sub">
+                        <template v-if="matrixSearch">
+                          Pastikan ejaan nama naker atau akun SIP benar, atau klik tombol silang (&times;) pada kolom cari untuk melihat seluruh naker.
+                        </template>
+                        <template v-else>
+                          Silakan sesuaikan filter layanan atau gunakan pencarian nama naker di atas untuk menginput jadwal langsung.
+                        </template>
+                      </div>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+              <tr
+                v-else
+                v-for="naker in matrixData.nakers"
+                :key="naker.nama"
+                class="matrix-row"
+              >
+                <!-- Sticky Profile Columns -->
+                <td class="td-sticky-col col-no">{{ naker.no }}</td>
+                <td class="td-sticky-col col-nama">
+                  <div class="naker-nama-wrap">
+                    <span class="naker-name-text" :title="naker.nama">{{ naker.nama }}</span>
+                    <div v-if="!showExcelMetadataCols" class="naker-sub-meta">
+                      <span>{{ naker.username_sip }}</span>
+                      <span v-if="naker.finger_id"> &bull; #{{ naker.finger_id }}</span>
+                      <span v-if="naker.team_leader"> &bull; TL: {{ naker.team_leader }}</span>
+                    </div>
+                  </div>
+                </td>
+                <template v-if="showExcelMetadataCols">
+                  <td class="td-excel-meta"><code>{{ naker.username_sip || '-' }}</code></td>
+                  <td class="td-excel-meta">{{ naker.finger_id || '-' }}</td>
+                  <td class="td-excel-meta">
+                    <span v-if="naker.gender" class="badge-jk" :class="naker.gender === 'WANITA' ? 'jk-w-excel' : 'jk-p-excel'">
+                      {{ naker.gender }}
+                    </span>
+                    <span v-else>-</span>
+                  </td>
+                  <td class="td-excel-meta">
+                    <span class="badge-level" :class="naker.level === 'NON CSO' ? 'lvl-non' : 'lvl-cso'">{{ naker.level || 'CSO' }}</span>
+                  </td>
+                </template>
+                <td :class="{ 'td-sticky-col col-layanan': !showExcelMetadataCols }" class="td-layanan-cell">
+                  <span class="layanan-short" :title="naker.layanan">{{ naker.layanan }}</span>
+                  <div v-if="!showExcelMetadataCols" class="layanan-badges-micro">
+                    <span v-if="naker.gender" class="badge-jk" :class="naker.gender === 'WANITA' ? 'jk-w-excel' : 'jk-p-excel'">{{ naker.gender }}</span>
+                    <span class="badge-level" :class="naker.level === 'NON CSO' ? 'lvl-non' : 'lvl-cso'">{{ naker.level || 'CSO' }}</span>
+                  </div>
+                </td>
+                <td v-if="showExcelMetadataCols" class="td-excel-meta tl-cell">
+                  <span :title="naker.team_leader">{{ naker.team_leader || '-' }}</span>
+                </td>
+                <td :class="{ 'td-sticky-col col-sisa': !showExcelMetadataCols }" class="td-sisa-cell">
+                  <span class="badge-sisa-cuti" :class="naker.sisa_cuti <= 2 ? 'sisa-tipis' : 'sisa-aman'">
+                    {{ naker.sisa_cuti }}
+                  </span>
+                </td>
+
+                <!-- Date Columns 1..30/31 (Editable Per Cell oleh DC) -->
+                <td
+                  v-for="d in matrixData.dates"
+                  :key="'cell-' + naker.nama + '-' + d.day"
+                  class="matrix-cell"
+                  :class="{
+                    clickable: isDcOrAdmin,
+                    'has-l': naker.days[d.day]?.type === 'L',
+                    'has-cuti': naker.days[d.day]?.type === 'CUTI',
+                    'has-ctd': naker.days[d.day]?.type === 'CTD' || naker.days[d.day]?.request_type === 'CTD',
+                    'is-weekend-col': d.is_weekend,
+                    'cell-has-data': !!naker.days[d.day]
+                  }"
+                  @click="isDcOrAdmin && openCellEditor(naker, d.day, d.date)"
+                  :title="isDcOrAdmin ? `Klik untuk edit/custom jadwal ${naker.nama} pada ${d.date}` : `Jadwal ${naker.nama} pada ${d.date}`"
+                >
+                  <template v-if="naker.days[d.day]">
+                    <span
+                      class="cell-pill"
+                      :class="[
+                        (naker.days[d.day].request_type === 'CTD' || naker.days[d.day].type === 'CTD') ? 'pill-ctd' : (naker.days[d.day].type === 'L' ? 'pill-l' : 'pill-cuti'),
+                        naker.days[d.day].company_approved ? 'pill-actual' : (naker.days[d.day].status === 'PENDING' ? 'pill-pending' : 'pill-forecast')
+                      ]"
+                    >
+                      <span class="pill-symbol">
+                        {{ (naker.days[d.day].request_type === 'CTD' || naker.days[d.day].type === 'CTD') ? 'CTD' : naker.days[d.day].type }}
+                      </span>
+                      <span v-if="naker.days[d.day].company_approved" class="pill-badge-check" title="ACC Perusahaan (Actual)">✓</span>
+                      <span v-else-if="naker.days[d.day].is_switched" class="pill-badge-sw" title="Switch DC">🔄</span>
+                    </span>
+                  </template>
+                  <span v-else-if="isDcOrAdmin" class="cell-empty-hover">
+                    <span class="empty-dot">&middot;</span>
+                    <span class="hover-add-icon">+</span>
+                  </span>
+                  <span v-else class="empty-dot">&middot;</span>
+                </td>
+
+                <!-- Row Summaries -->
+                <td class="td-summary-val text-sky"><strong>{{ naker.total_l || 0 }}</strong></td>
+                <td
+                  class="td-summary-val"
+                  :class="(naker.total_cuti || 0) > 2 ? 'cell-over-limit' : 'text-purple'"
+                  :title="(naker.total_cuti || 0) > 2 ? 'Peringatan: Cuti > 2 hari dalam 1 bulan' : ''"
+                >
+                  <strong>{{ naker.total_cuti || 0 }}</strong>
+                </td>
+                <td class="td-summary-val text-rose"><strong>{{ naker.total_ctd || 0 }}</strong></td>
+                <td class="td-summary-val font-bold">{{ naker.total_off || 0 }}</td>
+                <td class="td-summary-val">
+                  <span
+                    class="cek-badge"
+                    :class="(naker.total_cuti || 0) > 2 ? 'cek-warn' : ((naker.total_off || 0) > 0 ? 'cek-ok' : 'cek-idle')"
+                  >
+                    {{ (naker.total_cuti || 0) > 2 ? '>2 Cuti' : ((naker.total_off || 0) > 0 ? 'OK' : '-') }}
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+
+            <!-- Table Footer: Rekap Total Harian (selaras baris 33-37 Excel OUTPUT REQ CUTI & OFF) -->
+            <tfoot>
+              <!-- 1. L per Tanggal -->
+              <tr class="footer-row footer-row-l">
+                <td class="td-sticky-col col-no footer-col-base"></td>
+                <td class="td-sticky-col col-nama footer-label-cell" style="text-align: left;">
+                  <span>L (REQUEST OFF / LIBUR)</span>
+                </td>
+                <template v-if="showExcelMetadataCols">
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                </template>
+                <td :class="{ 'td-sticky-col col-layanan': !showExcelMetadataCols }" class="footer-col-base"></td>
+                <td v-if="showExcelMetadataCols" class="footer-col-base"></td>
+                <td :class="{ 'td-sticky-col col-sisa': !showExcelMetadataCols }" class="footer-col-base"></td>
+
+                <td
+                  v-for="d in matrixData.dates"
+                  :key="'sum-l-' + d.day"
+                  class="footer-sum-cell cell-sum-l"
+                  :class="{ 'is-weekend-col': d.is_weekend }"
+                >
+                  <strong>{{ matrixData.daily_summary[d.day]?.total_l || 0 }}</strong>
+                </td>
+                <td class="footer-sum-total text-sky font-bold">{{ matrixData.summary?.total_days_l || 0 }}</td>
+                <td class="footer-sum-total">&mdash;</td>
+                <td class="footer-sum-total">&mdash;</td>
+                <td class="footer-sum-total font-bold">{{ matrixData.summary?.total_days_l || 0 }}</td>
+                <td class="footer-sum-total"></td>
+              </tr>
+
+              <!-- 2. CUTI per Tanggal -->
+              <tr class="footer-row footer-row-cuti">
+                <td class="td-sticky-col col-no footer-col-base"></td>
+                <td class="td-sticky-col col-nama footer-label-cell" style="text-align: left;">
+                  <span>CUTI TAHUNAN</span>
+                </td>
+                <template v-if="showExcelMetadataCols">
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                </template>
+                <td :class="{ 'td-sticky-col col-layanan': !showExcelMetadataCols }" class="footer-col-base"></td>
+                <td v-if="showExcelMetadataCols" class="footer-col-base"></td>
+                <td :class="{ 'td-sticky-col col-sisa': !showExcelMetadataCols }" class="footer-col-base"></td>
+
+                <td
+                  v-for="d in matrixData.dates"
+                  :key="'sum-cuti-' + d.day"
+                  class="footer-sum-cell cell-sum-cuti"
+                  :class="{ 'is-weekend-col': d.is_weekend }"
+                >
+                  <strong>{{ matrixData.daily_summary[d.day]?.total_cuti || 0 }}</strong>
+                </td>
+                <td class="footer-sum-total">&mdash;</td>
+                <td class="footer-sum-total text-purple font-bold">{{ matrixData.summary?.total_days_cuti || 0 }}</td>
+                <td class="footer-sum-total">&mdash;</td>
+                <td class="footer-sum-total font-bold">{{ matrixData.summary?.total_days_cuti || 0 }}</td>
+                <td class="footer-sum-total"></td>
+              </tr>
+
+              <!-- 3. CTD per Tanggal -->
+              <tr class="footer-row footer-row-ctd">
+                <td class="td-sticky-col col-no footer-col-base"></td>
+                <td class="td-sticky-col col-nama footer-label-cell" style="text-align: left;">
+                  <span>CTD (CUTI MENDADAK)</span>
+                </td>
+                <template v-if="showExcelMetadataCols">
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                </template>
+                <td :class="{ 'td-sticky-col col-layanan': !showExcelMetadataCols }" class="footer-col-base"></td>
+                <td v-if="showExcelMetadataCols" class="footer-col-base"></td>
+                <td :class="{ 'td-sticky-col col-sisa': !showExcelMetadataCols }" class="footer-col-base"></td>
+
+                <td
+                  v-for="d in matrixData.dates"
+                  :key="'sum-ctd-' + d.day"
+                  class="footer-sum-cell cell-sum-ctd"
+                  :class="{ 'is-weekend-col': d.is_weekend }"
+                >
+                  <strong>{{ matrixData.daily_summary[d.day]?.total_ctd || 0 }}</strong>
+                </td>
+                <td class="footer-sum-total">&mdash;</td>
+                <td class="footer-sum-total">&mdash;</td>
+                <td class="footer-sum-total text-rose font-bold">{{ matrixData.summary?.total_days_ctd || 0 }}</td>
+                <td class="footer-sum-total font-bold">{{ matrixData.summary?.total_days_ctd || 0 }}</td>
+                <td class="footer-sum-total"></td>
+              </tr>
+
+              <!-- 4. OFF DUTY (L + CUTI + CTD) per Tanggal -->
+              <tr class="footer-row footer-row-all">
+                <td class="td-sticky-col col-no footer-col-base"></td>
+                <td class="td-sticky-col col-nama footer-label-cell" style="text-align: left;">
+                  <span>OFF DUTY (TOTAL TIDAK DINAS)</span>
+                </td>
+                <template v-if="showExcelMetadataCols">
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                </template>
+                <td :class="{ 'td-sticky-col col-layanan': !showExcelMetadataCols }" class="footer-col-base"></td>
+                <td v-if="showExcelMetadataCols" class="footer-col-base"></td>
+                <td :class="{ 'td-sticky-col col-sisa': !showExcelMetadataCols }" class="footer-col-base"></td>
+
+                <td
+                  v-for="d in matrixData.dates"
+                  :key="'sum-all-' + d.day"
+                  class="footer-sum-cell cell-sum-all"
+                  :class="{ 'is-weekend-col': d.is_weekend }"
+                >
+                  <strong>{{ matrixData.daily_summary[d.day]?.total_all || 0 }}</strong>
+                </td>
+                <td class="footer-sum-total font-bold text-sky">{{ matrixData.summary?.total_days_l || 0 }}</td>
+                <td class="footer-sum-total font-bold text-purple">{{ matrixData.summary?.total_days_cuti || 0 }}</td>
+                <td class="footer-sum-total font-bold text-rose">{{ matrixData.summary?.total_days_ctd || 0 }}</td>
+                <td class="footer-sum-total font-bold text-red">{{ matrixData.summary?.total_days_off || 0 }}</td>
+                <td class="footer-sum-total"></td>
+              </tr>
+
+              <!-- 5. ON DUTY (Est. Naker Bertugas = Total Naker - OFF DUTY) -->
+              <tr class="footer-row footer-row-onduty">
+                <td class="td-sticky-col col-no footer-col-base"></td>
+                <td class="td-sticky-col col-nama footer-label-cell" style="text-align: left;">
+                  <span>ON DUTY (EST. BERTUGAS)</span>
+                </td>
+                <template v-if="showExcelMetadataCols">
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                  <td class="footer-col-base"></td>
+                </template>
+                <td :class="{ 'td-sticky-col col-layanan': !showExcelMetadataCols }" class="footer-col-base"></td>
+                <td v-if="showExcelMetadataCols" class="footer-col-base"></td>
+                <td :class="{ 'td-sticky-col col-sisa': !showExcelMetadataCols }" class="footer-col-base"></td>
+
+                <td
+                  v-for="d in matrixData.dates"
+                  :key="'sum-on-' + d.day"
+                  class="footer-sum-cell cell-sum-onduty"
+                >
+                  <strong>{{ matrixData.daily_summary[d.day]?.on_duty ?? Math.max(0, (matrixData.nakers?.length || 0) - (matrixData.daily_summary[d.day]?.total_all || 0)) }}</strong>
+                </td>
+                <td colspan="5" class="footer-sum-total font-bold text-sky">
+                  Total Naker: {{ matrixData.nakers?.length || 0 }}
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+
+        <!-- ─── 4B. TAMPILAN DAFTAR TABEL PERMOHONAN ─── -->
+        <div v-else class="matrix-list-table-wrap">
+          <table class="saas-table">
+            <thead>
+              <tr>
+                <th style="width: 45px;">NO</th>
+                <th>NAMA NAKER</th>
+                <th>LAYANAN &amp; TL</th>
+                <th>TIPE</th>
+                <th>TANGGAL PENGAJUAN</th>
+                <th>DURASI</th>
+                <th>ALASAN &amp; CATATAN DC</th>
+                <th>STATUS</th>
+                <th v-if="isDcOrAdmin" style="text-align: right;">AKSI DC</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="!matrixData.nakers || matrixData.nakers.every(n => !n.requests || n.requests.length === 0)">
+                <td :colspan="isDcOrAdmin ? 9 : 8" class="text-center py-24 text-muted">
+                  Tidak ada daftar permohonan pada periode dan filter ini.
+                </td>
+              </tr>
+              <template v-else v-for="(naker, nIdx) in matrixData.nakers" :key="'list-' + naker.nama">
+                <tr v-for="req in naker.requests" :key="'req-' + req.id">
+                  <td>{{ nIdx + 1 }}</td>
+                  <td>
+                    <strong>{{ naker.nama }}</strong>
+                    <div class="text-xs text-muted">
+                      SIP: {{ naker.username_sip }}
+                      <span v-if="naker.finger_id"> &bull; Finger: {{ naker.finger_id }}</span>
+                    </div>
+                  </td>
+                  <td>
+                    <div>{{ naker.layanan }}</div>
+                    <div v-if="naker.team_leader" class="text-xs text-muted">TL: {{ naker.team_leader }}</div>
+                  </td>
+                  <td>
+                    <span class="cell-pill" :class="req.request_type === 'CTD' ? 'pill-ctd' : (req.request_type === 'REQ_OFF' ? 'pill-l' : 'pill-cuti')">
+                      {{ req.request_type === 'REQ_OFF' ? '🏖️ Request OFF (L)' : req.request_type === 'CUTI_TAHUNAN' ? '🌴 Cuti Tahunan' : '🚨 CTD' }}
+                    </span>
+                  </td>
+                  <td>
+                    <div class="font-bold text-sm">{{ formatRequestDates(req) }}</div>
+                    <div v-if="req.status === 'APPROVED_SWITCH' && req.dates_approved?.length" class="text-xs text-blue font-bold">
+                      🔄 Disetujui: {{ req.dates_approved.join(', ') }}
+                    </div>
+                    <div class="text-xs text-muted">Req #{{ req.id }}</div>
+                  </td>
+                  <td><strong>{{ req.total_days }} Hari</strong></td>
+                  <td>
+                    <div class="reason-preview">{{ req.alasan || '-' }}</div>
+                    <div class="text-xs text-muted" v-if="req.switch_notes">DC: {{ req.switch_notes }}</div>
+                  </td>
+                  <td>
+                    <div class="flex-col-gap-4">
+                      <span class="theme-status-chip" :class="req.status.toLowerCase()">
+                        {{ req.status === 'PENDING' ? '⏳ MENUNGGU DC' : req.status === 'APPROVED_SESUAI' ? '✓ DISETUJUI SESUAI' : req.status === 'APPROVED_SWITCH' ? '🔄 DI-SWITCH DC' : '✕ DITOLAK' }}
+                      </span>
+                      <span v-if="req.company_approved" class="theme-status-chip actual-chip">🏢 ACTUAL PERUSAHAAN</span>
+                    </div>
+                  </td>
+                  <td v-if="isDcOrAdmin" style="text-align: right;">
+                    <div v-if="req.status === 'PENDING'" class="dc-inline-actions">
+                      <button class="btn-action-sm btn-approve" @click="approveSesuai({ ...req, nama: req.nama || naker.nama })" title="Setujui Sesuai">✓</button>
+                      <button class="btn-action-sm btn-switch" @click="openSwitchModal({ ...req, nama: req.nama || naker.nama })" title="Switch Tanggal">🔄</button>
+                      <button class="btn-action-sm btn-reject" @click="rejectRequest({ ...req, nama: req.nama || naker.nama })" title="Tolak">✕</button>
+                    </div>
+                    <div v-else-if="!req.company_approved && (req.status === 'APPROVED_SESUAI' || req.status === 'APPROVED_SWITCH')" class="dc-inline-actions">
+                      <button class="btn-action-sm btn-actual" @click="approveCompanySingle(req)" title="Sahkan Actual Perusahaan">🏢</button>
+                      <button class="btn-action-sm btn-switch" @click="openSwitchModal({ ...req, nama: req.nama || naker.nama })" title="Ubah Switch">🔄</button>
+                    </div>
+                    <span v-else class="text-xs text-muted">Final</span>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════
+         TAB 1: SISA CUTI 2026 (Clean App Theme)
+    ════════════════════════════════════════════════════ -->
+    <section v-if="activeTab === 'sisa_cuti'" class="dc-tab-body">
+      <!-- KPI Summary Cards (Sisa Cuti 2026) -->
+      <div v-if="isDcOrAdmin" class="dc-kpi-grid">
+        <div class="dc-kpi-card border-blue">
+          <span class="kpi-label">TOTAL NAKER TERDATA</span>
+          <div class="kpi-number">{{ summary.total_naker || 0 }} <span class="kpi-unit">Naker</span></div>
+          <span class="kpi-meta">{{ summary.eligible_count ?? summary.total_naker ?? 0 }} layak cuti &bull; {{ summary.ineligible_count || 0 }} belum 1 thn</span>
+        </div>
+
+        <div class="dc-kpi-card border-purple">
+          <span class="kpi-label">HAK &amp; TERPAKAI ({{ rekapTahun }})</span>
+          <div class="kpi-number text-purple">{{ summary.total_cuti_diambil || 0 }} <span class="kpi-unit">/ {{ summary.total_hak_cuti || 0 }} Hr</span></div>
+          <span class="kpi-meta">Total hari cuti tahunan terpakai</span>
+        </div>
+
+        <div class="dc-kpi-card border-green">
+          <span class="kpi-label">SISA KUOTA TERSEDIA</span>
+          <div class="kpi-number text-green">{{ summary.total_sisa_cuti || 0 }} <span class="kpi-unit">Hari</span></div>
+          <span class="kpi-meta">{{ summary.aman_count || 0 }} aman &bull; {{ summary.hampir_habis_count || 0 }} hampir habis (&le;2 hr)</span>
+        </div>
+
+        <div class="dc-kpi-card border-red">
+          <span class="kpi-label">CUTI MENDADAK (CTD)</span>
+          <div class="kpi-number text-red">{{ summary.total_ctd || 0 }} <span class="kpi-unit">Hari</span></div>
+          <span class="kpi-meta">Akumulasi CTD memotong kuota tahunan</span>
+        </div>
+      </div>
+
+      <!-- Main Table Section Card -->
+      <div class="section-card card">
+        <div class="section-card-header flex-between flex-wrap gap-12">
+          <div>
+            <h3 class="section-heading">Daftar Sisa Kuota &amp; Identitas Naker</h3>
+            <p class="section-subheading">Informasi hak cuti, sisa kuota, Username SIP, No. Finger, Level, Layanan, serta Team Leader.</p>
+          </div>
+          <div class="flex-align-center gap-8 flex-wrap">
+            <span class="table-counter-text">Total: <strong>{{ totalRecords }}</strong> naker</span>
+            <button
+              v-if="isDcOrAdmin"
+              type="button"
+              class="btn-secondary"
+              @click="openBulkTlModal"
+              title="Tetapkan Team Leader secara massal untuk seluruh naker dalam suatu Layanan"
+            >
+              👥 Atur TL per Layanan
+            </button>
+            <button
+              type="button"
+              class="btn-export-excel"
+              @click="exportRekapExcel"
+              :disabled="exportingExcel"
+              title="Unduh rekap kuota & pemakaian cuti bulanan ke Excel (.xlsx)"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>{{ exportingExcel ? 'Mengekspor...' : 'Ekspor Rekap .xlsx' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Toolbar Sesuai Tema (38px Pill Filters) -->
+        <div class="dc-toolbar-wrap">
+          <div class="dc-search-box">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#64748b" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input
+              v-model="filterNama"
+              @input="currentPage = 1; fetchRekap();"
+              type="text"
+              placeholder="Cari nama, layanan..."
+              class="dc-pill-input"
+            />
+            <button v-if="filterNama" @click="filterNama=''; currentPage=1; fetchRekap();" class="btn-clear-search">&times;</button>
+          </div>
+
+          <div class="dc-filter-select-group">
+            <label class="filter-label">TAHUN:</label>
+            <select
+              v-model.number="rekapTahun"
+              @change="currentPage = 1; fetchRekap();"
+              class="dc-pill-select small-select"
+            >
+              <option v-for="yr in rekapYearOptions" :key="yr" :value="yr">{{ yr }}</option>
+            </select>
+          </div>
+
+          <div class="dc-filter-select-group">
+            <label class="filter-label">LAYANAN:</label>
+            <select
+              v-model="filterLayanan"
+              @change="currentPage = 1; fetchRekap();"
+              class="dc-pill-select"
+            >
+              <option value="">Semua Layanan ({{ summary.total_naker }})</option>
+              <option v-for="lay in layanansList" :key="lay" :value="lay">{{ lay }}</option>
+            </select>
+          </div>
+
+          <div class="dc-filter-select-group">
+            <label class="filter-label">STATUS:</label>
+            <select
+              v-model="filterStatus"
+              @change="currentPage = 1; fetchRekap();"
+              class="dc-pill-select"
+            >
+              <option value="">Semua Status</option>
+              <option value="hampir_habis">Cuti Hampir Habis ({{ summary.hampir_habis_count }})</option>
+              <option value="aman">Sisa Cuti Aman ({{ summary.aman_count }})</option>
+              <option value="belum_memenuhi">Belum 1 Tahun / Kuota 0 ({{ summary.ineligible_count || 0 }})</option>
+            </select>
+          </div>
+
+          <div class="dc-per-page-group">
+            <select
+              v-model="perPage"
+              @change="currentPage = 1; fetchRekap();"
+              class="dc-pill-select small-select"
+            >
+              <option :value="10">10 / hal</option>
+              <option :value="15">15 / hal</option>
+              <option :value="25">25 / hal</option>
+              <option :value="50">50 / hal</option>
+              <option :value="500">Semua</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Table Data -->
+        <div class="table-container">
+          <table class="saas-table">
+            <thead>
+              <tr>
+                <th style="width: 45px;">NO</th>
+                <th>NAMA &amp; SIP / FINGER</th>
+                <th>JK &amp; LEVEL</th>
+                <th>LAYANAN &amp; TEAM LEADER</th>
+                <th>HAK</th>
+                <th>DIAMBIL</th>
+                <th>SISA</th>
+                <th>STATUS CUTI</th>
+                <th v-if="isDcOrAdmin" style="text-align: right;">AKSI</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="loading">
+                <td :colspan="isDcOrAdmin ? 9 : 8" class="text-center py-24 text-muted">
+                  Memuat data kuota cuti...
+                </td>
+              </tr>
+              <tr v-else-if="nakerList.length === 0">
+                <td :colspan="isDcOrAdmin ? 9 : 8" class="text-center py-24 text-muted">
+                  Tidak ada data yang sesuai dengan filter pencarian.
+                </td>
+              </tr>
+              <tr v-else v-for="(item, idx) in nakerList" :key="item.id || item.nama">
+                <td>{{ (currentPage - 1) * perPage + idx + 1 }}</td>
+                <td>
+                  <span class="font-bold text-slate">{{ item.nama }}</span>
+                  <div class="text-xs text-muted">
+                    <span>SIP: <code>{{ item.username_sip || '-' }}</code></span>
+                    <span v-if="item.finger_id"> &bull; Finger: <strong>{{ item.finger_id }}</strong></span>
+                    <span v-if="item.join_date"> &bull; TMT: {{ item.join_date }}</span>
+                  </div>
+                </td>
+                <td>
+                  <div class="flex-col-gap-4">
+                    <span class="badge-jk" :class="item.gender === 'WANITA' ? 'jk-w-excel' : 'jk-p-excel'">
+                      {{ item.gender || '-' }}
+                    </span>
+                    <span class="badge-level" :class="item.level === 'NON CSO' ? 'lvl-non' : 'lvl-cso'">
+                      {{ item.level || 'CSO' }}
+                    </span>
+                  </div>
+                </td>
+                <td>
+                  <div class="font-bold text-sm">{{ item.layanan || '-' }}</div>
+                  <div class="text-xs text-muted">TL: {{ item.team_leader || 'Belum diatur' }}</div>
+                </td>
+                <td><strong>{{ item.hak_cuti }}</strong> Hr</td>
+                <td><span class="text-purple font-bold">{{ item.cuti_diambil }}</span> Hr</td>
+                <td>
+                  <span class="sisa-cuti-number" :class="item.eligible_cuti === false || item.sisa_cuti <= 2 ? 'text-red' : 'text-green'">
+                    {{ item.sisa_cuti }}
+                  </span> Hr
+                </td>
+                <td>
+                  <span
+                    class="status-chip"
+                    :class="item.eligible_cuti === false ? 'chip-belum-layak' : (item.sisa_cuti <= 2 ? 'chip-hampir-habis' : 'chip-aman')"
+                  >
+                    {{ item.eligible_cuti === false ? '✕ BELUM 1 TAHUN (HAK 0)' : (item.sisa_cuti <= 2 ? '⚠️ CUTI HAMPIR HABIS' : '✓ SISA CUTI AMAN') }}
+                  </span>
+                </td>
+                <td v-if="isDcOrAdmin" style="text-align: right;">
+                  <button
+                    type="button"
+                    class="btn-table-action btn-act-re-switch"
+                    @click="openProfileModal(item)"
+                    title="Edit No. Finger, Team Leader, JK, atau Layanan"
+                  >
+                    ✏️ Profil
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Pagination Controls -->
+        <div v-if="totalPages > 1" class="pagination-footer">
+          <span class="page-meta-text">Halaman <strong>{{ currentPage }}</strong> dari {{ totalPages }} ({{ totalRecords }} total naker)</span>
+          <div class="page-btn-group">
+            <button
+              class="btn-page"
+              :disabled="currentPage <= 1"
+              @click="currentPage--; fetchRekap();"
+            >
+              &larr; Sebelumnya
+            </button>
+            <button
+              class="btn-page"
+              :disabled="currentPage >= totalPages"
+              @click="currentPage++; fetchRekap();"
+            >
+              Selanjutnya &rarr;
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════
+         TAB 2: REKAP BULANAN (JAN - DES)
+    ════════════════════════════════════════════════════ -->
+    <section v-if="activeTab === 'rekap_bulan'" class="dc-tab-body">
+      <div class="section-card card">
+        <div class="section-card-header flex-between flex-wrap gap-12">
+          <div>
+            <h3 class="section-heading">Rekap Pengambilan Cuti Per Bulan ({{ rekapTahun }})</h3>
+            <p class="section-subheading">Distribusi pemakaian hari cuti tenaga kerja dari Januari sampai Desember beserta sisa kuota.</p>
+          </div>
+          <div class="flex-align-center gap-8 flex-wrap">
+            <div class="table-counter-text">Total: <strong>{{ totalRecords }}</strong> naker</div>
+            <button
+              type="button"
+              class="btn-export-excel"
+              @click="exportRekapExcel"
+              :disabled="exportingExcel"
+              title="Unduh rekap bulanan JAN-DES ke Excel (.xlsx)"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>{{ exportingExcel ? 'Mengekspor...' : 'Ekspor Rekap .xlsx' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Toolbar -->
+        <div class="dc-toolbar-wrap">
+          <div class="dc-search-box">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#64748b" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input
+              v-model="filterNama"
+              @input="currentPage = 1; fetchRekap();"
+              type="text"
+              placeholder="Cari nama naker..."
+              class="dc-pill-input"
+            />
+            <button v-if="filterNama" @click="filterNama=''; currentPage=1; fetchRekap();" class="btn-clear-search">&times;</button>
+          </div>
+
+          <div class="dc-filter-select-group">
+            <label class="filter-label">TAHUN:</label>
+            <select
+              v-model.number="rekapTahun"
+              @change="currentPage = 1; fetchRekap();"
+              class="dc-pill-select small-select"
+            >
+              <option v-for="yr in rekapYearOptions" :key="yr" :value="yr">{{ yr }}</option>
+            </select>
+          </div>
+
+          <div class="dc-filter-select-group">
+            <label class="filter-label">LAYANAN:</label>
+            <select
+              v-model="filterLayanan"
+              @change="currentPage = 1; fetchRekap();"
+              class="dc-pill-select"
+            >
+              <option value="">Semua Layanan</option>
+              <option v-for="lay in layanansList" :key="lay" :value="lay">{{ lay }}</option>
+            </select>
+          </div>
+
+          <div class="dc-per-page-group">
+            <select
+              v-model="perPage"
+              @change="currentPage = 1; fetchRekap();"
+              class="dc-pill-select small-select"
+            >
+              <option :value="10">10 / hal</option>
+              <option :value="15">15 / hal</option>
+              <option :value="25">25 / hal</option>
+              <option :value="50">50 / hal</option>
+              <option :value="500">Semua</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="table-container">
+          <table class="saas-table table-monthly">
+            <thead>
+              <tr>
+                <th style="width: 45px;">NO</th>
+                <th style="min-width: 210px;">NAMA NAKER &amp; LAYANAN</th>
+                <th v-for="m in monthKeys" :key="m" class="th-month" :class="{ 'current-month': m === currentMonthKey && rekapTahun === currentYearDefault }">
+                  {{ m }}
+                </th>
+                <th>HAK</th>
+                <th>CTD</th>
+                <th>TOTAL</th>
+                <th>SISA</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="loading">
+                <td :colspan="monthKeys.length + 6" class="text-center py-24 text-muted">Memuat rekap bulanan...</td>
+              </tr>
+              <tr v-else-if="nakerList.length === 0">
+                <td :colspan="monthKeys.length + 6" class="text-center py-24 text-muted">Tidak ada data naker pada filter ini.</td>
+              </tr>
+              <tr v-else v-for="(naker, idx) in nakerList" :key="naker.id || naker.nama">
+                <td>{{ (currentPage - 1) * perPage + idx + 1 }}</td>
+                <td>
+                  <strong>{{ naker.nama }}</strong>
+                  <div class="text-xs text-muted">{{ naker.layanan || '-' }} <span v-if="naker.team_leader">&bull; TL: {{ naker.team_leader }}</span></div>
+                </td>
+                <td v-for="m in monthKeys" :key="m" class="td-month-val" :class="{ 'has-val': (naker.monthly_usage?.[m] || 0) > 0 }">
+                  {{ naker.monthly_usage?.[m] || 0 }}
+                </td>
+                <td class="font-bold">{{ naker.hak_cuti }}</td>
+                <td class="font-bold text-rose">{{ naker.total_ctd || 0 }}</td>
+                <td class="font-bold text-purple">{{ naker.cuti_diambil }}</td>
+                <td class="font-bold" :class="naker.sisa_cuti <= 2 ? 'text-red' : 'text-green'">{{ naker.sisa_cuti }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div v-if="totalPages > 1" class="pagination-footer">
+          <span class="page-meta-text">Halaman <strong>{{ currentPage }}</strong> dari {{ totalPages }} ({{ totalRecords }} total naker)</span>
+          <div class="page-btn-group">
+            <button class="btn-page" :disabled="currentPage <= 1" @click="currentPage--; fetchRekap();">
+              &larr; Sebelumnya
+            </button>
+            <button class="btn-page" :disabled="currentPage >= totalPages" @click="currentPage++; fetchRekap();">
+              Selanjutnya &rarr;
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════
+         TAB 3: FORM PENGAJUAN CUTI & REQ OFF (Alur 1)
+    ════════════════════════════════════════════════════ -->
+    <section v-if="activeTab === 'input_request'" class="dc-tab-body">
+      <div class="section-card card form-card-wrap">
+        <div class="form-header-box">
+          <span class="form-icon-circle">📝</span>
+          <div>
+            <h3 class="section-heading">Form Permohonan Cuti &amp; Request OFF</h3>
+            <p class="section-subheading">
+              Naker mengajukan permohonan tanggal cuti tahunan (memotong kuota) atau request hari libur (OFF) untuk diolah dan divalidasi oleh Desk Control.
+            </p>
+          </div>
+        </div>
+
+        <form @submit.prevent="submitCutiRequest" class="dc-form-grid">
+          <!-- Banner Jadwal Pengajuan Aktif (Bulan Depan WIB) -->
+          <div class="req-period-banner span-2">
+            <div class="req-period-badge">📅 PERIODE PENGAJUAN AKTIF</div>
+            <div class="req-period-text">
+              Saat ini (<strong>{{ submissionPeriod.current_month_label }}</strong>), pengajuan Cuti / Request OFF dibuka untuk periode bulan depan:
+              <strong>{{ submissionPeriod.label }}</strong> ({{ submissionPeriod.start_date }} s/d {{ submissionPeriod.end_date }}).
+            </div>
+          </div>
+
+          <!-- Pilih Naker -->
+          <div class="form-group span-2">
+            <label class="theme-form-label">NAMA TENAGA KERJA (NAKER) <span class="text-red">*</span></label>
+            <template v-if="isDcOrAdmin">
+              <select
+                v-model="reqForm.nama"
+                @change="onNakerSelectForReq"
+                class="theme-form-input"
+                required
+              >
+                <option value="">-- Pilih Nama Tenaga Kerja --</option>
+                <option v-for="u in submissionNakerOptions" :key="u.nama" :value="u.nama">
+                  {{ u.nama }} ({{ u.layanan || 'CSO' }} &bull; Sisa Cuti {{ submissionPeriod.year }}: {{ u.sisa_cuti }} hari)
+                </option>
+              </select>
+              <span class="form-tip-text">Sebagai pengelola (DC/SPV/Admin), Anda dapat memilih akun Anda sendiri (DC juga Naker) atau mengajukan untuk naker lain.</span>
+            </template>
+            <template v-else>
+              <div class="locked-naker-box">
+                <strong>{{ reqForm.nama || auth.user?.name }}</strong>
+                <span class="locked-naker-badge">Akun Sendiri</span>
+              </div>
+              <span class="form-tip-text">Pengajuan otomatis atas nama akun Anda. Desk Control yang akan memvalidasi pengajuan Anda.</span>
+            </template>
+          </div>
+
+          <!-- Live Box Stats Naker -->
+          <div v-if="activeReqNakerStats" class="naker-stats-banner span-2">
+            <div class="ns-col">
+              <span class="ns-lbl">LAYANAN:</span>
+              <span class="ns-val">{{ activeReqNakerStats.layanan || '-' }}</span>
+            </div>
+            <div class="ns-col">
+              <span class="ns-lbl">SISA CUTI {{ submissionPeriod.year }}:</span>
+              <span class="ns-val" :class="activeReqNakerStats.sisa_cuti <= 2 ? 'text-red' : 'text-green'">
+                {{ activeReqNakerStats.sisa_cuti }} / {{ activeReqNakerStats.hak_cuti ?? 12 }} Hari
+              </span>
+            </div>
+            <div class="ns-col">
+              <span class="ns-lbl">KEHADIRAN:</span>
+              <span class="ns-val text-green">{{ activeReqNakerStats.kehadiran_pct ?? 100 }}%</span>
+            </div>
+            <div class="ns-col">
+              <span class="ns-lbl">KETEPATAN:</span>
+              <span class="ns-val text-green">{{ activeReqNakerStats.ketepatan_hadir_pct ?? 100 }}%</span>
+            </div>
+          </div>
+
+          <!-- Layanan & Tipe Permohonan -->
+          <div class="form-group">
+            <label class="theme-form-label">LAYANAN / POSISI</label>
+            <input
+              v-model="reqForm.layanan"
+              type="text"
+              class="theme-form-input"
+              :readonly="!isDcOrAdmin"
+              placeholder="Contoh: CSO INBOUND"
+            />
+          </div>
+
+          <div class="form-group">
+            <label class="theme-form-label">TIPE PERMOHONAN <span class="text-red">*</span></label>
+            <select v-model="reqForm.request_type" class="theme-form-input" required>
+              <option
+                value="REQ_OFF"
+                :disabled="!isReqNakerEligibleForCuti && !cutiRules.allow_req_off_below_tenure"
+              >
+                🏖️ REQUEST OFF (Hari Libur &bull; Tidak Memotong Kuota Cuti)
+              </option>
+              <option value="CUTI_TAHUNAN" :disabled="!isReqNakerEligibleForCuti">
+                🌴 CUTI TAHUNAN {{ !isReqNakerEligibleForCuti ? '(Terkunci: Minimal 1 Tahun Kerja)' : '(Memotong Kuota Cuti Tahunan)' }}
+              </option>
+            </select>
+            <span class="form-tip-text">
+              {{ reqForm.request_type === 'REQ_OFF' ? 'Disimbolkan sebagai \'L\' pada jadwal dan tidak mengurangi sisa cuti.' : 'Disimbolkan sebagai \'CUTI\' pada jadwal dan mengurangi kuota cuti tahunan.' }}
+            </span>
+          </div>
+
+          <div v-if="!isReqNakerEligibleForCuti" class="rule-ineligible-alert span-2">
+            <strong>⚠️ Belum Memenuhi Rules Masa Kerja Minimal ({{ cutiRules.min_tenure_months }} Bulan):</strong>
+            <span>
+              {{ activeReqNakerStats?.eligibility_reason || 'Masa kerja naker kurang dari 1 tahun sehingga belum memperoleh jatah kuota cuti tahunan (Hak: 0 hari).' }}
+              {{ cutiRules.allow_req_off_below_tenure ? 'Anda tetap dapat mengajukan Request OFF (L).' : 'Pengajuan Request OFF juga sedang dikunci.' }}
+            </span>
+          </div>
+
+          <!-- Tanggal Mulai & Selesai -->
+          <div class="form-group">
+            <label class="theme-form-label">TANGGAL MULAI <span class="text-red">*</span></label>
+            <input
+              v-model="reqForm.start_date"
+              @change="updateReqDays"
+              type="date"
+              :min="submissionPeriod.start_date"
+              :max="submissionPeriod.end_date"
+              class="theme-form-input"
+              required
+            />
+          </div>
+
+          <div class="form-group">
+            <label class="theme-form-label">TANGGAL SELESAI <span class="text-red">*</span></label>
+            <input
+              v-model="reqForm.end_date"
+              @change="updateReqDays"
+              type="date"
+              :min="reqForm.start_date || submissionPeriod.start_date"
+              :max="submissionPeriod.end_date"
+              class="theme-form-input"
+              required
+            />
+          </div>
+
+          <!-- Pilihan Tanggal Spesifik (Jika tidak berturut-turut) -->
+          <div class="form-group span-2">
+            <label class="theme-form-label">TANGGAL SPESIFIK (OPSIONAL BILA TIDAK BERURUTAN)</label>
+            <input
+              v-model="reqForm.specific_dates_text"
+              @input="updateReqDays"
+              type="text"
+              class="theme-form-input"
+              :placeholder="specificDatesPlaceholder"
+            />
+            <span class="form-tip-text">Pisahkan dengan koma jika tanggal terpisah dalam periode {{ submissionPeriod.label }}.</span>
+          </div>
+
+          <div class="form-group">
+            <label class="theme-form-label">TOTAL DURASI (HARI) <span class="text-red">*</span></label>
+            <input
+              v-model.number="reqForm.total_days"
+              type="number"
+              min="1"
+              max="31"
+              class="theme-form-input"
+              readonly
+              title="Dihitung otomatis dari tanggal mulai/selesai atau tanggal spesifik"
+            />
+          </div>
+
+          <div class="form-group span-2">
+            <label class="theme-form-label">ALASAN / KEPERLUAN PERMOHONAN <span class="text-red">*</span></label>
+            <textarea
+              v-model="reqForm.alasan"
+              rows="3"
+              class="theme-form-input textarea-input"
+              placeholder="Jelaskan alasan atau keperluan permohonan secara ringkas..."
+              required
+            ></textarea>
+          </div>
+
+          <div class="form-action-row span-2">
+            <button
+              type="submit"
+              class="btn-primary-theme btn-submit-req"
+              :disabled="submittingReq || (!isReqNakerEligibleForCuti && (reqForm.request_type === 'CUTI_TAHUNAN' || !cutiRules.allow_req_off_below_tenure))"
+            >
+              <span v-if="submittingReq">Mengirim Pengajuan...</span>
+              <span v-else>Kirim Permohonan &rarr;</span>
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Riwayat Pengajuan Cuti & Request OFF Saya -->
+      <div class="section-card card my-requests-card">
+        <div class="section-card-header flex-between flex-wrap gap-12">
+          <div>
+            <h3 class="section-heading">Riwayat Pengajuan Cuti &amp; Request OFF Saya</h3>
+            <p class="section-subheading">Pantau status pengajuan pribadi Anda yang menunggu atau telah divalidasi oleh Desk Control.</p>
+          </div>
+          <span class="table-counter-text">Total: <strong>{{ myRequestsList.length }}</strong> pengajuan</span>
+        </div>
+
+        <div v-if="loadingMyRequests" class="loading-box-mini">Memuat riwayat pengajuan Anda...</div>
+        <div v-else-if="myRequestsList.length === 0" class="empty-box-mini">Belum ada riwayat pengajuan cuti atau request OFF atas nama akun Anda.</div>
+        <div v-else class="table-responsive-wrap">
+          <table class="saas-table">
+            <thead>
+              <tr>
+                <th>TANGGAL DIAJUKAN</th>
+                <th>TIPE</th>
+                <th>JADWAL / DISETUJUI DC</th>
+                <th>DURASI</th>
+                <th>ALASAN &amp; CATATAN DC</th>
+                <th>STATUS</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="req in myRequestsList" :key="'my-req-' + req.id">
+                <td>
+                  <div class="font-bold text-sm">
+                    {{ req.start_date === req.end_date ? req.start_date : `${req.start_date} s/d ${req.end_date}` }}
+                  </div>
+                  <div class="text-xs text-muted">Req #{{ req.id }}</div>
+                </td>
+                <td>
+                  <span class="cell-pill" :class="req.request_type === 'CTD' ? 'pill-ctd' : (req.request_type === 'REQ_OFF' ? 'pill-l' : 'pill-cuti')">
+                    {{ req.request_type === 'REQ_OFF' ? '🏖️ Request OFF' : req.request_type === 'CUTI_TAHUNAN' ? '🌴 Cuti Tahunan' : '🚨 CTD' }}
+                  </span>
+                </td>
+                <td>
+                  <div class="text-xs font-bold">
+                    {{ (req.dates_approved && req.dates_approved.length ? req.dates_approved : req.dates_requested || []).join(', ') || '-' }}
+                  </div>
+                </td>
+                <td><strong>{{ req.total_days }} Hari</strong></td>
+                <td>
+                  <div class="reason-preview">{{ req.alasan || '-' }}</div>
+                  <div v-if="req.switch_notes" class="text-xs text-muted mt-4">Catatan DC: {{ req.switch_notes }}</div>
+                </td>
+                <td>
+                  <div class="flex-col-gap-4">
+                    <span class="theme-status-chip" :class="(req.status || 'PENDING').toLowerCase()">
+                      {{ req.status === 'PENDING' ? '⏳ MENUNGGU DC' : req.status === 'APPROVED_SESUAI' ? '✓ DISETUJUI' : req.status === 'APPROVED_SWITCH' ? '🔄 SWITCH DC' : '✕ DITOLAK' }}
+                    </span>
+                    <span v-if="req.company_approved" class="theme-status-chip actual-chip">🏢 ACTUAL PERUSAHAAN</span>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════
+         TAB 5: VALIDASI & APPROVAL DC (Alur 2 & 3)
+    ════════════════════════════════════════════════════ -->
+    <section v-if="isDcOrAdmin && activeTab === 'approval_dc'" class="dc-tab-body">
+      <div class="section-card card">
+        <div class="section-card-header flex-between flex-wrap gap-12">
+          <div>
+            <h3 class="section-heading">Validasi &amp; Approval Desk Control (DC)</h3>
+            <p class="section-subheading">
+              DC memvalidasi permohonan naker berdasarkan parameter <strong>Kehadiran 100%</strong>, <strong>Ketepatan Hadir 100%</strong>, dan <strong>Keterlambatan</strong>, lalu menetapkan jadwal final.
+            </p>
+          </div>
+
+          <!-- Mode Tampilan Switcher: List / Tabel vs Kartu / Grid -->
+          <div class="matrix-viewmode-toggle">
+            <button
+              class="view-mode-btn"
+              :class="{ active: reqViewMode === 'list' }"
+              @click="reqViewMode = 'list'"
+              title="Tampilan Daftar Tabel (Rekomendasi untuk efisiensi review DC)"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+              <span>Mode List / Tabel</span>
+            </button>
+            <button
+              class="view-mode-btn"
+              :class="{ active: reqViewMode === 'grid' }"
+              @click="reqViewMode = 'grid'"
+              title="Tampilan Kartu / Grid Metrik"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+              <span>Mode Kartu</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- ─── 5.1 Status Filter Pills Bar ─── -->
+        <div class="approval-status-bar">
+          <button
+            class="approval-status-pill"
+            :class="{ active: filterReqStatus === 'PENDING' }"
+            @click="filterReqStatus = 'PENDING'; reqPage = 1; fetchRequests();"
+          >
+            <span class="status-indicator-dot dot-pending"></span>
+            <span>Menunggu Validasi</span>
+            <span class="status-pill-badge badge-pending">{{ reqStatusCounts.pending }}</span>
+          </button>
+
+          <button
+            class="approval-status-pill"
+            :class="{ active: filterReqStatus === 'APPROVED_SESUAI' }"
+            @click="filterReqStatus = 'APPROVED_SESUAI'; reqPage = 1; fetchRequests();"
+          >
+            <span class="status-indicator-dot dot-approved"></span>
+            <span>Disetujui Sesuai</span>
+            <span class="status-pill-badge badge-approved">{{ reqStatusCounts.approved_sesuai }}</span>
+          </button>
+
+          <button
+            class="approval-status-pill"
+            :class="{ active: filterReqStatus === 'APPROVED_SWITCH' }"
+            @click="filterReqStatus = 'APPROVED_SWITCH'; reqPage = 1; fetchRequests();"
+          >
+            <span class="status-indicator-dot dot-switch"></span>
+            <span>Jadwal di-Switch DC</span>
+            <span class="status-pill-badge badge-switch-count">{{ reqStatusCounts.approved_switch }}</span>
+          </button>
+
+          <button
+            class="approval-status-pill"
+            :class="{ active: filterReqStatus === 'REJECTED' }"
+            @click="filterReqStatus = 'REJECTED'; reqPage = 1; fetchRequests();"
+          >
+            <span class="status-indicator-dot dot-rejected"></span>
+            <span>Ditolak</span>
+            <span class="status-pill-badge badge-rejected">{{ reqStatusCounts.rejected }}</span>
+          </button>
+
+          <button
+            class="approval-status-pill"
+            :class="{ active: filterReqStatus === '' }"
+            @click="filterReqStatus = ''; reqPage = 1; fetchRequests();"
+          >
+            <span>Semua Riwayat</span>
+            <span class="status-pill-badge badge-all">{{ reqStatusCounts.all }}</span>
+          </button>
+        </div>
+
+        <!-- ─── 5.2 Filtering Toolbar ─── -->
+        <div class="dc-toolbar-wrap approval-toolbar">
+          <!-- Search Bar -->
+          <div class="dc-search-box">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#64748b" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input
+              v-model="filterReqSearch"
+              @input="reqPage = 1; fetchRequests();"
+              type="text"
+              placeholder="Cari nama naker, alasan..."
+              class="dc-pill-input"
+            />
+            <button v-if="filterReqSearch" @click="filterReqSearch=''; reqPage=1; fetchRequests();" class="btn-clear-search">&times;</button>
+          </div>
+
+          <!-- Filter Layanan -->
+          <div class="dc-filter-select-group">
+            <label class="filter-label">LAYANAN:</label>
+            <select
+              v-model="filterReqLayanan"
+              @change="reqPage = 1; fetchRequests();"
+              class="dc-pill-select"
+            >
+              <option value="">Semua Layanan</option>
+              <option v-for="lay in layanansList" :key="lay" :value="lay">{{ lay }}</option>
+            </select>
+          </div>
+
+          <!-- Filter Tipe Permohonan -->
+          <div class="dc-filter-select-group">
+            <label class="filter-label">TIPE:</label>
+            <select
+              v-model="filterReqType"
+              @change="reqPage = 1; fetchRequests();"
+              class="dc-pill-select"
+            >
+              <option value="">Semua Tipe</option>
+              <option value="REQ_OFF">🏖️ Request OFF</option>
+              <option value="CUTI_TAHUNAN">🌴 Cuti Tahunan</option>
+              <option value="CTD">🚨 CTD (Cuti Mendadak)</option>
+            </select>
+          </div>
+
+          <!-- Per Page Selector -->
+          <div class="dc-per-page-group">
+            <select
+              v-model="reqPerPage"
+              @change="reqPage = 1; fetchRequests();"
+              class="dc-pill-select small-select"
+            >
+              <option :value="10">10 / hal</option>
+              <option :value="15">15 / hal</option>
+              <option :value="25">25 / hal</option>
+              <option :value="50">50 / hal</option>
+            </select>
+          </div>
+
+          <!-- Total Counter -->
+          <div class="table-counter-text ml-auto">
+            Ditemukan: <strong>{{ reqTotalRecords }}</strong> permohonan
+          </div>
+        </div>
+
+        <!-- Loading State -->
+        <div v-if="loadingRequests" class="text-center py-24 text-muted">
+          <svg class="spin-anim inline-block mb-8" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.5"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+          <div>Memuat daftar permohonan...</div>
+        </div>
+
+        <!-- Empty State -->
+        <div v-else-if="requestsList.length === 0" class="empty-state-box">
+          <span class="empty-icon-glyph">✓</span>
+          <h4>Tidak ada permohonan yang sesuai dengan filter yang dipilih</h4>
+          <p>Semua jadwal telah tervalidasi atau tidak ada data permohonan untuk filter ini.</p>
+        </div>
+
+        <!-- ─── 5.3 VIEW MODE 1: TAMPILAN LIST / TABEL (DEFAULT) ─── -->
+        <div v-else-if="reqViewMode === 'list'" class="table-container">
+          <table class="saas-table table-approval-list">
+            <thead>
+              <tr>
+                <th style="width: 45px;">NO</th>
+                <th style="min-width: 170px;">NAMA TENAGA KERJA</th>
+                <th style="min-width: 130px;">LAYANAN</th>
+                <th style="min-width: 130px;">TIPE PERMOHONAN</th>
+                <th style="min-width: 140px;">TANGGAL DIAJUKAN</th>
+                <th style="width: 70px;">DURASI</th>
+                <th style="min-width: 190px;">PARAMETER KELAYAKAN DC</th>
+                <th style="min-width: 160px;">ALASAN / CATATAN DC</th>
+                <th style="min-width: 130px;">STATUS</th>
+                <th v-if="isDcOrAdmin" style="text-align: right; min-width: 180px;">AKSI DESK CONTROL</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(req, idx) in requestsList" :key="req.id">
+                <td>{{ (reqPage - 1) * reqPerPage + idx + 1 }}</td>
+                <td>
+                  <div class="naker-name-cell">
+                    <strong class="text-slate">{{ req.nama }}</strong>
+                  </div>
+                </td>
+                <td>
+                  <span class="layanan-cell-tag">{{ req.layanan || 'CSO Operasional' }}</span>
+                </td>
+                <td>
+                  <span
+                    class="cell-pill"
+                    :class="req.request_type === 'CTD' ? 'pill-ctd' : (req.request_type === 'REQ_OFF' ? 'pill-l' : 'pill-cuti')"
+                    style="height: 24px; padding: 0 8px; width: auto;"
+                  >
+                    {{ req.request_type === 'REQ_OFF' ? '🏖️ Request OFF' : req.request_type === 'CUTI_TAHUNAN' ? '🌴 Cuti Tahunan' : '🚨 CTD' }}
+                  </span>
+                </td>
+                <td>
+                  <span class="font-bold text-slate text-sm">
+                    {{ (req.dates_requested?.length ? req.dates_requested : [req.start_date]).join(', ') }}
+                  </span>
+                  <div v-if="req.status === 'APPROVED_SWITCH' && req.dates_approved" class="text-xs text-blue font-bold mt-1">
+                    🔄 Disetujui: {{ req.dates_approved.join(', ') }}
+                  </div>
+                </td>
+                <td>
+                  <span class="font-bold">{{ req.total_days }} Hari</span>
+                </td>
+                <!-- Parameter Kelayakan DC -->
+                <td>
+                  <div class="metric-tags-container">
+                    <span
+                      class="metric-chip"
+                      :class="(req.kehadiran_pct ?? 100) >= 99.5 ? 'metric-pass' : 'metric-fail'"
+                      title="Persentase Kehadiran"
+                    >
+                      Khd: <strong>{{ req.kehadiran_pct ?? 100 }}%</strong>
+                    </span>
+                    <span
+                      class="metric-chip"
+                      :class="(req.ketepatan_hadir_pct ?? 100) >= 99.5 ? 'metric-pass' : 'metric-fail'"
+                      title="Persentase Ketepatan Hadir"
+                    >
+                      Ktptn: <strong>{{ req.ketepatan_hadir_pct ?? 100 }}%</strong>
+                    </span>
+                    <span
+                      class="metric-chip"
+                      :class="(req.late_minutes ?? 0) === 0 ? 'metric-pass' : 'metric-fail'"
+                      title="Total Keterlambatan (menit)"
+                    >
+                      Telat: <strong>{{ req.late_minutes ?? 0 }}m</strong>
+                    </span>
+                  </div>
+                </td>
+                <!-- Alasan & Catatan DC -->
+                <td>
+                  <div class="reason-cell-preview" :title="req.alasan">
+                    {{ req.alasan }}
+                  </div>
+                  <div v-if="req.switch_notes" class="switch-note-preview" :title="req.switch_notes">
+                    <em>DC:</em> {{ req.switch_notes }}
+                  </div>
+                </td>
+                <!-- Status -->
+                <td>
+                  <div class="flex-col-gap-4">
+                    <span class="theme-status-chip" :class="req.status.toLowerCase()">
+                      {{ req.status === 'PENDING' ? '⏳ MENUNGGU DC' : req.status === 'APPROVED_SESUAI' ? '✓ DISETUJUI SESUAI' : req.status === 'APPROVED_SWITCH' ? '🔄 JADWAL DI-SWITCH' : '✕ DITOLAK' }}
+                    </span>
+                    <span v-if="req.company_approved" class="theme-status-chip actual-chip">🏢 ACTUAL PERUSAHAAN</span>
+                  </div>
+                </td>
+                <!-- Aksi DC -->
+                <td v-if="isDcOrAdmin" style="text-align: right;">
+                  <div v-if="req.status === 'PENDING'" class="dc-table-action-btns">
+                    <button
+                      class="btn-table-action btn-act-approve"
+                      @click="approveSesuai(req)"
+                      :disabled="submittingApproval"
+                      title="Setujui Sesuai Tanggal Diajukan"
+                    >
+                      ✓ Sesuai
+                    </button>
+                    <button
+                      class="btn-table-action btn-act-switch"
+                      @click="openSwitchModal(req)"
+                      :disabled="submittingApproval"
+                      title="Switch / Geser Tanggal Lain"
+                    >
+                      🔄 Switch
+                    </button>
+                    <button
+                      class="btn-table-action btn-act-reject"
+                      @click="rejectRequest(req)"
+                      :disabled="submittingApproval"
+                      title="Tolak Permohonan"
+                    >
+                      ✕ Tolak
+                    </button>
+                  </div>
+                  <div v-else class="dc-table-action-done">
+                    <button
+                      v-if="!req.company_approved && (req.status === 'APPROVED_SESUAI' || req.status === 'APPROVED_SWITCH')"
+                      class="btn-table-action btn-act-actual"
+                      @click="approveCompanySingle(req)"
+                      :disabled="submittingApproval"
+                      title="Sahkan menjadi Jadwal Actual Perusahaan"
+                    >
+                      🏢 Actual
+                    </button>
+                    <button
+                      class="btn-table-action btn-act-re-switch"
+                      @click="openSwitchModal(req)"
+                      :disabled="submittingApproval"
+                      title="Ubah Jadwal Switch"
+                    >
+                      🔄 Ubah
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- ─── 5.4 VIEW MODE 2: TAMPILAN KARTU / GRID ─── -->
+        <div v-else class="requests-card-grid">
+          <div
+            v-for="req in requestsList"
+            :key="req.id"
+            class="approval-item-card"
+            :class="{
+              'border-pending': req.status === 'PENDING',
+              'border-approved': req.status === 'APPROVED_SESUAI',
+              'border-switch': req.status === 'APPROVED_SWITCH',
+              'border-rejected': req.status === 'REJECTED'
+            }"
+          >
+            <!-- Card Head -->
+            <div class="approval-card-header">
+              <div>
+                <h4 class="naker-req-name">{{ req.nama }}</h4>
+                <span class="naker-req-layanan">{{ req.layanan || 'CSO Operasional' }}</span>
+              </div>
+              <span class="theme-status-chip" :class="req.status.toLowerCase()">
+                {{ req.status === 'PENDING' ? '⏳ MENUNGGU DC' : req.status === 'APPROVED_SESUAI' ? '✓ DISETUJUI SESUAI' : req.status === 'APPROVED_SWITCH' ? '🔄 JADWAL DI-SWITCH DC' : '✕ DITOLAK' }}
+              </span>
+            </div>
+
+            <!-- DC Validation Metrics Box -->
+            <div class="dc-metrics-panel">
+              <span class="panel-tag">PARAMETER KELAYAKAN DC:</span>
+              <div class="metrics-row">
+                <div class="metric-col">
+                  <span class="m-label">Kehadiran:</span>
+                  <span class="m-val" :class="(req.kehadiran_pct ?? 100) >= 99.5 ? 'text-green' : 'text-red'">
+                    {{ req.kehadiran_pct ?? 100 }}% {{ (req.kehadiran_pct ?? 100) >= 99.5 ? '✓' : '⚠️' }}
+                  </span>
+                </div>
+                <div class="metric-col">
+                  <span class="m-label">Ketepatan Hadir:</span>
+                  <span class="m-val" :class="(req.ketepatan_hadir_pct ?? 100) >= 99.5 ? 'text-green' : 'text-red'">
+                    {{ req.ketepatan_hadir_pct ?? 100 }}% {{ (req.ketepatan_hadir_pct ?? 100) >= 99.5 ? '✓' : '⚠️' }}
+                  </span>
+                </div>
+                <div class="metric-col">
+                  <span class="m-label">Keterlambatan:</span>
+                  <span class="m-val" :class="(req.late_minutes ?? 0) === 0 ? 'text-green' : 'text-red'">
+                    {{ req.late_minutes ?? 0 }} mnt
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Details -->
+            <div class="req-details-grid">
+              <div class="dt-item">
+                <span class="dt-key">Tipe:</span>
+                <span class="dt-val font-bold">
+                  {{ req.request_type === 'CUTI_TAHUNAN' ? '🌴 Cuti Tahunan' : req.request_type === 'REQ_OFF' ? '🏖️ Request OFF' : '🚨 CTD' }}
+                </span>
+              </div>
+              <div class="dt-item">
+                <span class="dt-key">Tanggal Diajukan:</span>
+                <span class="dt-val font-bold text-slate">
+                  {{ (req.dates_requested?.length ? req.dates_requested : [req.start_date]).join(', ') }}
+                </span>
+              </div>
+              <div class="dt-item">
+                <span class="dt-key">Durasi:</span>
+                <span class="dt-val">{{ req.total_days }} Hari</span>
+              </div>
+              <div class="dt-item span-2">
+                <span class="dt-key">Alasan:</span>
+                <span class="dt-val text-muted">{{ req.alasan }}</span>
+              </div>
+              <div v-if="req.dates_approved && req.status === 'APPROVED_SWITCH'" class="dt-item span-2 switch-box">
+                <span class="dt-key text-blue">🔄 Tanggal Switch Ditetapkan DC:</span>
+                <span class="dt-val text-blue font-bold">{{ req.dates_approved.join(', ') }}</span>
+                <p class="text-xs text-muted mt-1">{{ req.switch_notes }}</p>
+              </div>
+            </div>
+
+            <!-- Action Buttons for DC/Admin/SPV -->
+            <div v-if="isDcOrAdmin && req.status === 'PENDING'" class="approval-action-bar">
+              <button
+                class="btn-dc-action btn-approve-sesuai"
+                @click="approveSesuai(req)"
+                :disabled="submittingApproval"
+              >
+                ✓ Setujui Sesuai
+              </button>
+              <button
+                class="btn-dc-action btn-switch-date"
+                @click="openSwitchModal(req)"
+                :disabled="submittingApproval"
+              >
+                🔄 Switch / Geser Jadwal
+              </button>
+              <button
+                class="btn-dc-action btn-reject-req"
+                @click="rejectRequest(req)"
+                :disabled="submittingApproval"
+              >
+                ✕ Tolak
+              </button>
+            </div>
+            <div v-else-if="isDcOrAdmin" class="approval-action-bar">
+              <button
+                class="btn-dc-action btn-act-re-switch"
+                @click="openSwitchModal(req)"
+                :disabled="submittingApproval"
+              >
+                🔄 Ubah Jadwal Switch
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- ─── 5.5 Pagination Controls ─── -->
+        <div v-if="reqTotalPages > 1" class="pagination-footer">
+          <span class="page-meta-text">Halaman <strong>{{ reqPage }}</strong> dari {{ reqTotalPages }} ({{ reqTotalRecords }} total permohonan)</span>
+          <div class="page-btn-group">
+            <button
+              class="btn-page"
+              :disabled="reqPage <= 1"
+              @click="reqPage--; fetchRequests();"
+            >
+              &larr; Sebelumnya
+            </button>
+            <button
+              class="btn-page"
+              :disabled="reqPage >= reqTotalPages"
+              @click="reqPage++; fetchRequests();"
+            >
+              Selanjutnya &rarr;
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════
+         TAB 6: CTD (CUTI MENDADAK)
+    ════════════════════════════════════════════════════ -->
+    <section v-if="isDcOrAdmin && activeTab === 'input_ctd'" class="dc-tab-body">
+      <div class="section-card card form-card-wrap">
+        <div class="form-header-box ctd-header-box">
+          <span class="form-icon-circle ctd-icon">🚨</span>
+          <div>
+            <h3 class="section-heading text-red">Pencatatan CTD (Cuti Mendadak)</h3>
+            <p class="section-subheading">
+              Sesuai ketentuan, <strong>CTD (cuti mendadak) langsung memotong jatah cuti tahunan</strong> naker bersangkutan sebesar 1 hari kerja secara otomatis.
+            </p>
+          </div>
+        </div>
+
+        <form @submit.prevent="submitCtd" class="dc-form-grid">
+          <div class="form-group span-2">
+            <label class="theme-form-label">NAMA TENAGA KERJA (NAKER) <span class="text-red">*</span></label>
+            <select
+              v-model="ctdForm.nama"
+              @change="onNakerSelectForCtd"
+              class="theme-form-input"
+              required
+            >
+              <option value="">-- Pilih Tenaga Kerja --</option>
+              <option v-for="u in allNakersForSelect" :key="u.nama" :value="u.nama">
+                {{ u.nama }} ({{ u.layanan }} &bull; Sisa Cuti: {{ u.sisa_cuti }} hari)
+              </option>
+            </select>
+          </div>
+
+          <div v-if="selectedCtdNakerStats" class="naker-stats-banner span-2">
+            <div class="ns-col">
+              <span class="ns-lbl">LAYANAN:</span>
+              <span class="ns-val">{{ selectedCtdNakerStats.layanan || '-' }}</span>
+            </div>
+            <div class="ns-col">
+              <span class="ns-lbl">SISA CUTI {{ ctdFormYear }}:</span>
+              <span class="ns-val" :class="selectedCtdNakerStats.sisa_cuti <= 2 ? 'text-red' : 'text-green'">
+                {{ selectedCtdNakerStats.sisa_cuti }} / {{ selectedCtdNakerStats.hak_cuti ?? 12 }} Hari
+              </span>
+            </div>
+            <div class="ns-col">
+              <span class="ns-lbl">KEHADIRAN:</span>
+              <span class="ns-val text-green">{{ selectedCtdNakerStats.kehadiran_pct ?? 100 }}%</span>
+            </div>
+            <div class="ns-col">
+              <span class="ns-lbl">KETEPATAN:</span>
+              <span class="ns-val text-green">{{ selectedCtdNakerStats.ketepatan_hadir_pct ?? 100 }}%</span>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label class="theme-form-label">LAYANAN / POSISI</label>
+            <input v-model="ctdForm.layanan" type="text" class="theme-form-input" />
+          </div>
+
+          <div class="form-group">
+            <label class="theme-form-label">TANGGAL CTD <span class="text-red">*</span></label>
+            <input v-model="ctdForm.tanggal" type="date" class="theme-form-input" required />
+          </div>
+
+          <div class="form-group span-2">
+            <label class="theme-form-label">ALASAN CUTI MENDADAK (CTD) <span class="text-red">*</span></label>
+            <textarea
+              v-model="ctdForm.alasan"
+              rows="3"
+              class="theme-form-input textarea-input"
+              placeholder="Contoh: Sakit mendadak / keperluan darurat keluarga..."
+              required
+            ></textarea>
+          </div>
+
+          <div v-if="selectedCtdNakerStats && selectedCtdNakerStats.eligible_cuti === false" class="rule-ineligible-alert span-2">
+            <strong>⚠️ Belum Memenuhi Rules Masa Kerja ({{ cutiRules.min_tenure_months }} Bulan):</strong>
+            <span>{{ selectedCtdNakerStats.eligibility_reason || 'Naker belum berhak mendapatkan jatah kuota cuti tahunan.' }}</span>
+          </div>
+
+          <div class="form-action-row span-2">
+            <button
+              type="submit"
+              class="btn-danger-theme"
+              :disabled="submittingCtd || (selectedCtdNakerStats && selectedCtdNakerStats.eligible_cuti === false)"
+            >
+              <span v-if="submittingCtd">Memproses CTD...</span>
+              <span v-else>⚠️ Catat CTD &amp; Potong Kuota Cuti &rarr;</span>
+            </button>
+          </div>
+        </form>
+
+        <!-- Riwayat CTD -->
+        <div v-if="ctdHistoryList.length > 0" class="mt-24">
+          <h4 class="font-bold text-slate mb-12">Riwayat Pencatatan CTD Terkini</h4>
+          <div class="table-container">
+            <table class="saas-table">
+              <thead>
+                <tr>
+                  <th>NAMA</th>
+                  <th>TANGGAL</th>
+                  <th>ALASAN</th>
+                  <th>PENCATAT</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="c in ctdHistoryList" :key="c.id">
+                  <td><strong>{{ c.nama }}</strong></td>
+                  <td>{{ formatDate(c.start_date) }}</td>
+                  <td>{{ c.alasan }}</td>
+                  <td>{{ c.approver?.name || 'Sistem' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════
+         TAB 7: SETTING KUOTA & RULES (KHUSUS DC / SPV / ADMIN)
+    ════════════════════════════════════════════════════ -->
+    <section v-if="isDcOrAdmin && activeTab === 'cuti_settings'" class="dc-tab-body">
+      <CutiSettingsRulesPanel @updated="onCutiSettingsUpdated" />
+    </section>
+
+    <!-- ─── MODAL SWITCH / GESER JADWAL OLEH DC ─── -->
+    <div v-if="showSwitchModal && switchTarget" class="modal-backdrop" @click.self="showSwitchModal = false">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 class="modal-title">🔄 Switch / Geser Jadwal oleh Desk Control</h3>
+          <button class="modal-close-btn" @click="showSwitchModal = false">&times;</button>
+        </div>
+
+        <div class="modal-body">
+          <p class="modal-desc">
+            Menggeser tanggal libur / cuti naker <strong>{{ switchTarget.nama }}</strong> untuk pemenuhan kebutuhan kuota lantai.
+          </p>
+
+          <div class="form-group mb-16">
+            <label class="theme-form-label">Tanggal yang Diajukan Awal:</label>
+            <div class="font-bold text-slate">{{ (switchTarget.dates_requested || [switchTarget.start_date]).join(', ') }}</div>
+          </div>
+
+          <div class="form-group mb-16">
+            <label class="theme-form-label">TANGGAL FINAL SETELAH DI-SWITCH <span class="text-red">*</span></label>
+            <input
+              v-model="switchDatesText"
+              type="text"
+              class="theme-form-input"
+              :placeholder="specificDatesPlaceholder"
+            />
+            <span class="form-tip-text">Format: YYYY-MM-DD. Pisahkan dengan koma jika lebih dari 1 hari.</span>
+          </div>
+
+          <div class="form-group">
+            <label class="theme-form-label">CATATAN PENJADWALAN DESK CONTROL</label>
+            <textarea
+              v-model="switchNotes"
+              rows="3"
+              class="theme-form-input textarea-input"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button class="btn-secondary" @click="showSwitchModal = false">Batal</button>
+          <button
+            class="btn-primary-theme"
+            @click="confirmSwitchApproval"
+            :disabled="submittingApproval"
+          >
+            {{ submittingApproval ? 'Menyimpan...' : 'Tetapkan Jadwal Switch' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ─── MODAL EDIT & CUSTOM JADWAL PER SEL (EASY-USE INTERACTIVE CELL EDITOR) ─── -->
+    <div v-if="showCellEditorModal" class="modal-backdrop" @click.self="showCellEditorModal = false">
+      <div class="modal-card modal-card-editor">
+        <!-- Header Modal -->
+        <div class="modal-head">
+          <div class="flex-align-center gap-8">
+            <span class="editor-header-icon">✏️</span>
+            <div>
+              <h3 class="modal-title">Atur Jadwal: {{ cellEditorForm.naker_nama }}</h3>
+              <span class="modal-sub-info">{{ cellEditorForm.naker_layanan }} &bull; Sisa Cuti: <strong :class="cellEditorForm.naker_sisa_cuti <= 2 ? 'text-red' : 'text-green'">{{ cellEditorForm.naker_sisa_cuti }} Hari</strong></span>
+            </div>
+          </div>
+          <button class="modal-close-btn" @click="showCellEditorModal = false" title="Tutup (Esc)">&times;</button>
+        </div>
+
+        <div class="modal-body">
+          <!-- 1. Banner Tanggal & Rentang Durasi Multi-Hari -->
+          <div class="easy-date-range-bar">
+            <div class="edr-dates">
+              <div class="edr-field">
+                <label class="edr-lbl">TANGGAL MULAI:</label>
+                <input
+                  type="date"
+                  v-model="cellEditorForm.date"
+                  @change="onStartDateChange"
+                  class="edr-date-input"
+                />
+              </div>
+              <span class="edr-sep">s/d</span>
+              <div class="edr-field">
+                <label class="edr-lbl">TANGGAL SELESAI:</label>
+                <input
+                  type="date"
+                  v-model="cellEditorForm.end_date"
+                  :min="cellEditorForm.date"
+                  @change="onEndDateChange"
+                  class="edr-date-input"
+                />
+              </div>
+            </div>
+
+            <div class="edr-duration-chips">
+              <span class="edr-dur-badge">{{ cellDurationCount }} Hari</span>
+              <div class="edr-quick-btns">
+                <button type="button" class="btn-dur-chip" :class="{ active: cellDurationCount === 1 }" @click="setCellDuration(1)">1 Hari</button>
+                <button type="button" class="btn-dur-chip" :class="{ active: cellDurationCount === 2 }" @click="setCellDuration(2)">2 Hari</button>
+                <button type="button" class="btn-dur-chip" :class="{ active: cellDurationCount === 3 }" @click="setCellDuration(3)">3 Hari</button>
+                <button type="button" class="btn-dur-chip" :class="{ active: cellDurationCount === 5 }" @click="setCellDuration(5)">5 Hari</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Indikator Otomatis Geser Tanggal (State Awal Mengikuti Geser) -->
+          <div v-if="cellEditorForm.has_existing && isDateShifted" class="edr-shift-alert">
+            <span class="shift-alert-icon">🔄</span>
+            <div class="shift-alert-content">
+              <div class="shift-alert-title">
+                Jadwal Digeser dari Tanggal <strong>{{ cellEditorForm.original_date }}</strong> &rarr; <strong>{{ cellEditorForm.date }}</strong>
+              </div>
+              <div class="shift-alert-desc">
+                State pada tanggal awal ({{ cellEditorForm.original_date }}) akan otomatis dipindahkan ke tanggal baru (tanggal awal langsung dikosongkan tanpa perlu hapus manual).
+              </div>
+            </div>
+          </div>
+
+          <!-- Tingkat Status Target (Pengajuan Naker / Forecast DC / Actual Perusahaan) -->
+          <div class="edr-target-status-box">
+            <div class="edr-ts-header">
+              <span class="edr-ts-title">TINGKAT STATUS PENJADWALAN TARGET:</span>
+              <span class="edr-ts-hint">Jadwal yang ditandai akan otomatis masuk ke tingkat status ini</span>
+            </div>
+            <div class="edr-ts-pills">
+              <button
+                type="button"
+                class="btn-ts-pill pill-target-pending"
+                :class="{ active: cellEditorForm.schedule_status === 'PENDING' }"
+                @click="cellEditorForm.schedule_status = 'PENDING'"
+                title="Tandai sebagai Pengajuan Naker mentah"
+              >
+                <span class="dot dot-pending"></span>
+                <span>⏳ Pengajuan Naker</span>
+              </button>
+              <button
+                type="button"
+                class="btn-ts-pill pill-target-forecast"
+                :class="{ active: cellEditorForm.schedule_status === 'FORECAST' }"
+                @click="cellEditorForm.schedule_status = 'FORECAST'"
+                title="Tandai sebagai Jadwal Forecast yang disetujui DC"
+              >
+                <span class="dot dot-approved"></span>
+                <span>📊 Forecast DC</span>
+              </button>
+              <button
+                type="button"
+                class="btn-ts-pill pill-target-actual"
+                :class="{ active: cellEditorForm.schedule_status === 'ACTUAL' }"
+                @click="cellEditorForm.schedule_status = 'ACTUAL'"
+                title="Tandai sebagai Jadwal Actual yang disetujui Perusahaan"
+              >
+                <span class="dot dot-actual"></span>
+                <span>🏢 Actual Perusahaan</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 2. ⚡ AKSI CEPAT 1-KLIK (INSTANT ONE-CLICK ACTIONS) -->
+          <div class="quick-actions-card">
+            <div class="qac-title-wrap">
+              <span class="qac-title">⚡ AKSI CEPAT (1-KLIK LANGSUNG SIMPAN):</span>
+              <span class="qac-hint">Klik tombol untuk langsung menetapkan jadwal tanpa konfirmasi tambahan</span>
+            </div>
+
+            <div class="quick-btn-grid">
+              <!-- Preset 1: Request OFF (L) -->
+              <button
+                type="button"
+                class="btn-quick-preset btn-preset-off"
+                @click="quickApplyCell('REQ_OFF')"
+                :disabled="savingCell"
+                title="Tetapkan langsung sebagai Request OFF (Libur Mingguan / Shifting)"
+              >
+                <div class="preset-icon-box bg-sky">L</div>
+                <div class="preset-text-wrap">
+                  <div class="preset-name">Request OFF (Libur)</div>
+                  <div class="preset-sub">
+                    <strong class="preset-highlight-status">{{ cellEditorForm.schedule_status === 'PENDING' ? 'Pengajuan Naker' : (cellEditorForm.schedule_status === 'ACTUAL' ? 'Actual Perusahaan' : 'Forecast DC') }}</strong> &bull; Bebas kuota cuti
+                  </div>
+                </div>
+                <span class="kbd-badge" title="Shortcut Keyboard: Tekan 1">1</span>
+              </button>
+
+              <!-- Preset 2: Cuti Tahunan -->
+              <button
+                type="button"
+                class="btn-quick-preset btn-preset-cuti"
+                @click="quickApplyCell('CUTI_TAHUNAN')"
+                :disabled="savingCell"
+                title="Tetapkan langsung sebagai Cuti Tahunan (Memotong saldo cuti)"
+              >
+                <div class="preset-icon-box bg-amber">CUTI</div>
+                <div class="preset-text-wrap">
+                  <div class="preset-name">Cuti Tahunan</div>
+                  <div class="preset-sub">
+                    <strong class="preset-highlight-status">{{ cellEditorForm.schedule_status === 'PENDING' ? 'Pengajuan Naker' : (cellEditorForm.schedule_status === 'ACTUAL' ? 'Actual Perusahaan' : 'Forecast DC') }}</strong> &bull; Potong {{ cellDurationCount }} hari
+                  </div>
+                </div>
+                <span class="kbd-badge" title="Shortcut Keyboard: Tekan 2">2</span>
+              </button>
+
+              <!-- Preset 3: Cuti Mendadak (CTD) -->
+              <button
+                type="button"
+                class="btn-quick-preset btn-preset-ctd"
+                @click="quickApplyCell('CTD')"
+                :disabled="savingCell"
+                title="Tetapkan langsung sebagai Cuti Mendadak / CTD"
+              >
+                <div class="preset-icon-box bg-rose">CTD</div>
+                <div class="preset-text-wrap">
+                  <div class="preset-name">Cuti Mendadak (CTD)</div>
+                  <div class="preset-sub">
+                    <strong class="preset-highlight-status">{{ cellEditorForm.schedule_status === 'PENDING' ? 'Pengajuan Naker' : (cellEditorForm.schedule_status === 'ACTUAL' ? 'Actual Perusahaan' : 'Forecast DC') }}</strong> &bull; Potong {{ cellDurationCount }} hari
+                  </div>
+                </div>
+                <span class="kbd-badge" title="Shortcut Keyboard: Tekan 3">3</span>
+              </button>
+
+              <!-- Preset 4: Actual Perusahaan -->
+              <button
+                type="button"
+                class="btn-quick-preset btn-preset-actual"
+                @click="quickApplyCell(cellEditorForm.request_type || 'REQ_OFF', 'ACTUAL')"
+                :disabled="savingCell"
+                title="Sahkan langsung sebagai Jadwal Actual Resmi Perusahaan"
+              >
+                <div class="preset-icon-box bg-emerald">🏢✓</div>
+                <div class="preset-text-wrap">
+                  <div class="preset-name">Sahkan Actual Perusahaan</div>
+                  <div class="preset-sub">Status resmi disetujui perusahaan &bull; Tampil di Jadwal Actual</div>
+                </div>
+                <span class="kbd-badge" title="Shortcut Keyboard: Tekan 4">4</span>
+              </button>
+
+              <!-- Preset 5: Kosongkan Sel / Reset Jadwal -->
+              <button
+                type="button"
+                class="btn-quick-preset btn-preset-clear"
+                @click="quickClearCell"
+                :disabled="savingCell"
+                title="Kosongkan atau hapus jadwal pada tanggal yang dipilih"
+              >
+                <div class="preset-icon-box bg-slate">🗑️</div>
+                <div class="preset-text-wrap">
+                  <div class="preset-name text-red">Kosongkan / Reset Sel</div>
+                  <div class="preset-sub">Hapus jadwal pada rentang tanggal ini</div>
+                </div>
+                <span class="kbd-badge" title="Shortcut Keyboard: Tekan Del">Del</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 3. Toggle Kustomisasi Lanjutan (Status Tertentu / Catatan Khusus) -->
+          <div class="custom-details-toggle-wrap">
+            <button
+              type="button"
+              class="btn-toggle-custom"
+              @click="showAdvancedCellCustom = !showAdvancedCellCustom"
+            >
+              <span>{{ showAdvancedCellCustom ? '▼ Sembunyikan Kustomisasi Detail' : '▶ Butuh Tingkat Status Khusus atau Tambah Catatan? (Klik di sini)' }}</span>
+            </button>
+          </div>
+
+          <!-- Section Kustomisasi Lanjutan (Expandable) -->
+          <div v-show="showAdvancedCellCustom" class="advanced-custom-section">
+            <!-- Pilihan Tipe -->
+            <div class="custom-row">
+              <label class="custom-row-label">TIPE PERMOHONAN:</label>
+              <div class="segmented-pill-group">
+                <button
+                  type="button"
+                  class="btn-seg-pill"
+                  :class="{ active: cellEditorForm.request_type === 'REQ_OFF' }"
+                  @click="cellEditorForm.request_type = 'REQ_OFF'"
+                >
+                  <span class="pill-dot bg-sky"></span>
+                  Request OFF (L)
+                </button>
+                <button
+                  type="button"
+                  class="btn-seg-pill"
+                  :class="{ active: cellEditorForm.request_type === 'CUTI_TAHUNAN' }"
+                  @click="cellEditorForm.request_type = 'CUTI_TAHUNAN'"
+                >
+                  <span class="pill-dot bg-amber"></span>
+                  Cuti Tahunan
+                </button>
+                <button
+                  type="button"
+                  class="btn-seg-pill"
+                  :class="{ active: cellEditorForm.request_type === 'CTD' }"
+                  @click="cellEditorForm.request_type = 'CTD'"
+                >
+                  <span class="pill-dot bg-rose"></span>
+                  CTD (Mendadak)
+                </button>
+              </div>
+            </div>
+
+            <!-- Pilihan Tingkat Status -->
+            <div class="custom-row">
+              <label class="custom-row-label">TINGKAT STATUS PENJADWALAN:</label>
+              <div class="segmented-pill-group">
+                <button
+                  type="button"
+                  class="btn-seg-pill"
+                  :class="{ active: cellEditorForm.schedule_status === 'PENDING' }"
+                  @click="cellEditorForm.schedule_status = 'PENDING'"
+                >
+                  ⏳ Pengajuan Naker
+                </button>
+                <button
+                  type="button"
+                  class="btn-seg-pill"
+                  :class="{ active: cellEditorForm.schedule_status === 'FORECAST' }"
+                  @click="cellEditorForm.schedule_status = 'FORECAST'"
+                >
+                  📊 Forecast DC
+                </button>
+                <button
+                  type="button"
+                  class="btn-seg-pill"
+                  :class="{ active: cellEditorForm.schedule_status === 'ACTUAL' }"
+                  @click="cellEditorForm.schedule_status = 'ACTUAL'"
+                >
+                  🏢✓ Jadwal Actual
+                </button>
+              </div>
+            </div>
+
+            <!-- Catatan / Alasan -->
+            <div class="custom-row">
+              <label class="custom-row-label">CATATAN / KETERANGAN PENJADWALAN:</label>
+              <input
+                type="text"
+                v-model="cellEditorForm.notes"
+                placeholder="Tulis alasan, catatan rolling shift, atau keterangan perusahaan..."
+                class="dc-pill-input full-width"
+              />
+              <div class="quick-tags-row">
+                <span class="quick-tags-hint">Saran:</span>
+                <button type="button" class="btn-tag-chip" @click="cellEditorForm.notes = 'Rolling shift operasional lantai'">Rolling Shift</button>
+                <button type="button" class="btn-tag-chip" @click="cellEditorForm.notes = 'Keperluan keluarga / izin pribadi'">Izin Pribadi</button>
+                <button type="button" class="btn-tag-chip" @click="cellEditorForm.notes = 'Penjadwalan switch oleh Desk Control'">Switch DC</button>
+                <button type="button" class="btn-tag-chip" @click="cellEditorForm.notes = 'Disetujui manajemen perusahaan'">ACC Perusahaan</button>
+              </div>
+            </div>
+
+            <!-- Tombol Simpan Manual Kustomisasi -->
+            <div class="custom-save-action">
+              <button
+                type="button"
+                class="btn-primary-theme btn-save-custom"
+                @click="submitCellEditor"
+                :disabled="savingCell"
+              >
+                <span v-if="savingCell">Menyimpan...</span>
+                <span v-else>✓ Terapkan Kustomisasi Manual (Enter)</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Modal Footer -->
+        <div class="modal-footer flex-between">
+          <div class="footer-kbd-hints">
+            <span class="hint-kbd-item"><kbd>1</kbd> OFF</span>
+            <span class="hint-kbd-item"><kbd>2</kbd> Cuti</span>
+            <span class="hint-kbd-item"><kbd>3</kbd> CTD</span>
+            <span class="hint-kbd-item"><kbd>4</kbd> Actual</span>
+            <span class="hint-kbd-item"><kbd>Del</kbd> Kosongkan</span>
+            <span class="hint-kbd-item"><kbd>Esc</kbd> Tutup</span>
+          </div>
+
+          <div class="flex-align-center gap-8">
+            <button type="button" class="btn-secondary" @click="showCellEditorModal = false">Tutup (Esc)</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ─── MODAL EDIT PROFIL OPERASIONAL NAKER (FINGER, TEAM LEADER, JK, LAYANAN) ─── -->
+    <div v-if="showProfileModal" class="modal-backdrop" @click.self="showProfileModal = false">
+      <div class="modal-card">
+        <div class="modal-head">
+          <div>
+            <h3 class="modal-title">✏️ Profil Operasional Naker</h3>
+            <span class="modal-sub-info">{{ profileForm.nama }} &bull; SIP: {{ profileForm.username_sip || '-' }}</span>
+          </div>
+          <button class="modal-close-btn" @click="showProfileModal = false">&times;</button>
+        </div>
+
+        <form @submit.prevent="saveNakerProfile">
+          <div class="modal-body" style="display: flex; flex-direction: column; gap: 14px;">
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+              <div class="form-group">
+                <label class="theme-form-label">NO AKUN FINGER</label>
+                <input
+                  v-model="profileForm.finger_id"
+                  type="text"
+                  class="theme-form-input"
+                  placeholder="Contoh: 1234"
+                />
+              </div>
+              <div class="form-group">
+                <label class="theme-form-label">JENIS KELAMIN</label>
+                <select v-model="profileForm.gender" class="theme-form-input">
+                  <option value="PRIA">PRIA</option>
+                  <option value="WANITA">WANITA</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label class="theme-form-label">LAYANAN</label>
+              <input
+                v-model="profileForm.layanan"
+                type="text"
+                list="dc-layanan-datalist"
+                class="theme-form-input"
+                placeholder="Contoh: CSO DIGILIVE CHAT - DM"
+              />
+              <datalist id="dc-layanan-datalist">
+                <option v-for="lay in layanansList" :key="lay" :value="lay" />
+              </datalist>
+            </div>
+
+            <div class="form-group">
+              <label class="theme-form-label">TEAM LEADER</label>
+              <input
+                v-model="profileForm.team_leader"
+                type="text"
+                list="dc-tl-datalist"
+                class="theme-form-input"
+                placeholder="Pilih atau ketik nama Team Leader"
+              />
+              <datalist id="dc-tl-datalist">
+                <option v-for="tl in teamLeadersList" :key="tl" :value="tl" />
+              </datalist>
+              <span class="form-tip-text">Data ini tampil pada Matriks Jadwal &amp; otomatis ikut saat Ekspor Excel (.xlsx).</span>
+            </div>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn-secondary" @click="showProfileModal = false">Batal</button>
+            <button type="submit" class="btn-primary-theme" :disabled="savingProfile">
+              {{ savingProfile ? 'Menyimpan...' : 'Simpan Profil' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- ─── MODAL BULK ATUR TEAM LEADER PER LAYANAN ─── -->
+    <div v-if="showBulkTlModal" class="modal-backdrop" @click.self="showBulkTlModal = false">
+      <div class="modal-card">
+        <div class="modal-head">
+          <div>
+            <h3 class="modal-title">👥 Atur Team Leader per Layanan</h3>
+            <span class="modal-sub-info">Tetapkan Team Leader ke seluruh naker pada satu Layanan sekaligus.</span>
+          </div>
+          <button class="modal-close-btn" @click="showBulkTlModal = false">&times;</button>
+        </div>
+
+        <form @submit.prevent="saveBulkTeamLeader">
+          <div class="modal-body" style="display: flex; flex-direction: column; gap: 14px;">
+            <div class="form-group">
+              <label class="theme-form-label">PILIH LAYANAN <span class="text-red">*</span></label>
+              <select v-model="bulkTlForm.layanan" class="theme-form-input" required>
+                <option value="">-- Pilih Layanan --</option>
+                <option v-for="lay in layanansList" :key="lay" :value="lay">{{ lay }}</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <label class="theme-form-label">NAMA TEAM LEADER</label>
+              <input
+                v-model="bulkTlForm.team_leader"
+                type="text"
+                list="dc-tl-datalist-bulk"
+                class="theme-form-input"
+                placeholder="Contoh: ANGGI SUHARTINI SIREGAR"
+              />
+              <datalist id="dc-tl-datalist-bulk">
+                <option v-for="tl in teamLeadersList" :key="tl" :value="tl" />
+              </datalist>
+              <span class="form-tip-text">Kosongkan bila ingin mereset Team Leader di layanan tersebut.</span>
+            </div>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn-secondary" @click="showBulkTlModal = false">Batal</button>
+            <button type="submit" class="btn-primary-theme" :disabled="savingBulkTl || !bulkTlForm.layanan">
+              {{ savingBulkTl ? 'Menerapkan...' : 'Terapkan ke Layanan' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+  </div>
+</template>
+
+<style scoped>
+/* ─── BASE PAGE WRAPPER ─────────────────────────────────────────── */
+.dc-cuti-page-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+/* ─── 1. HEADER CARD SESUAI TEMA ────────────────────────────────── */
+.dc-page-header-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 16px;
+  padding: 18px 24px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.dc-header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dc-brand-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.brand-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+}
+.chip-danantara {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+  color: #0f172a;
+}
+.danantara-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: linear-gradient(180deg, #dc2626 50%, #0f172a 50%);
+}
+.chip-pln {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+.chip-iconnet {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+  color: #15803d;
+}
+.dc-main-title {
+  margin: 0;
+  font-size: 1.4rem;
+  font-weight: 800;
+  color: #0f172a;
+  letter-spacing: -0.02em;
+}
+.dc-main-subtitle {
+  margin: 0;
+  color: #64748b;
+  font-size: 0.86rem;
+  line-height: 1.4;
+}
+.dc-header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.bmkg-telemetry-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #f8fafc;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #1e293b;
+  height: 38px;
+}
+.sync-indicator {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+.sync-indicator.synced {
+  background: #10b981;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.25);
+}
+.btn-refresh-theme {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 14px;
+  background: #2563eb;
+  color: #ffffff;
+  border: none;
+  border-radius: 8px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  box-shadow: 0 2px 4px rgba(37, 99, 235, 0.2);
+}
+.btn-refresh-theme:hover {
+  background: #1d4ed8;
+}
+.spin-anim {
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* ─── 2. SEGMENTED NAVIGATION TABS ──────────────────────────────── */
+.dc-nav-tab-container {
+  max-width: 100%;
+  padding-bottom: 2px;
+}
+.dc-segmented-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  background: #f1f5f9;
+  padding: 5px;
+  border-radius: 12px;
+  border: 1px solid #e2e8f0;
+  width: fit-content;
+  max-width: 100%;
+}
+.seg-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-weight: 600;
+  font-size: 0.84rem;
+  border-radius: 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.18s ease;
+  user-select: none;
+}
+.seg-tab-btn:hover {
+  color: #1e293b;
+  background: rgba(255, 255, 255, 0.6);
+}
+.seg-tab-btn.active {
+  color: #2563eb;
+  background: #ffffff;
+  font-weight: 700;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+}
+.seg-badge-count {
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 0.7rem;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 99px;
+  margin-left: 2px;
+}
+
+/* ─── ALERTS ────────────────────────────────────────────────────── */
+.theme-alert {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border-radius: 10px;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+.alert-success {
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+}
+.alert-danger {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+}
+.alert-close-btn {
+  margin-left: auto;
+  background: none;
+  border: none;
+  font-size: 1.2rem;
+  cursor: pointer;
+  color: inherit;
+}
+
+/* ─── KPI GRID CARDS ────────────────────────────────────────────── */
+.dc-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 14px;
+}
+.dc-kpi-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+.border-blue { border-top: 4px solid #2563eb; }
+.border-sky { border-top: 4px solid #0284c7; }
+.border-amber { border-top: 4px solid #f59e0b; }
+.border-purple { border-top: 4px solid #7030a0; }
+.border-green { border-top: 4px solid #10b981; }
+.border-red { border-top: 4px solid #ef4444; }
+
+.kpi-label {
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #64748b;
+  letter-spacing: 0.04em;
+}
+.kpi-number {
+  font-size: 1.45rem;
+  font-weight: 900;
+  color: #0f172a;
+}
+.kpi-unit {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #94a3b8;
+}
+.kpi-meta {
+  font-size: 0.74rem;
+  color: #94a3b8;
+}
+.text-red { color: #dc2626 !important; }
+.text-green { color: #16a34a !important; }
+.text-sky { color: #0284c7 !important; }
+.text-amber { color: #d97706 !important; }
+.text-purple { color: #7030a0 !important; }
+.text-rose { color: #e11d48 !important; }
+
+/* ─── SECTION CARD & TOOLBAR ────────────────────────────────────── */
+.section-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 16px;
+  padding: 20px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+}
+.section-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 14px;
+}
+.section-heading {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: #0f172a;
+}
+.section-subheading {
+  margin: 4px 0 0;
+  font-size: 0.84rem;
+  color: #64748b;
+}
+
+/* ─── MATRIKS STATUS SELECTOR BAR ───────────────────────────────── */
+.matrix-status-header-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 14px;
+  padding: 12px 18px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.matrix-status-selector {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.matrix-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px;
+  border-radius: 99px;
+  border: 1.5px solid #e2e8f0;
+  background: #f8fafc;
+  color: #475569;
+  font-weight: 700;
+  font-size: 0.86rem;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.matrix-status-pill:hover {
+  background: #ffffff;
+  border-color: #cbd5e1;
+}
+.matrix-status-pill.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+}
+.status-indicator-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.dot-pending { background: #f59e0b; }
+.dot-approved { background: #10b981; }
+
+.status-pill-badge {
+  font-size: 0.72rem;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 99px;
+}
+.badge-pending {
+  background: #fef3c7;
+  color: #b45309;
+}
+.matrix-status-pill.active .badge-pending {
+  background: rgba(255, 255, 255, 0.25);
+  color: #ffffff;
+}
+.badge-approved {
+  background: #d1fae5;
+  color: #065f46;
+}
+.matrix-status-pill.active .badge-approved {
+  background: rgba(255, 255, 255, 0.25);
+  color: #ffffff;
+}
+
+.matrix-viewmode-toggle {
+  display: flex;
+  background: #f1f5f9;
+  padding: 4px;
+  border-radius: 10px;
+  gap: 4px;
+}
+.view-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.view-mode-btn.active {
+  background: #ffffff;
+  color: #0f172a;
+  font-weight: 700;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+/* ─── MATRIX TOOLBAR HEADER ─────────────────────────────────────── */
+.matrix-toolbar-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid #f1f5f9;
+}
+.month-nav-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.btn-month-nav {
+  height: 38px;
+  width: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid #e2e8f0;
+  background: #ffffff;
+  border-radius: 8px;
+  font-weight: 800;
+  cursor: pointer;
+  color: #475569;
+}
+.btn-month-nav:hover {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+.btn-month-quick {
+  height: 38px;
+  padding: 0 10px;
+  border: 1.5px solid #e2e8f0;
+  background: #ffffff;
+  border-radius: 8px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #475569;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn-month-quick:hover {
+  background: #f8fafc;
+  border-color: #94a3b8;
+}
+.btn-month-quick.active {
+  background: #eff6ff;
+  border-color: #3b82f6;
+  color: #1d4ed8;
+}
+.month-selector-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.matrix-select {
+  width: auto;
+  height: 38px;
+  margin-top: 0;
+  padding: 0 12px;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+.matrix-year-input {
+  height: 38px;
+  width: 76px;
+  margin-top: 0;
+  padding: 0 8px;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 8px;
+  text-align: center;
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.matrix-filter-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.filter-layanan-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.filter-micro-label {
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: #64748b;
+}
+
+.matrix-search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 12px;
+  background: #f8fafc;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 8px;
+}
+.matrix-search-input {
+  border: none;
+  background: transparent;
+  font-size: 0.84rem;
+  color: #0f172a;
+  outline: none;
+  width: 170px;
+  height: 100%;
+  margin-top: 0;
+  padding: 0;
+  box-shadow: none;
+}
+.matrix-search-input:focus {
+  outline: none;
+  box-shadow: none;
+}
+.btn-clear-search {
+  background: none;
+  border: none;
+  font-size: 1.1rem;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.checkbox-naker-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #475569;
+  text-transform: none;
+  letter-spacing: normal;
+  margin-bottom: 0;
+  cursor: pointer;
+}
+.checkbox-naker-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  accent-color: #2563eb;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.btn-export-excel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 14px;
+  background: #10b981;
+  color: #ffffff;
+  border: none;
+  border-radius: 8px;
+  font-weight: 700;
+  font-size: 0.82rem;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.btn-export-excel:hover {
+  background: #059669;
+}
+
+/* ─── LEGEND BAR ────────────────────────────────────────────────── */
+.matrix-legend-bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid #f1f5f9;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+}
+.legend-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.legend-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-weight: 800;
+  font-size: 0.74rem;
+}
+.legend-hint {
+  margin-left: auto;
+  color: #64748b;
+  font-size: 0.76rem;
+}
+
+/* ─── TABLE KALENDER MATRIKS (EXCEL VIEW) ───────────────────────── */
+.matrix-table-scroll-wrapper {
+  position: relative;
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 720px;
+  margin-top: 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+.matrix-grid-table {
+  width: max-content;
+  min-width: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.76rem;
+  text-align: center;
+}
+
+/* Colgroup column widths */
+.col-width-no { width: 40px; }
+.col-width-nama { width: 235px; }
+.col-width-sip { width: 150px; }
+.col-width-finger { width: 92px; }
+.col-width-jk { width: 82px; }
+.col-width-level { width: 78px; }
+.col-width-layanan { width: 175px; }
+.col-width-tl { width: 185px; }
+.col-width-sisa { width: 54px; }
+.col-width-day { width: 38px; }
+.col-width-sum { width: 46px; }
+.col-width-cek { width: 64px; }
+
+/* Sticky Headers Top */
+.matrix-grid-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: #0d9488;
+  color: #ffffff;
+  border-bottom: 1px solid #0f766e;
+  border-right: 1px solid rgba(255, 255, 255, 0.22);
+  font-weight: 700;
+  padding: 4px 2px;
+  text-align: center;
+  vertical-align: middle;
+  letter-spacing: 0.02em;
+}
+.matrix-grid-table tbody td {
+  text-align: center;
+  vertical-align: middle;
+}
+.header-level-1 th {
+  top: 0;
+  height: 32px;
+  background: #0f172a !important;
+  color: #f8fafc !important;
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  z-index: 20;
+  border-right: 1px solid #1e293b !important;
+}
+.header-level-2 th {
+  top: 32px;
+  height: 25px;
+  background: #009999 !important;
+  color: #ffffff !important;
+  font-size: 0.7rem;
+  z-index: 18;
+}
+.header-level-3 th {
+  top: 57px;
+  height: 24px;
+  background: #008b8b !important;
+  color: #ffffff !important;
+  font-weight: 800;
+  font-size: 0.74rem;
+  z-index: 16;
+}
+.header-level-2 th.is-weekend-head,
+.header-level-3 th.is-weekend-head {
+  background: #dc2626 !important;
+  color: #ffffff !important;
+  font-weight: 800 !important;
+}
+.banner-layanan-yellow {
+  display: inline-block;
+  background: #fef08a;
+  color: #0f172a;
+  font-weight: 900;
+  font-size: 0.72rem;
+  padding: 2px 8px;
+  border-radius: 5px;
+  max-width: 215px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Sticky Left Profile Columns (Headers Intersection: Top + Left) */
+.th-sticky-col {
+  position: sticky;
+  border-right: 1px solid rgba(255, 255, 255, 0.25) !important;
+}
+.header-level-1 th.th-sticky-col {
+  z-index: 30 !important;
+  background: #0f172a !important;
+  color: #f8fafc !important;
+  border-right: 1px solid #1e293b !important;
+}
+.header-level-2 th.th-sticky-col {
+  z-index: 28 !important;
+  background: #009999 !important;
+  color: #ffffff !important;
+}
+.header-level-3 th.th-sticky-col {
+  z-index: 26 !important;
+  background: #008b8b !important;
+  color: #ffffff !important;
+}
+
+/* Sticky Body & Footer Left Columns */
+.td-sticky-col {
+  position: sticky;
+  z-index: 8 !important;
+  background: #ffffff !important;
+  border-right: 1px solid #e2e8f0 !important;
+  border-bottom: 1px solid #e2e8f0;
+}
+.footer-row .td-sticky-col {
+  z-index: 16 !important;
+}
+
+/* Exact Coordinates for Sticky Columns */
+.col-no {
+  left: 0px !important;
+  width: 40px !important;
+  min-width: 40px !important;
+  max-width: 40px !important;
+  text-align: center !important;
+}
+.col-nama {
+  left: 40px !important;
+  width: 235px !important;
+  min-width: 235px !important;
+  max-width: 235px !important;
+  text-align: left !important;
+  padding: 4px 8px !important;
+}
+.mode-full-excel .col-nama {
+  border-right: 2px solid #cbd5e1 !important;
+  box-shadow: 4px 0 8px -2px rgba(15, 23, 42, 0.12);
+}
+.col-layanan {
+  left: 275px !important;
+  width: 175px !important;
+  min-width: 175px !important;
+  max-width: 175px !important;
+  text-align: left !important;
+  padding: 4px 8px !important;
+}
+.col-sisa {
+  left: 450px !important;
+  width: 54px !important;
+  min-width: 54px !important;
+  max-width: 54px !important;
+  text-align: center !important;
+  padding: 4px 2px !important;
+  border-right: 2px solid #cbd5e1 !important;
+  box-shadow: 4px 0 8px -2px rgba(15, 23, 42, 0.12);
+}
+.header-level-1 th.col-sisa {
+  border-right: 2px solid #334155 !important;
+}
+
+.naker-sub-meta {
+  font-size: 0.65rem;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
+.layanan-badges-micro {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+}
+.td-excel-meta, .td-layanan-cell, .td-sisa-cell {
+  border-right: 1px solid #e2e8f0;
+  border-bottom: 1px solid #e2e8f0;
+  padding: 4px 6px;
+  background: #ffffff;
+  font-size: 0.72rem;
+}
+.td-layanan-cell {
+  text-align: left !important;
+}
+.tl-cell {
+  text-align: left !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.badge-level {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.64rem;
+  font-weight: 800;
+}
+.lvl-cso { background: #ecfeff; color: #0e7490; border: 1px solid #a5f3fc; }
+.lvl-non { background: #f3e8ff; color: #6b21a8; border: 1px solid #d8b4fe; }
+.jk-w-excel { background: #f4b083 !important; color: #0f172a !important; }
+.jk-p-excel { background: #cbd5e1 !important; color: #0f172a !important; }
+
+/* Footer Label Cell */
+.footer-label-cell {
+  font-size: 0.71rem;
+  font-weight: 800;
+  color: #1e293b;
+  white-space: nowrap;
+}
+.footer-col-base {
+  background: #f8fafc !important;
+  border-right: 1px solid #e2e8f0;
+  border-bottom: 1px solid #cbd5e1;
+}
+
+.naker-name-text {
+  font-weight: 700;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+}
+.layanan-short, .tl-short {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+  font-size: 0.72rem;
+  color: #475569;
+  font-weight: 600;
+}
+
+/* Weekend highlighting */
+.is-weekend-col {
+  background-color: #fff5f5 !important;
+}
+.is-weekend-text {
+  color: #ef4444 !important;
+  font-weight: 800;
+}
+.is-weekend-head {
+  background: #dc2626 !important;
+  color: #ffffff !important;
+  font-weight: 800 !important;
+}
+.th-day-name {
+  font-size: 0.67rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 4px 2px !important;
+  text-align: center !important;
+}
+.th-day-number {
+  font-size: 0.74rem;
+  font-weight: 800;
+  padding: 4px 2px !important;
+  text-align: center !important;
+}
+
+/* Cells */
+.matrix-cell {
+  width: 38px;
+  min-width: 38px;
+  max-width: 38px;
+  height: 32px;
+  padding: 3px 2px;
+  border-right: 1px solid #e2e8f0;
+  border-bottom: 1px solid #e2e8f0;
+  background: #ffffff;
+  position: relative;
+}
+.matrix-row:hover td {
+  background-color: #f8fafc;
+}
+.matrix-cell.clickable {
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.matrix-cell.clickable:hover {
+  background-color: #e0f2fe !important;
+}
+.cell-empty-hover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: #cbd5e1;
+}
+.hover-add-icon {
+  display: none;
+  font-size: 0.95rem;
+  font-weight: 800;
+  color: #2563eb;
+}
+.matrix-cell.clickable:hover .empty-dot {
+  display: none;
+}
+.matrix-cell.clickable:hover .hover-add-icon {
+  display: inline-block;
+}
+
+/* Cell Pills: L, CUTI, CTD, ACTUAL, FORECAST */
+.cell-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 24px;
+  border-radius: 6px;
+  font-weight: 800;
+  font-size: 0.72rem;
+  letter-spacing: 0.02em;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
+  position: relative;
+  user-select: none;
+}
+.pill-l, .badge-l {
+  background: #0284c7;
+  color: #ffffff;
+}
+.pill-cuti, .badge-cuti {
+  background: #7030a0;
+  color: #ffffff;
+}
+.pill-ctd, .badge-ctd {
+  background: #e11d48;
+  color: #ffffff;
+}
+.pill-pending {
+  box-shadow: 0 0 0 1.5px rgba(245, 158, 11, 0.4), 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.pill-forecast {
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.25);
+}
+.pill-actual {
+  background: #059669 !important;
+  color: #ffffff !important;
+  box-shadow: 0 1px 3px rgba(5, 150, 105, 0.35);
+  border: 1px solid #10b981;
+}
+.pill-badge-check {
+  font-size: 0.65rem;
+  margin-left: 2px;
+  font-weight: 900;
+}
+.pill-badge-sw {
+  font-size: 0.65rem;
+  margin-left: 2px;
+}
+.cell-sum-l {
+  color: #0284c7 !important;
+  font-weight: 800;
+}
+.cell-sum-cuti {
+  color: #7030a0 !important;
+  font-weight: 800;
+}
+.cell-sum-ctd {
+  color: #e11d48 !important;
+  font-weight: 800;
+}
+.cell-sum-all {
+  color: #0f172a !important;
+  font-weight: 900;
+}
+.cell-sum-onduty {
+  color: #0369a1 !important;
+  font-weight: 900;
+}
+.footer-sum-cell {
+  text-align: center;
+  padding: 3px 2px;
+  border-right: 1px solid #e2e8f0;
+}
+.footer-sum-total {
+  text-align: center;
+  padding: 3px 6px;
+  border-right: 1px solid #cbd5e1;
+  font-size: 0.76rem;
+  background: #f8fafc;
+}
+.badge-switch {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+}
+.badge-pending-demo {
+  background: #fef3c7;
+  border: 1px dashed #d97706;
+  color: #b45309;
+}
+.badge-forecast-demo {
+  background: #dbeafe;
+  border: 1px solid #93c5fd;
+  color: #1d4ed8;
+}
+.badge-actual-demo {
+  background: #d1fae5;
+  border: 1px solid #6ee7b7;
+  color: #047857;
+}
+.dot-actual { background: #059669; }
+.badge-actual { background: #d1fae5; color: #047857; }
+.btn-act-company-batch {
+  height: 38px;
+  padding: 0 14px;
+  background: #059669;
+  color: #ffffff;
+  border: none;
+  border-radius: 8px;
+  font-weight: 700;
+  font-size: 0.82rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+.btn-act-company-batch:hover {
+  background: #047857;
+}
+
+/* ─── MODAL CELL EDITOR STYLES (EASY-USE) ────────────────────────── */
+.modal-card-editor {
+  max-width: 560px;
+  width: 100%;
+  border-radius: 14px;
+  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.12), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+}
+.editor-header-icon {
+  font-size: 1.35rem;
+}
+.modal-sub-info {
+  font-size: 0.8rem;
+  color: #64748b;
+  font-weight: 600;
+  display: block;
+  margin-top: 2px;
+}
+
+/* 1. Date Range & Duration Bar */
+.easy-date-range-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+.edr-dates {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.edr-field {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.edr-lbl {
+  font-size: 0.68rem;
+  font-weight: 800;
+  color: #64748b;
+  letter-spacing: 0.03em;
+}
+.edr-date-input {
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  background: #ffffff;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: #1e293b;
+  width: 100%;
+}
+.edr-date-input:focus {
+  outline: none;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+}
+.edr-sep {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #94a3b8;
+  margin-top: 14px;
+}
+.edr-duration-chips {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #e2e8f0;
+}
+.edr-dur-badge {
+  font-size: 0.76rem;
+  font-weight: 800;
+  color: #2563eb;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  padding: 3px 8px;
+  border-radius: 6px;
+}
+.edr-quick-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.btn-dur-chip {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+.btn-dur-chip:hover {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+.btn-dur-chip.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+/* Alert Indikator Geser Tanggal */
+.edr-shift-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 9px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  animation: shiftFadeIn 0.2s ease-out;
+}
+@keyframes shiftFadeIn {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.shift-alert-icon {
+  font-size: 1.2rem;
+  line-height: 1.2;
+}
+.shift-alert-content {
+  flex: 1;
+}
+.shift-alert-title {
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: #166534;
+  margin-bottom: 2px;
+}
+.shift-alert-desc {
+  font-size: 0.71rem;
+  color: #15803d;
+  line-height: 1.35;
+}
+
+/* 2. Quick Actions Card */
+.quick-actions-card {
+  background: #ffffff;
+  border: 1.5px solid #dbeafe;
+  border-radius: 12px;
+  padding: 12px;
+  margin-bottom: 12px;
+  box-shadow: 0 2px 4px rgba(37, 99, 235, 0.04);
+}
+.qac-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 10px;
+}
+.qac-title {
+  font-size: 0.76rem;
+  font-weight: 900;
+  color: #1e3a8a;
+  letter-spacing: 0.02em;
+}
+.qac-hint {
+  font-size: 0.69rem;
+  color: #64748b;
+}
+.quick-btn-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.btn-quick-preset {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 9px;
+  background: #ffffff;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  text-align: left;
+  width: 100%;
+}
+.btn-quick-preset:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 6px rgba(0, 0, 0, 0.06);
+}
+.btn-preset-off:hover {
+  border-color: #0284c7;
+  background: #f0f9ff;
+}
+.btn-preset-cuti:hover {
+  border-color: #d97706;
+  background: #fffbeb;
+}
+.btn-preset-ctd:hover {
+  border-color: #e11d48;
+  background: #fff1f2;
+}
+.btn-preset-actual:hover {
+  border-color: #059669;
+  background: #ecfdf5;
+}
+.btn-preset-clear:hover {
+  border-color: #f87171;
+  background: #fef2f2;
+}
+.preset-icon-box {
+  width: 44px;
+  height: 32px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.76rem;
+  font-weight: 900;
+  color: #ffffff;
+  flex-shrink: 0;
+}
+.preset-icon-box.bg-sky { background: #0284c7; }
+.preset-icon-box.bg-amber { background: #d97706; }
+.preset-icon-box.bg-rose { background: #e11d48; }
+.preset-icon-box.bg-emerald { background: #059669; }
+.preset-icon-box.bg-slate { background: #64748b; }
+.preset-text-wrap {
+  flex: 1;
+}
+.preset-name {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+.preset-sub {
+  font-size: 0.68rem;
+  color: #64748b;
+  margin-top: 1px;
+}
+.kbd-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: #64748b;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  padding: 2px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+/* 3. Advanced Custom Collapsible */
+.custom-details-toggle-wrap {
+  text-align: center;
+  margin-bottom: 10px;
+}
+.btn-toggle-custom {
+  background: none;
+  border: none;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #2563eb;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+.btn-toggle-custom:hover {
+  background: #eff6ff;
+  text-decoration: underline;
+}
+.advanced-custom-section {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.custom-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.custom-row-label {
+  font-size: 0.69rem;
+  font-weight: 800;
+  color: #475569;
+  letter-spacing: 0.02em;
+}
+.segmented-pill-group {
+  display: flex;
+  gap: 6px;
+}
+.btn-seg-pill {
+  flex: 1;
+  height: 34px;
+  padding: 0 10px;
+  border: 1.5px solid #cbd5e1;
+  background: #ffffff;
+  border-radius: 7px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #334155;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: all 0.12s ease;
+}
+.btn-seg-pill:hover {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+.btn-seg-pill.active {
+  background: #eff6ff;
+  border-color: #2563eb;
+  color: #1d4ed8;
+  box-shadow: 0 0 0 1px #2563eb;
+}
+.pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.pill-dot.bg-sky { background: #0284c7; }
+.pill-dot.bg-amber { background: #d97706; }
+.pill-dot.bg-rose { background: #e11d48; }
+
+.quick-tags-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+.quick-tags-hint {
+  font-size: 0.68rem;
+  color: #64748b;
+  font-weight: 600;
+}
+.btn-tag-chip {
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: #3b82f6;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  padding: 2px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.1s ease;
+}
+.btn-tag-chip:hover {
+  background: #dbeafe;
+}
+.custom-save-action {
+  padding-top: 6px;
+}
+.btn-save-custom {
+  width: 100%;
+  height: 38px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  border-radius: 8px;
+}
+
+/* Footer Keyboard Hints */
+.footer-kbd-hints {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.hint-kbd-item {
+  font-size: 0.68rem;
+  color: #64748b;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.hint-kbd-item kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.64rem;
+  font-weight: 700;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  padding: 1px 4px;
+  border-radius: 3px;
+  color: #334155;
+}
+.cell-empty {
+  color: #cbd5e1;
+  font-size: 0.9rem;
+}
+
+/* Badges JK & Sisa Cuti */
+.badge-jk {
+  display: inline-block;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-weight: 700;
+  font-size: 0.68rem;
+}
+.jk-w { background: #fdf2f8; color: #db2777; }
+.jk-p { background: #eff6ff; color: #2563eb; }
+
+.badge-sisa-cuti {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 99px;
+  font-weight: 800;
+  font-size: 0.7rem;
+}
+.sisa-aman { background: #d1fae5; color: #065f46; }
+.sisa-tipis { background: #fee2e2; color: #991b1b; }
+
+/* Summary Columns */
+.th-summary-col {
+  width: 46px;
+  min-width: 46px;
+  font-weight: 800;
+}
+.sum-head-l {
+  background: #ffffff !important;
+  color: #0f172a !important;
+}
+.sum-head-cuti {
+  background: #7030a0 !important;
+  color: #ffffff !important;
+}
+.sum-head-ctd {
+  background: #e11d48 !important;
+  color: #ffffff !important;
+}
+.td-summary-val {
+  background: #f8fafc;
+  border-right: 1px solid #e2e8f0;
+  border-bottom: 1px solid #e2e8f0;
+  font-size: 0.75rem;
+}
+.cell-over-limit {
+  background: #ffc7ce !important;
+  color: #9c0006 !important;
+}
+.cek-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 0.65rem;
+  font-weight: 800;
+}
+.cek-ok { background: #dcfce7; color: #166534; }
+.cek-warn { background: #fee2e2; color: #991b1b; }
+.cek-idle { color: #94a3b8; }
+
+/* Sticky Footer Rows (5 stacked 26px rows = 130px) */
+.footer-row td {
+  position: sticky;
+  z-index: 9;
+  height: 26px;
+  padding: 2px 4px;
+  border-top: 1px solid #cbd5e1;
+  border-right: 1px solid #cbd5e1;
+  font-size: 0.72rem;
+}
+.footer-row-l td { bottom: 104px; background: #f8fafc !important; }
+.footer-row-cuti td { bottom: 78px; background: #f5f3ff !important; }
+.footer-row-ctd td { bottom: 52px; background: #fff1f2 !important; }
+.footer-row-all td { bottom: 26px; background: #f1f5f9 !important; border-top: 1.5px solid #94a3b8; }
+.footer-row-onduty td { bottom: 0; background: #e0f2fe !important; border-top: 1.5px solid #0284c7; border-bottom: 2px solid #0284c7; }
+
+.footer-row-l .footer-label-cell,
+.footer-row-l .td-sticky-col { background: #ffffff !important; color: #0284c7; }
+.footer-row-cuti .footer-label-cell,
+.footer-row-cuti .td-sticky-col { background: #f3e8ff !important; color: #7030a0; }
+.footer-row-ctd .footer-label-cell,
+.footer-row-ctd .td-sticky-col { background: #ffe4e6 !important; color: #be123c; }
+.footer-row-all .footer-label-cell,
+.footer-row-all .td-sticky-col { background: #e2e8f0 !important; color: #0f172a; }
+.footer-row-onduty .footer-label-cell,
+.footer-row-onduty .td-sticky-col { background: #00b0f0 !important; color: #ffffff; }
+
+.flex-between {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.flex-align-center {
+  display: flex;
+  align-items: center;
+}
+.flex-wrap {
+  flex-wrap: wrap;
+}
+.gap-8 {
+  gap: 8px;
+}
+.gap-12 {
+  gap: 12px;
+}
+
+.flex-col-gap-4 {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+.actual-chip {
+  background: #d1fae5 !important;
+  color: #065f46 !important;
+  border: 1px solid #6ee7b7;
+}
+.btn-actual {
+  background: #059669;
+  color: #ffffff;
+}
+.btn-act-actual {
+  background: #d1fae5;
+  color: #065f46;
+  border: 1px solid #6ee7b7;
+}
+.btn-act-actual:hover:not(:disabled) {
+  background: #a7f3d0;
+}
+
+/* ─── EMPTY & LOADING OVERLAYS ───────────────────────────────────── */
+.matrix-loading-overlay {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 60px 20px;
+  color: #475569;
+  font-weight: 700;
+}
+.empty-matrix-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 60px 20px;
+  text-align: center;
+}
+.empty-glyph {
+  font-size: 2.2rem;
+  margin-bottom: 8px;
+}
+.empty-matrix-row-td {
+  padding: 44px 24px !important;
+  text-align: center;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+}
+.empty-matrix-inline-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 12px 24px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+}
+.empty-glyph-mini {
+  font-size: 2rem;
+}
+.empty-matrix-inline-text {
+  text-align: left;
+}
+.empty-title {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: #1e293b;
+  margin-bottom: 2px;
+}
+.empty-sub {
+  font-size: 0.78rem;
+  color: #64748b;
+}
+
+/* ─── GENERAL FORM & INPUTS ──────────────────────────────────────── */
+.form-card-wrap {
+  max-width: 780px;
+  margin: 0 auto;
+}
+.form-header-box {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 22px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid #f1f5f9;
+}
+.form-icon-circle {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: #eff6ff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.4rem;
+}
+.ctd-icon { background: #fef2f2; }
+
+.dc-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.span-2 { grid-column: span 2; }
+
+.theme-form-label {
+  display: block;
+  font-size: 0.75rem;
+  font-weight: 800;
+  color: #475569;
+  letter-spacing: 0.03em;
+  margin-bottom: 6px;
+}
+.theme-form-input {
+  width: 100%;
+  height: 40px;
+  margin-top: 0;
+  padding: 0 12px;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 10px;
+  font-size: 0.88rem;
+  color: #0f172a;
+  background: #ffffff;
+  outline: none;
+  box-sizing: border-box;
+}
+.theme-form-input:focus {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+}
+.textarea-input {
+  height: auto !important;
+  padding: 10px 12px;
+}
+.form-tip-text {
+  display: block;
+  font-size: 0.74rem;
+  color: #64748b;
+  margin-top: 4px;
+}
+
+.naker-stats-banner {
+  display: flex;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px 16px;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+.ns-col {
+  display: flex;
+  flex-direction: column;
+}
+.ns-lbl {
+  font-size: 0.68rem;
+  font-weight: 800;
+  color: #94a3b8;
+}
+.ns-val {
+  font-size: 0.95rem;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.btn-primary-theme {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 42px;
+  padding: 0 20px;
+  background: #2563eb;
+  color: #ffffff;
+  border: none;
+  border-radius: 8px;
+  font-weight: 700;
+  font-size: 0.9rem;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.btn-primary-theme:hover { background: #1d4ed8; }
+
+.btn-danger-theme {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 42px;
+  padding: 0 20px;
+  background: #dc2626;
+  color: #ffffff;
+  border: none;
+  border-radius: 8px;
+  font-weight: 700;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.btn-danger-theme:hover { background: #b91c1c; }
+
+/* ─── DC APPROVAL STATUS BAR & FILTER TOOLBAR ──────────────────── */
+.approval-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.approval-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 99px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  border: 1.5px solid #e2e8f0;
+  background: #ffffff;
+  color: #475569;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.approval-status-pill:hover {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+.approval-status-pill.active {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.08);
+}
+.status-indicator-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dot-pending { background: #f59e0b; }
+.dot-approved { background: #10b981; }
+.dot-switch { background: #2563eb; }
+.dot-rejected { background: #ef4444; }
+
+.status-pill-badge {
+  font-size: 0.72rem;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-weight: 800;
+}
+.badge-pending { background: #fef3c7; color: #92400e; }
+.badge-approved { background: #d1fae5; color: #065f46; }
+.badge-switch-count { background: #dbeafe; color: #1e40af; }
+.badge-rejected { background: #fee2e2; color: #991b1b; }
+.badge-all { background: #f1f5f9; color: #475569; }
+
+.approval-toolbar {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+}
+.btn-clear-search {
+  background: none;
+  border: none;
+  color: #94a3b8;
+  cursor: pointer;
+  font-size: 1.15rem;
+  line-height: 1;
+  padding: 0 4px;
+}
+.btn-clear-search:hover {
+  color: #475569;
+}
+.table-counter-text {
+  font-size: 0.8rem;
+  color: #64748b;
+}
+
+/* ─── DC APPROVAL TABLE LIST VIEW ───────────────────────────────── */
+.table-approval-list th {
+  padding: 11px 14px;
+  white-space: nowrap;
+}
+.table-approval-list td {
+  padding: 12px 14px;
+  vertical-align: middle;
+}
+.naker-name-cell strong {
+  font-size: 0.88rem;
+  font-weight: 800;
+}
+.layanan-cell-tag {
+  font-size: 0.73rem;
+  font-weight: 700;
+  color: #475569;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  padding: 3px 8px;
+  border-radius: 6px;
+  display: inline-block;
+  white-space: nowrap;
+}
+.metric-tags-container {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.metric-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.72rem;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.metric-pass {
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #a7f3d0;
+}
+.metric-fail {
+  background: #fef2f2;
+  color: #991b1b;
+  border: 1px solid #fecaca;
+}
+.reason-cell-preview {
+  font-size: 0.8rem;
+  color: #334155;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.switch-note-preview {
+  font-size: 0.72rem;
+  color: #2563eb;
+  font-weight: 600;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 3px;
+}
+.dc-table-action-btns {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+}
+.btn-table-action {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: none;
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.btn-act-approve {
+  background: #10b981;
+  color: #ffffff;
+}
+.btn-act-approve:hover:not(:disabled) {
+  background: #059669;
+}
+.btn-act-switch {
+  background: #2563eb;
+  color: #ffffff;
+}
+.btn-act-switch:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+.btn-act-reject {
+  background: #fee2e2;
+  color: #991b1b;
+}
+.btn-act-reject:hover:not(:disabled) {
+  background: #fecaca;
+}
+.btn-act-re-switch {
+  background: #f1f5f9;
+  color: #1e40af;
+  border: 1px solid #cbd5e1;
+}
+.btn-act-re-switch:hover:not(:disabled) {
+  background: #e2e8f0;
+}
+.btn-table-action:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* ─── DC APPROVAL CARDS ─────────────────────────────────────────── */
+.requests-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+  margin-top: 14px;
+}
+.approval-item-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-left: 5px solid #cbd5e1;
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+.border-pending { border-left-color: #f59e0b; }
+.border-approved { border-left-color: #10b981; }
+.border-switch { border-left-color: #2563eb; }
+.border-rejected { border-left-color: #ef4444; }
+
+.approval-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+}
+.naker-req-name {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 800;
+  color: #0f172a;
+}
+.naker-req-layanan {
+  font-size: 0.78rem;
+  color: #64748b;
+}
+
+.dc-metrics-panel {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+.panel-tag {
+  font-size: 0.65rem;
+  font-weight: 800;
+  color: #64748b;
+  display: block;
+  margin-bottom: 4px;
+}
+.metrics-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.78rem;
+}
+.m-val { font-weight: 800; }
+
+.req-details-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+.dt-key { color: #64748b; font-size: 0.72rem; }
+.dt-val { color: #0f172a; }
+
+.switch-box {
+  background: #eff6ff;
+  border: 1px dashed #3b82f6;
+  border-radius: 6px;
+  padding: 8px;
+}
+
+.approval-action-bar {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid #f1f5f9;
+}
+.btn-dc-action {
+  flex: 1;
+  height: 34px;
+  border: none;
+  border-radius: 6px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.btn-approve-sesuai { background: #10b981; color: #ffffff; }
+.btn-switch-date { background: #2563eb; color: #ffffff; }
+.btn-reject-req { background: #fee2e2; color: #991b1b; }
+
+.dc-inline-actions {
+  display: inline-flex;
+  gap: 4px;
+}
+.btn-action-sm {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: none;
+  font-size: 0.8rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.btn-approve { background: #10b981; color: #fff; }
+.btn-switch { background: #2563eb; color: #fff; }
+.btn-reject { background: #ef4444; color: #fff; }
+
+/* ─── MODAL STYLES ──────────────────────────────────────────────── */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+  padding: 16px;
+}
+.modal-card {
+  background: #ffffff;
+  border-radius: 14px;
+  width: 100%;
+  max-width: 520px;
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.15);
+  overflow: hidden;
+}
+.modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 20px;
+  border-bottom: 1px solid #e2e8f0;
+}
+.modal-title {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 800;
+  color: #0f172a;
+}
+.modal-close-btn {
+  background: none;
+  border: none;
+  font-size: 1.4rem;
+  cursor: pointer;
+  color: #64748b;
+}
+.modal-body {
+  padding: 20px;
+}
+.modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 20px;
+  border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+.btn-secondary {
+  height: 38px;
+  padding: 0 16px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  border-radius: 8px;
+  font-weight: 700;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+.btn-danger-sm {
+  height: 38px;
+  padding: 0 14px;
+  border: none;
+  background: #ef4444;
+  color: #fff;
+  border-radius: 8px;
+  font-weight: 700;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+.btn-switch-sm {
+  height: 38px;
+  padding: 0 14px;
+  border: none;
+  background: #2563eb;
+  color: #fff;
+  border-radius: 8px;
+  font-weight: 700;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+
+.quick-naker-box {
+  padding-bottom: 12px;
+  border-bottom: 1px solid #f1f5f9;
+  margin-bottom: 14px;
+}
+.quick-naker-box h4 {
+  margin: 0 0 2px;
+  font-size: 1.1rem;
+  font-weight: 800;
+}
+.quick-details-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.85rem;
+}
+.qd-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.qd-label { color: #64748b; }
+
+/* ─── GENERAL SAAS TABLE ────────────────────────────────────────── */
+.table-container {
+  overflow-x: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+.saas-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+  text-align: left;
+}
+.saas-table th {
+  background: #f8fafc;
+  color: #475569;
+  font-weight: 800;
+  padding: 10px 14px;
+  border-bottom: 1.5px solid #e2e8f0;
+  font-size: 0.74rem;
+  letter-spacing: 0.03em;
+}
+.saas-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid #f1f5f9;
+  color: #1e293b;
+}
+.saas-table tr:hover td {
+  background: #f8fafc;
+}
+
+.pagination-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 14px;
+  font-size: 0.82rem;
+  color: #64748b;
+}
+.btn-page {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  border-radius: 6px;
+  font-weight: 700;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.btn-page:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.status-chip {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 99px;
+  font-size: 0.74rem;
+  font-weight: 800;
+}
+.chip-aman {
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #a7f3d0;
+}
+.chip-hampir-habis {
+  background: #fef2f2;
+  color: #991b1b;
+  border: 1px solid #fecaca;
+}
+
+.theme-status-chip {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 99px;
+  font-size: 0.7rem;
+  font-weight: 800;
+}
+.theme-status-chip.pending { background: #fef3c7; color: #92400e; }
+.theme-status-chip.approved_sesuai { background: #d1fae5; color: #065f46; }
+.theme-status-chip.approved_switch { background: #eff6ff; color: #1e40af; }
+.theme-status-chip.rejected { background: #fee2e2; color: #991b1b; }
+
+.dc-toolbar-wrap {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.dc-search-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 12px;
+  background: #f8fafc;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 10px;
+}
+.dc-pill-input {
+  border: none;
+  background: transparent;
+  outline: none;
+  font-size: 0.84rem;
+  color: #0f172a;
+  width: 180px;
+  height: 100%;
+  margin-top: 0;
+  padding: 0;
+  box-shadow: none;
+}
+.dc-pill-input:focus {
+  outline: none;
+  box-shadow: none;
+}
+.dc-filter-select-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.filter-label {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: #64748b;
+  margin-bottom: 0;
+  white-space: nowrap;
+}
+.dc-pill-select {
+  width: auto;
+  height: 38px;
+  margin-top: 0;
+  padding: 0 12px;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 10px;
+  background: #ffffff;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: #0f172a;
+}
+.small-select {
+  width: 105px;
+}
+
+/* ─── STICKY STATUS BAR & TARGET STATUS STYLES ───────────────── */
+.matrix-sticky-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 16px;
+  background: #f8fafc;
+  border-top: 1px solid #e2e8f0;
+  border-bottom: 1px solid #e2e8f0;
+  margin: 0 -16px 14px -16px;
+}
+.mst-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mst-label {
+  font-size: 0.7rem;
+  font-weight: 800;
+  color: #64748b;
+  letter-spacing: 0.03em;
+}
+.mst-pill-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.mst-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-weight: 700;
+  font-size: 0.78rem;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.mst-pill-btn:hover {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+.mst-pill-btn.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  box-shadow: 0 2px 4px rgba(37, 99, 235, 0.2);
+}
+.mst-badge {
+  font-size: 0.68rem;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #475569;
+}
+.mst-pill-btn.active .mst-badge {
+  background: rgba(255, 255, 255, 0.25);
+  color: #ffffff;
+}
+.mst-active-hint {
+  font-size: 0.76rem;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.hint-prefix {
+  color: #64748b;
+}
+.th-banner-month-flex {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+.th-active-status-badge {
+  font-size: 0.72rem;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 5px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.th-active-status-badge.badge-amber {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+}
+.th-active-status-badge.badge-blue {
+  background: #dbeafe;
+  color: #1e40af;
+  border: 1px solid #bfdbfe;
+}
+.th-active-status-badge.badge-green {
+  background: #d1fae5;
+  color: #065f46;
+  border: 1px solid #a7f3d0;
+}
+.th-active-status-badge.badge-slate {
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+}
+
+/* Modal Target Status Selector */
+.edr-target-status-box {
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.edr-ts-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 8px;
+}
+.edr-ts-title {
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #334155;
+  letter-spacing: 0.02em;
+}
+.edr-ts-hint {
+  font-size: 0.68rem;
+  color: #64748b;
+}
+.edr-ts-pills {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.btn-ts-pill {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  border: 1.5px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.btn-ts-pill:hover {
+  background: #f8fafc;
+  border-color: #94a3b8;
+}
+.btn-ts-pill.pill-target-pending.active {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #b45309;
+}
+.btn-ts-pill.pill-target-forecast.active {
+  background: #eff6ff;
+  border-color: #3b82f6;
+  color: #1d4ed8;
+}
+.btn-ts-pill.pill-target-actual.active {
+  background: #ecfdf5;
+  border-color: #10b981;
+  color: #047857;
+}
+.preset-highlight-status {
+  color: #1e40af;
+  font-weight: 800;
+}
+
+/* ─── Personal Quota Banner (DC & Seluruh Naker) ─── */
+.my-quota-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 20px;
+  background: linear-gradient(135deg, #ffffff 0%, #f8fafc 100%);
+  border: 1px solid #cbd5e1;
+  border-left: 4px solid #2563eb;
+  border-radius: 14px;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+}
+.my-quota-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.my-quota-eyebrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.role-chip-self {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  letter-spacing: 0.02em;
+}
+.role-chip-self.chip-dc {
+  background: #ede9fe;
+  color: #6d28d9;
+}
+.role-chip-self.chip-naker {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+.layanan-chip-self {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #e2e8f0;
+}
+.my-quota-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 14px;
+  color: #0f172a;
+}
+.my-quota-name-row strong {
+  color: #475569;
+  font-weight: 600;
+  font-size: 13px;
+}
+.my-quota-name-row span {
+  font-weight: 700;
+  font-size: 15px;
+  color: #0f172a;
+}
+.my-quota-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.my-quota-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 92px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+}
+.my-quota-pill .mqp-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748b;
+}
+.my-quota-pill .mqp-val {
+  font-size: 14px;
+  font-weight: 800;
+  color: #0f172a;
+}
+.my-quota-pill.pill-hak {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+.my-quota-pill.pill-hak .mqp-val {
+  color: #1d4ed8;
+}
+.my-quota-pill.pill-used {
+  background: #f8fafc;
+}
+.my-quota-pill.pill-rem {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+}
+.my-quota-pill.pill-rem .mqp-val {
+  color: #047857;
+}
+.my-quota-pill.pill-rem.is-low {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+.my-quota-pill.pill-rem.is-low .mqp-val {
+  color: #b45309;
+}
+.my-quota-pill.pill-rem.is-empty {
+  background: #fef2f2;
+  border-color: #fecaca;
+}
+.my-quota-pill.pill-rem.is-empty .mqp-val {
+  color: #b91c1c;
+}
+.btn-submit-my-req {
+  border: none;
+  border-radius: 10px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 10px 15px;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease;
+  white-space: nowrap;
+}
+.btn-submit-my-req:hover {
+  background: #1d4ed8;
+  transform: translateY(-1px);
+}
+.locked-naker-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  color: #0f172a;
+  font-size: 14px;
+}
+.locked-naker-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+.my-requests-card {
+  margin-top: 20px;
+}
+.loading-box-mini,
+.empty-box-mini {
+  padding: 18px 14px;
+  text-align: center;
+  color: #64748b;
+  font-size: 13px;
+  background: #f8fafc;
+  border-radius: 10px;
+  border: 1px dashed #cbd5e1;
+}
+.table-responsive-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.mt-4 {
+  margin-top: 4px;
+}
+@media (max-width: 768px) {
+  .dc-cuti-page-wrap {
+    gap: 14px;
+  }
+  .dc-page-header-card {
+    padding: 14px;
+  }
+  .dc-main-title {
+    font-size: 1.15rem;
+  }
+  .dc-header-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .dc-nav-tab-container {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .dc-nav-tab-container::-webkit-scrollbar {
+    display: none;
+  }
+  .dc-segmented-nav {
+    flex-wrap: nowrap;
+    width: max-content;
+  }
+  .my-quota-banner {
+    padding: 12px 14px;
+    border-radius: 16px;
+  }
+  .my-quota-stats {
+    width: 100%;
+  }
+  .my-quota-pill {
+    flex: 1 1 calc(33.33% - 8px);
+    min-width: 0;
+  }
+  .btn-submit-my-req {
+    width: 100%;
+    text-align: center;
+  }
+  .dc-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .section-card {
+    padding: 14px;
+  }
+  .dc-form-grid {
+    grid-template-columns: 1fr;
+  }
+  .span-2 {
+    grid-column: span 1;
+  }
+  .dc-toolbar-wrap,
+  .matrix-toolbar-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .dc-search-box,
+  .matrix-search-box,
+  .dc-filter-select-group,
+  .filter-layanan-wrap {
+    width: 100%;
+  }
+  .dc-pill-select,
+  .matrix-select,
+  .small-select,
+  .btn-export-excel,
+  .btn-act-company-batch {
+    width: 100%;
+    justify-content: center;
+  }
+  .matrix-sticky-status-bar {
+    margin: 0 0 12px 0;
+    padding: 10px 12px;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+  }
+  .requests-card-grid {
+    grid-template-columns: 1fr;
+  }
+  .approval-action-bar {
+    flex-direction: column;
+  }
+}
+.mqp-elig-chip {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+.mqp-elig-chip.is-ok {
+  background: #ecfdf5;
+  color: #047857;
+}
+.mqp-elig-chip.is-blocked {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+.status-chip.chip-belum-layak {
+  background: #fef2f2;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
+}
+.rule-ineligible-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 13px;
+}
+.req-period-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+  font-size: 13px;
+}
+.req-period-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #1d4ed8;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+}
+.req-period-text {
+  line-height: 1.45;
+}
+</style>

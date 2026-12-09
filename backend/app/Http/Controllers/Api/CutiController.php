@@ -1,0 +1,2150 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\CutiKuota;
+use App\Models\CutiRequest;
+use App\Models\User;
+use App\Services\CutiRuleService;
+use Carbon\Carbon;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class CutiController extends Controller
+{
+    public function __construct(private CutiRuleService $ruleService)
+    {
+    }
+
+    private function isCutiManager(User $user): bool
+    {
+        return $user->hasRole('DC') || $user->hasRole('SPV') || $user->hasRole('Admin');
+    }
+
+    private function normalizeName(?string $name): string
+    {
+        return $this->ruleService->normalizeName($name);
+    }
+
+    private function currentWibYear(): int
+    {
+        return (int)Carbon::now('Asia/Jakarta')->year;
+    }
+
+    /**
+     * Periode pengajuan Naker (WIB): wajib untuk bulan kalender berikutnya.
+     * Contoh: Saat ini Desember 2026 -> periode pengajuan aktif = Januari 2027 (2027-01-01 s/d 2027-01-31).
+     *
+     * @return array{year: int, month: int, start_date: string, end_date: string, label: string, current_month_label: string}
+     */
+    private function getSubmissionPeriodWib(): array
+    {
+        $nowWib = Carbon::now('Asia/Jakarta');
+        $nextMonthStart = $nowWib->copy()->startOfMonth()->addMonth();
+        $nextMonthEnd = $nextMonthStart->copy()->endOfMonth();
+
+        $monthNamesId = [
+            1 => 'Januari', 2 => 'Februari', 3 => 'Maret', 4 => 'April',
+            5 => 'Mei', 6 => 'Juni', 7 => 'Juli', 8 => 'Agustus',
+            9 => 'September', 10 => 'Oktober', 11 => 'November', 12 => 'Desember',
+        ];
+
+        return [
+            'year'                => (int)$nextMonthStart->year,
+            'month'               => (int)$nextMonthStart->month,
+            'start_date'          => $nextMonthStart->format('Y-m-d'),
+            'end_date'            => $nextMonthEnd->format('Y-m-d'),
+            'label'               => ($monthNamesId[(int)$nextMonthStart->month] ?? '') . ' ' . $nextMonthStart->year,
+            'current_month_label' => ($monthNamesId[(int)$nowWib->month] ?? '') . ' ' . $nowWib->year,
+        ];
+    }
+
+    private function resolveRequestYear(Request $request, ?int $fallback = null): int
+    {
+        $default = $fallback ?? $this->currentWibYear();
+        $yr = (int)$request->input('tahun', $default);
+        if ($yr < 2020 || $yr > 2050) {
+            return $default;
+        }
+        return $yr;
+    }
+
+    /**
+     * Kelompokkan tanggal YYYY-MM-DD per tahun kalender.
+     *
+     * @param string[] $dates
+     * @return array<int, string[]>
+     */
+    private function groupDatesByYear(array $dates): array
+    {
+        $grouped = [];
+        foreach ($dates as $d) {
+            if (empty($d)) continue;
+            $ts = strtotime((string)$d);
+            if ($ts === false) continue;
+            $y = (int)date('Y', $ts);
+            $grouped[$y][] = date('Y-m-d', $ts);
+        }
+        ksort($grouped);
+        return $grouped;
+    }
+
+    /**
+     * Sinkronkan atribut identitas/masa kerja ke baris kuota tahun berjalan & masa depan untuk naker yang sama.
+     */
+    private function syncSiblingKuotaFields(CutiKuota $sourceKuota, array $fields, bool $recomputeQuota = false, ?array $rules = null): void
+    {
+        $norm = $this->normalizeName($sourceKuota->nama);
+        $minYear = min($this->currentWibYear(), (int)$sourceKuota->tahun);
+
+        $siblings = CutiKuota::where('id', '!=', $sourceKuota->id)
+            ->where('tahun', '>=', $minYear)
+            ->where(function ($q) use ($sourceKuota, $norm) {
+                if ($sourceKuota->user_id) {
+                    $q->where('user_id', $sourceKuota->user_id);
+                    if ($norm !== '') {
+                        $q->orWhereRaw('LOWER(TRIM(nama)) = ?', [$norm]);
+                    }
+                } elseif ($norm !== '') {
+                    $q->whereRaw('LOWER(TRIM(nama)) = ?', [$norm]);
+                }
+            })
+            ->get();
+
+        foreach ($siblings as $sib) {
+            foreach ($fields as $col => $val) {
+                $sib->{$col} = $val;
+            }
+            if ($sourceKuota->user_id && !$sib->user_id) {
+                $sib->user_id = $sourceKuota->user_id;
+            }
+            if ($recomputeQuota) {
+                $r = $rules ?? $this->ruleService->getRules();
+                $eval = $this->ruleService->evaluateKuota($sib, $r);
+                $expectedHak = (int)$eval['hak_cuti'];
+                $diambil = max(0, (int)$sib->cuti_diambil);
+                $expectedSisa = max(0, $expectedHak - $diambil);
+                $status = $this->ruleService->computeStatusLabel($eval['eligible'], $expectedSisa);
+                $sib->hak_cuti = $expectedHak;
+                $sib->sisa_cuti = $expectedSisa;
+                $sib->status_cuti = $status;
+                $sib->keterangan = $status;
+            }
+            $sib->save();
+        }
+    }
+
+    private function ensureKuotaForNaker(string $nama, ?User $hintUser = null, ?string $layanan = null, ?int $tahun = null): CutiKuota
+    {
+        return $this->ruleService->ensureKuotaForNaker($nama, $hintUser, $layanan, $tahun ?? $this->currentWibYear());
+    }
+
+    private function syncOperationalUsersKuota(?int $tahun = null): void
+    {
+        $this->ruleService->syncAllKuotas($tahun ?? $this->currentWibYear());
+    }
+
+    private function buildMonthCountMap(array $dates): array
+    {
+        $monthNames = ['JAN', 'FEB', 'MAR', 'APR', 'MEI', 'JUN', 'JUL', 'AGU', 'SEP', 'OKT', 'NOV', 'DES'];
+        $map = [];
+        foreach ($dates as $d) {
+            if (empty($d)) continue;
+            $ts = strtotime((string)$d);
+            if ($ts === false) continue;
+            $mIdx = (int)date('n', $ts) - 1;
+            $mName = $monthNames[$mIdx] ?? null;
+            if ($mName) {
+                $map[$mName] = ($map[$mName] ?? 0) + 1;
+            }
+        }
+        return $map;
+    }
+
+    private function extractRequestDates(CutiRequest $req, bool $preferApproved = true): array
+    {
+        $dates = [];
+        if ($preferApproved && !empty($req->dates_approved)) {
+            $dates = (array)$req->dates_approved;
+        } elseif (!empty($req->dates_requested)) {
+            $dates = (array)$req->dates_requested;
+        } elseif ($req->start_date && $req->end_date) {
+            $s = Carbon::parse($req->start_date);
+            $e = Carbon::parse($req->end_date);
+            for ($curr = $s->copy(); $curr->lte($e); $curr->addDay()) {
+                $dates[] = $curr->format('Y-m-d');
+            }
+        }
+        return array_values(array_filter(array_map('strval', $dates)));
+    }
+
+    private function applyKuotaDelta(CutiKuota $kuota, int $deltaDays, int $deltaCtd = 0, array $monthDiffMap = []): void
+    {
+        $rules = $this->ruleService->getRules();
+        $eval = $this->ruleService->evaluateKuota($kuota, $rules);
+        $hakCuti = (int)$eval['hak_cuti'];
+
+        $kuota->hak_cuti = $hakCuti;
+        $kuota->cuti_diambil = max(0, (int)$kuota->cuti_diambil + $deltaDays);
+        $kuota->sisa_cuti = max(0, $hakCuti - $kuota->cuti_diambil);
+        $kuota->total_ctd = max(0, (int)$kuota->total_ctd + $deltaCtd);
+        $kuota->status_cuti = $this->ruleService->computeStatusLabel($eval['eligible'], $kuota->sisa_cuti);
+        $kuota->keterangan = $kuota->status_cuti;
+
+        if (!empty($monthDiffMap)) {
+            $usage = $kuota->monthly_usage ?? [];
+            foreach ($monthDiffMap as $mName => $diff) {
+                if ($diff === 0) continue;
+                $current = (isset($usage[$mName]) && is_numeric($usage[$mName])) ? (int)$usage[$mName] : 0;
+                $usage[$mName] = max(0, $current + $diff);
+            }
+            $kuota->monthly_usage = $usage;
+        }
+
+        $kuota->save();
+    }
+
+    private function getTeamLeaderOptions(?int $tahun = null): array
+    {
+        $fromUsers = User::query()
+            ->where(function ($q) {
+                $q->where('jabatan', 'LIKE', '%TEAM LEADER%')
+                  ->orWhere('jabatan', 'LIKE', '%KOORDINATOR%');
+            })
+            ->pluck('name')
+            ->all();
+
+        $kuotaQuery = CutiKuota::query()
+            ->whereNotNull('team_leader')
+            ->where('team_leader', '!=', '');
+        if ($tahun !== null) {
+            $kuotaQuery->where('tahun', $tahun);
+        }
+        $fromKuotas = $kuotaQuery->pluck('team_leader')->all();
+
+        return collect(array_merge($fromUsers, $fromKuotas))
+            ->map(fn($n) => trim((string)$n))
+            ->filter(fn($n) => $n !== '')
+            ->unique(fn($n) => strtolower($n))
+            ->sort()
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Rekap Saldo & Riwayat Cuti Tahunan (multi-tahun).
+     */
+    public function rekap(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        $tahun = $this->resolveRequestYear($request);
+        $this->syncOperationalUsersKuota($tahun);
+
+        $isManager = $this->isCutiManager($user);
+        $normUser = $this->normalizeName($user->name);
+
+        // Pastikan user non-Admin yang bukan pengelola tetap bisa melihat kuotanya sendiri
+        $myKuota = CutiKuota::with('user')->where('tahun', $tahun)
+            ->where(function ($q) use ($user, $normUser) {
+                $q->where('user_id', $user->id);
+                if ($normUser !== '') {
+                    $q->orWhereRaw('LOWER(TRIM(nama)) = ?', [$normUser]);
+                }
+            })
+            ->first();
+
+        $query = CutiKuota::with('user')->where('tahun', $tahun);
+        $allQuery = CutiKuota::query()->where('tahun', $tahun);
+
+        if (!$isManager) {
+            $scopeSelf = function ($q) use ($user, $normUser) {
+                $q->where('user_id', $user->id);
+                if ($normUser !== '') {
+                    $q->orWhereRaw('LOWER(TRIM(nama)) = ?', [$normUser]);
+                }
+            };
+            $query->where($scopeSelf);
+            $allQuery->where($scopeSelf);
+        }
+
+        if ($request->filled('search')) {
+            $q = trim($request->input('search'));
+            $query->where(function ($b) use ($q) {
+                $b->where('nama', 'LIKE', "%{$q}%")
+                  ->orWhere('layanan', 'LIKE', "%{$q}%");
+            });
+        }
+
+        if ($request->filled('layanan')) {
+            $query->where('layanan', $request->input('layanan'));
+        }
+
+        if ($request->filled('status')) {
+            $st = $request->input('status');
+            if ($st === 'hampir_habis') {
+                $query->where('hak_cuti', '>', 0)->where('sisa_cuti', '<=', 2);
+            } elseif ($st === 'aman') {
+                $query->where('hak_cuti', '>', 0)->where('sisa_cuti', '>', 2);
+            } elseif ($st === 'belum_memenuhi') {
+                $query->where('hak_cuti', '<=', 0);
+            }
+        }
+
+        $rules = $this->ruleService->getRules();
+
+        if ($request->filled('eligibility')) {
+            $elig = $request->input('eligibility');
+            if ($elig === 'missing_tmt') {
+                $query->whereNull('join_date');
+            } elseif ($elig === 'eligible') {
+                $query->where('hak_cuti', '>', 0);
+            } elseif ($elig === 'ineligible') {
+                $query->where('hak_cuti', '<=', 0);
+            } elseif ($elig === 'custom') {
+                $query->whereNotNull('custom_hak_cuti')
+                    ->where('custom_hak_cuti', '!=', (int)$rules['annual_quota'])
+                    ->where('hak_cuti', '>', 0);
+            } elseif ($elig === 'standar') {
+                $query->where('hak_cuti', '>', 0)->whereNull('custom_hak_cuti')->where('is_below_min_tenure', false);
+            }
+        }
+
+        // Summary metrics
+        $all = $allQuery->get();
+        $totalNaker = $all->count();
+        $totalHak = $all->sum('hak_cuti');
+        $totalDiambil = $all->sum('cuti_diambil');
+        $totalSisa = $all->sum('sisa_cuti');
+        $ineligibleRows = $all->filter(fn($c) => (int)$c->hak_cuti <= 0 || $c->is_below_min_tenure);
+        $ineligibleCount = $ineligibleRows->count();
+        $eligibleCount = $totalNaker - $ineligibleCount;
+        $customCount = $all->filter(fn($c) => $c->custom_hak_cuti !== null && (int)$c->hak_cuti > 0 && (int)$c->custom_hak_cuti !== (int)$rules['annual_quota'])->count();
+        $missingTmtCount = $all->filter(fn($c) => empty($c->join_date))->count();
+        $hampirHabis = $all->filter(fn($c) => (int)$c->hak_cuti > 0 && $c->sisa_cuti <= 2)->count();
+        $aman = $all->filter(fn($c) => (int)$c->hak_cuti > 0 && $c->sisa_cuti > 2)->count();
+        $totalCtd = $all->sum('total_ctd');
+
+        // Available layanans for filtering
+        $layanans = $all->pluck('layanan')->filter(fn($l) => !empty($l) && !str_starts_with(trim($l), '='))->unique()->sort()->values();
+
+        // Pagination
+        $perPage = (int)$request->input('per_page', 15);
+        if ($perPage <= 0) $perPage = 15;
+        $items = $query->orderBy('nama', 'asc')->paginate($perPage);
+        $decoratedItems = collect($items->items())
+            ->map(fn($k) => $this->ruleService->decorateKuotaForApi($k, $rules))
+            ->values()
+            ->all();
+
+        $ineligibleList = $ineligibleRows->sortBy('nama')
+            ->map(fn($k) => $this->ruleService->decorateKuotaForApi($k, $rules))
+            ->values()
+            ->all();
+
+        return response()->json([
+            'summary' => [
+                'total_naker'         => $totalNaker,
+                'total_hak_cuti'      => $totalHak,
+                'total_cuti_diambil'  => $totalDiambil,
+                'total_sisa_cuti'     => $totalSisa,
+                'hampir_habis_count'  => $hampirHabis,
+                'aman_count'          => $aman,
+                'eligible_count'      => $eligibleCount,
+                'ineligible_count'    => $ineligibleCount,
+                'custom_count'        => $customCount,
+                'missing_tmt_count'   => $missingTmtCount,
+                'total_ctd'           => $totalCtd,
+            ],
+            'tahun'             => $tahun,
+            'submission_period' => $this->getSubmissionPeriodWib(),
+            'rules'             => $rules,
+            'ineligible_nakers' => $ineligibleList,
+            'my_kuota'          => $myKuota ? $this->ruleService->decorateKuotaForApi($myKuota, $rules) : null,
+            'layanans'          => $layanans,
+            'team_leaders'      => $isManager ? $this->getTeamLeaderOptions($tahun) : [],
+            'data'              => $decoratedItems,
+            'current_page'      => $items->currentPage(),
+            'last_page'         => $items->lastPage(),
+            'total'             => $items->total(),
+            'per_page'          => $items->perPage(),
+        ]);
+    }
+
+    /**
+     * List Request Cuti & Request OFF.
+     */
+    public function listRequests(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        $isManager = $this->isCutiManager($user);
+        $mineOnly = $request->boolean('mine', false);
+        $norm = $this->normalizeName($user->name);
+
+        $query = CutiRequest::with(['approver', 'user']);
+
+        // Hanya DC / SPV / Admin yang dapat melihat semua permohonan; Naker lain (Agent, TS) atau mode ?mine=1 hanya melihat pengajuannya sendiri
+        if (!$isManager || $mineOnly) {
+            $query->where(function ($q) use ($user, $norm) {
+                $q->where('user_id', $user->id);
+                if ($norm !== '') {
+                    $q->orWhereRaw('LOWER(TRIM(nama)) = ?', [$norm]);
+                }
+            });
+        }
+
+        if ($request->filled('status')) {
+            $st = $request->input('status');
+            if ($st === 'APPROVED') {
+                $query->whereIn('status', ['APPROVED_SESUAI', 'APPROVED_SWITCH']);
+            } else {
+                $query->where('status', $st);
+            }
+        }
+
+        if ($request->filled('request_type')) {
+            $query->where('request_type', $request->input('request_type'));
+        }
+
+        if ($request->filled('layanan')) {
+            $query->where('layanan', $request->input('layanan'));
+        }
+
+        if ($request->filled('search')) {
+            $q = trim($request->input('search'));
+            $query->where(function ($b) use ($q) {
+                $b->where('nama', 'LIKE', "%{$q}%")
+                  ->orWhere('layanan', 'LIKE', "%{$q}%")
+                  ->orWhere('alasan', 'LIKE', "%{$q}%");
+            });
+        }
+
+        $perPage = (int)$request->input('per_page', 20);
+        if ($perPage <= 0) $perPage = 20;
+
+        $requests = $query->orderBy('created_at', 'desc')->paginate($perPage);
+
+        // Status counts for badge counters
+        $countsQuery = CutiRequest::query();
+        if (!$isManager || $mineOnly) {
+            $countsQuery->where(function ($q) use ($user, $norm) {
+                $q->where('user_id', $user->id);
+                if ($norm !== '') {
+                    $q->orWhereRaw('LOWER(TRIM(nama)) = ?', [$norm]);
+                }
+            });
+        }
+        $allReqs = $countsQuery->get();
+
+        return response()->json([
+            'data'         => $requests->items(),
+            'current_page' => $requests->currentPage(),
+            'last_page'    => $requests->lastPage(),
+            'total'        => $requests->total(),
+            'per_page'     => $requests->perPage(),
+            'counts'       => [
+                'pending'         => $allReqs->where('status', 'PENDING')->count(),
+                'approved_sesuai' => $allReqs->where('status', 'APPROVED_SESUAI')->count(),
+                'approved_switch' => $allReqs->where('status', 'APPROVED_SWITCH')->count(),
+                'approved_total'  => $allReqs->whereIn('status', ['APPROVED_SESUAI', 'APPROVED_SWITCH'])->count(),
+                'rejected'        => $allReqs->where('status', 'REJECTED')->count(),
+                'all'             => $allReqs->count(),
+            ],
+        ]);
+    }
+
+    /**
+     * Submit Pengajuan Cuti / Request OFF (Alur 1: Data Mentah).
+     */
+    public function storeRequest(Request $request): JsonResponse
+    {
+        $request->validate([
+            'nama'            => ['required', 'string', 'max:255'],
+            'layanan'         => ['nullable', 'string', 'max:255'],
+            'request_type'    => ['required', 'string', 'in:CUTI_TAHUNAN,REQ_OFF'],
+            'start_date'      => ['required', 'date'],
+            'end_date'        => ['required', 'date', 'after_or_equal:start_date'],
+            'dates_requested'   => ['nullable', 'array', 'max:62'],
+            'dates_requested.*' => ['date_format:Y-m-d'],
+            'total_days'      => ['required', 'integer', 'min:1'],
+            'alasan'          => ['required', 'string', 'max:1000'],
+        ]);
+
+        $currentUser = $request->user();
+        $isManager = $this->isCutiManager($currentUser);
+
+        $namaInput = trim($request->input('nama'));
+        $normNama = $this->normalizeName($namaInput);
+        $normCurrent = $this->normalizeName($currentUser->name);
+
+        // Non-DC (Agent / TS) hanya boleh mengajukan untuk akunnya sendiri
+        if (!$isManager && $normNama !== $normCurrent) {
+            return response()->json([
+                'message' => 'Hanya role Desk Control (DC) yang dapat menginput permohonan atas nama naker lain. Anda hanya dapat mengajukan untuk akun sendiri.'
+            ], 403);
+        }
+
+        if (!$isManager) {
+            $namaInput = trim($currentUser->name);
+            $normNama = $normCurrent;
+        }
+
+        $dates = $request->input('dates_requested');
+        if (empty($dates)) {
+            $start = Carbon::parse($request->input('start_date'));
+            $end = Carbon::parse($request->input('end_date'));
+            $dates = [];
+            for ($d = $start->copy(); $d->lte($end); $d->addDay()) {
+                $dates[] = $d->format('Y-m-d');
+            }
+        } else {
+            $dates = array_values(array_unique(array_filter(array_map('strval', $dates))));
+            sort($dates);
+        }
+
+        // Validasi jadwal pengajuan naker (WIB): wajib untuk bulan kalender depan
+        $period = $this->getSubmissionPeriodWib();
+        $invalidDates = array_values(array_filter($dates, fn($d) => $d < $period['start_date'] || $d > $period['end_date']));
+        if (empty($dates) || !empty($invalidDates)) {
+            $badDate = $invalidDates[0] ?? (string)$request->input('start_date');
+            return response()->json([
+                'message' => "Jadwal pengajuan Naker hanya dibuka untuk periode bulan depan ({$period['label']}: {$period['start_date']} s/d {$period['end_date']}). Tanggal {$badDate} tidak valid untuk pengajuan saat ini ({$period['current_month_label']}).",
+                'submission_period' => $period,
+            ], 422);
+        }
+
+        $targetYear = (int)$period['year'];
+        $targetUser = $isManager ? $this->ruleService->resolveMatchedUser($namaInput) : $currentUser;
+        $layananInput = trim((string)$request->input('layanan'));
+        $kuota = $this->ensureKuotaForNaker($namaInput, $targetUser, $layananInput ?: null, $targetYear);
+
+        $rules = $this->ruleService->getRules();
+        $eval = $this->ruleService->evaluateKuota($kuota, $rules);
+
+        $reqType = $request->input('request_type');
+        $totalDays = !empty($dates) ? count($dates) : (int)$request->input('total_days');
+        $startDate = !empty($dates) ? $dates[0] : $request->input('start_date');
+        $endDate = !empty($dates) ? end($dates) : $request->input('end_date');
+
+        // Cegah tanggal bentrok dengan pengajuan aktif (menunggu / disetujui) milik naker yang sama
+        $activeReqs = CutiRequest::whereIn('status', ['PENDING', 'APPROVED_SESUAI', 'APPROVED_SWITCH'])
+            ->where(function ($q) use ($kuota, $normNama) {
+                if ($kuota->user_id) {
+                    $q->where('user_id', $kuota->user_id);
+                    if ($normNama !== '') {
+                        $q->orWhereRaw('LOWER(TRIM(nama)) = ?', [$normNama]);
+                    }
+                } elseif ($normNama !== '') {
+                    $q->whereRaw('LOWER(TRIM(nama)) = ?', [$normNama]);
+                }
+            })
+            ->whereDate('start_date', '<=', $endDate)
+            ->whereDate('end_date', '>=', $startDate)
+            ->get();
+        foreach ($activeReqs as $existing) {
+            $clash = array_values(array_intersect($dates, $this->extractRequestDates($existing, true)));
+            if (!empty($clash)) {
+                return response()->json([
+                    'message' => "Tanggal {$clash[0]} sudah memiliki pengajuan/jadwal lain untuk {$kuota->nama} (Req #{$existing->id}). Pilih tanggal yang berbeda."
+                ], 422);
+            }
+        }
+
+        // Cek kelayakan masa kerja minimal (default 1 tahun / 12 bulan)
+        if ($reqType === 'CUTI_TAHUNAN' && !$eval['eligible']) {
+            return response()->json([
+                'message' => "Naker {$kuota->nama} belum memenuhi syarat minimal masa kerja {$rules['min_tenure_months']} bulan (1 tahun) untuk mengajukan cuti ({$eval['reason']})."
+            ], 422);
+        }
+
+        if ($reqType === 'REQ_OFF' && !$eval['eligible'] && !$rules['allow_req_off_below_tenure']) {
+            return response()->json([
+                'message' => "Naker {$kuota->nama} belum memenuhi syarat minimal masa kerja {$rules['min_tenure_months']} bulan untuk mengajukan Request OFF ({$eval['reason']})."
+            ], 422);
+        }
+
+        // Cek sisa cuti tahun target + pengajuan Cuti Tahunan yang masih PENDING pada tahun yang sama
+        if ($reqType === 'CUTI_TAHUNAN') {
+            $pendingReqs = CutiRequest::where('status', 'PENDING')
+                ->where('request_type', 'CUTI_TAHUNAN')
+                ->where(function ($q) use ($kuota, $normNama) {
+                    if ($kuota->user_id) {
+                        $q->where('user_id', $kuota->user_id);
+                        if ($normNama !== '') {
+                            $q->orWhereRaw('LOWER(TRIM(nama)) = ?', [$normNama]);
+                        }
+                    } else {
+                        $q->whereRaw('LOWER(TRIM(nama)) = ?', [$normNama]);
+                    }
+                })
+                ->whereYear('end_date', '>=', $targetYear)
+                ->whereYear('start_date', '<=', $targetYear)
+                ->get();
+
+            $pendingCutiDays = 0;
+            foreach ($pendingReqs as $pReq) {
+                foreach ($this->extractRequestDates($pReq, false) as $pd) {
+                    if ((int)date('Y', strtotime($pd)) === $targetYear) {
+                        $pendingCutiDays++;
+                    }
+                }
+            }
+
+            if ($kuota->sisa_cuti < $totalDays) {
+                return response()->json([
+                    'message' => "Sisa kuota cuti tahun {$targetYear} tidak mencukupi. Sisa cuti {$kuota->nama} tahun {$targetYear} saat ini adalah {$kuota->sisa_cuti} hari (pengajuan butuh {$totalDays} hari)."
+                ], 422);
+            }
+
+            if (($kuota->sisa_cuti - $pendingCutiDays) < $totalDays) {
+                return response()->json([
+                    'message' => "Total pengajuan cuti tahun {$targetYear} melebihi sisa kuota {$kuota->nama}. Sisa kuota: {$kuota->sisa_cuti} hari, sedang menunggu validasi: {$pendingCutiDays} hari (pengajuan baru: {$totalDays} hari)."
+                ], 422);
+            }
+        }
+
+        // Snapshot parameter kelayakan DC (Kehadiran 100%, Ketepatan 100%, Late)
+        $khd = $kuota->kehadiran_pct ?? 100.00;
+        $ktptn = $kuota->ketepatan_hadir_pct ?? 100.00;
+        $late = $kuota->total_late_minutes ?? 0;
+
+        $cutiReq = CutiRequest::create([
+            'user_id'             => $targetUser?->id ?? $kuota->user_id ?? $currentUser->id,
+            'nama'                => $kuota->nama,
+            'layanan'             => $layananInput ?: $kuota->layanan,
+            'request_type'        => $reqType,
+            'start_date'          => $startDate,
+            'end_date'            => $endDate,
+            'dates_requested'     => $dates,
+            'dates_approved'      => null,
+            'total_days'          => $totalDays,
+            'alasan'              => $request->input('alasan'),
+            'kehadiran_pct'       => $khd,
+            'ketepatan_hadir_pct' => $ktptn,
+            'late_minutes'        => $late,
+            'status'              => 'PENDING',
+        ]);
+
+        return response()->json([
+            'message' => 'Permohonan cuti / request OFF berhasil diajukan dan sedang menunggu validasi Desk Control (DC).',
+            'data'    => $cutiReq,
+        ], 201);
+    }
+
+    /**
+     * Validasi & Approval oleh Desk Control (DC) (Alur 2 & 3: Penetapan Jadwal Final / Switch).
+     */
+    public function approveRequest(Request $request, CutiRequest $cutiRequest): JsonResponse
+    {
+        $user = $request->user();
+        if (!$this->isCutiManager($user)) {
+            return response()->json(['message' => 'Hanya petugas Desk Control (DC), SPV, atau Admin yang berhak memvalidasi permohonan cuti.'], 403);
+        }
+
+        $request->validate([
+            'action'           => ['required', 'string', 'in:APPROVE_SESUAI,APPROVE_SWITCH,REJECT'],
+            'dates_approved'   => ['nullable', 'array'],
+            'dates_approved.*' => ['date_format:Y-m-d'],
+            'switch_notes'     => ['nullable', 'string', 'max:1000'],
+        ]);
+
+        $action = $request->input('action');
+
+        DB::beginTransaction();
+        try {
+            $wasApproved = in_array($cutiRequest->status, ['APPROVED_SESUAI', 'APPROVED_SWITCH']);
+            $isCutiType = in_array($cutiRequest->request_type, ['CUTI_TAHUNAN', 'CTD']);
+            $prevDates = $wasApproved ? $this->extractRequestDates($cutiRequest, true) : [];
+            $prevDeductedDays = ($wasApproved && $isCutiType) ? (count($prevDates) ?: (int)$cutiRequest->total_days) : 0;
+            $prevMonthMap = ($wasApproved && $isCutiType) ? $this->buildMonthCountMap($prevDates) : [];
+
+            if ($action === 'APPROVE_SESUAI') {
+                $cutiRequest->status = 'APPROVED_SESUAI';
+                $approvedDates = !empty($cutiRequest->dates_requested)
+                    ? (array)$cutiRequest->dates_requested
+                    : $this->extractRequestDates($cutiRequest, false);
+                $cutiRequest->dates_approved = $approvedDates;
+                $cutiRequest->switch_notes = $request->input('switch_notes') ?: 'Disetujui sesuai permohonan awal oleh Desk Control.';
+            } elseif ($action === 'APPROVE_SWITCH') {
+                $cutiRequest->status = 'APPROVED_SWITCH';
+                $approvedDates = $request->input('dates_approved');
+                if (empty($approvedDates)) {
+                    $approvedDates = $this->extractRequestDates($cutiRequest, false);
+                } else {
+                    $approvedDates = array_values(array_unique(array_filter(array_map('strval', $approvedDates))));
+                    sort($approvedDates);
+                }
+                $cutiRequest->dates_approved = $approvedDates;
+                if (!empty($approvedDates)) {
+                    $cutiRequest->start_date = $approvedDates[0];
+                    $cutiRequest->end_date = end($approvedDates);
+                    $cutiRequest->total_days = count($approvedDates);
+                }
+                $cutiRequest->switch_notes = $request->input('switch_notes') ?: 'Jadwal cuti disesuaikan / digeser oleh Desk Control untuk pemenuhan kuota shift.';
+            } else {
+                $cutiRequest->status = 'REJECTED';
+                $cutiRequest->dates_approved = null;
+                $cutiRequest->switch_notes = $request->input('switch_notes') ?: 'Permohonan cuti tidak dapat disetujui oleh Desk Control.';
+            }
+
+            $cutiRequest->approved_by = $user->id;
+            $cutiRequest->approved_at = now();
+            $cutiRequest->save();
+
+            $isNowApproved = in_array($action, ['APPROVE_SESUAI', 'APPROVE_SWITCH']);
+            $newDates = $isNowApproved ? $this->extractRequestDates($cutiRequest, true) : [];
+
+            $prevByYear = ($wasApproved && $isCutiType) ? $this->groupDatesByYear($prevDates) : [];
+            $newByYear = ($isNowApproved && $isCutiType) ? $this->groupDatesByYear($newDates) : [];
+            $fallbackYear = $cutiRequest->start_date
+                ? (int)Carbon::parse($cutiRequest->start_date)->year
+                : $this->currentWibYear();
+
+            if ($wasApproved && $isCutiType && empty($prevByYear) && $prevDeductedDays > 0) {
+                $prevByYear[$fallbackYear] = array_fill(0, $prevDeductedDays, $cutiRequest->start_date?->format('Y-m-d') ?? "{$fallbackYear}-01-01");
+            }
+            if ($isNowApproved && $isCutiType && empty($newByYear) && (int)$cutiRequest->total_days > 0) {
+                $newByYear[$fallbackYear] = array_fill(0, (int)$cutiRequest->total_days, $cutiRequest->start_date?->format('Y-m-d') ?? "{$fallbackYear}-01-01");
+            }
+
+            $affectedYears = array_values(array_unique(array_merge(array_keys($prevByYear), array_keys($newByYear))));
+            sort($affectedYears);
+
+            $rules = $this->ruleService->getRules();
+            $yearChanges = [];
+
+            foreach ($affectedYears as $yr) {
+                $pDates = $prevByYear[$yr] ?? [];
+                $nDates = $newByYear[$yr] ?? [];
+                $prevYDays = ($wasApproved && $isCutiType) ? count($pDates) : 0;
+                $newYDays = ($isNowApproved && $isCutiType) ? count($nDates) : 0;
+                $deltaDays = $newYDays - $prevYDays;
+                $deltaCtd = ($cutiRequest->request_type === 'CTD') ? ($newYDays - $prevYDays) : 0;
+
+                $pMonthMap = ($wasApproved && $isCutiType) ? $this->buildMonthCountMap($pDates) : [];
+                $nMonthMap = ($isNowApproved && $isCutiType) ? $this->buildMonthCountMap($nDates) : [];
+                $monthDiff = [];
+                foreach (array_unique(array_merge(array_keys($pMonthMap), array_keys($nMonthMap))) as $mKey) {
+                    $diff = ($nMonthMap[$mKey] ?? 0) - ($pMonthMap[$mKey] ?? 0);
+                    if ($diff !== 0) {
+                        $monthDiff[$mKey] = $diff;
+                    }
+                }
+
+                if ($deltaDays === 0 && $deltaCtd === 0 && empty($monthDiff)) {
+                    continue;
+                }
+
+                $kuota = $this->ensureKuotaForNaker($cutiRequest->nama, $cutiRequest->user, $cutiRequest->layanan, (int)$yr);
+                if ($deltaDays > 0 && in_array($cutiRequest->request_type, ['CUTI_TAHUNAN', 'CTD'], true)) {
+                    $eval = $this->ruleService->evaluateKuota($kuota, $rules);
+                    if (!$eval['eligible']) {
+                        DB::rollBack();
+                        return response()->json([
+                            'message' => "Tidak dapat menyetujui cuti karena {$kuota->nama} belum memenuhi syarat minimal masa kerja ({$eval['reason']})."
+                        ], 422);
+                    }
+                    if ($cutiRequest->request_type === 'CUTI_TAHUNAN' && $kuota->sisa_cuti < $deltaDays) {
+                        DB::rollBack();
+                        return response()->json([
+                            'message' => "Sisa kuota cuti tahun {$yr} tidak mencukupi. Sisa cuti {$kuota->nama} saat ini adalah {$kuota->sisa_cuti} hari (tambahan kebutuhan {$deltaDays} hari)."
+                        ], 422);
+                    }
+                }
+
+                $yearChanges[] = [$kuota, $deltaDays, $deltaCtd, $monthDiff];
+            }
+
+            foreach ($yearChanges as [$kuotaObj, $dDays, $dCtd, $mDiff]) {
+                $this->applyKuotaDelta($kuotaObj, $dDays, $dCtd, $mDiff);
+            }
+
+            DB::commit();
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            return response()->json(['message' => 'Gagal memproses validasi: ' . $e->getMessage()], 422);
+        }
+
+        $msg = match ($action) {
+            'APPROVE_SESUAI' => "Permohonan cuti {$cutiRequest->nama} berhasil disetujui sesuai tanggal yang diajukan.",
+            'APPROVE_SWITCH' => "Jadwal cuti {$cutiRequest->nama} berhasil ditetapkan dengan penyesuaian switch tanggal oleh Desk Control.",
+            'REJECT'         => "Permohonan cuti {$cutiRequest->nama} telah ditolak.",
+        };
+
+        return response()->json([
+            'message' => $msg,
+            'data'    => $cutiRequest,
+        ]);
+    }
+
+    /**
+     * Input Cuti Mendadak (CTD) - Langsung memotong jatah cuti tahunan (Alur 4).
+     */
+    public function storeCtd(Request $request): JsonResponse
+    {
+        $currentUser = $request->user();
+        if (!$this->isCutiManager($currentUser)) {
+            return response()->json(['message' => 'Hanya petugas Desk Control (DC), SPV, atau Admin yang berhak mencatat CTD.'], 403);
+        }
+
+        $request->validate([
+            'nama'       => ['required', 'string', 'max:255'],
+            'tanggal'    => ['required', 'date'],
+            'alasan'     => ['required', 'string', 'max:500'],
+            'layanan'    => ['nullable', 'string', 'max:255'],
+        ]);
+
+        $namaInput = trim($request->input('nama'));
+        $tanggal = $request->input('tanggal');
+        $alasan = $request->input('alasan');
+        $targetYear = (int)Carbon::parse($tanggal)->year;
+
+        DB::beginTransaction();
+        try {
+            $kuota = $this->ensureKuotaForNaker($namaInput, null, $request->input('layanan'), $targetYear);
+            $rules = $this->ruleService->getRules();
+            $eval = $this->ruleService->evaluateKuota($kuota, $rules);
+            if (!$eval['eligible']) {
+                DB::rollBack();
+                return response()->json([
+                    'message' => "CTD tidak dapat dicatat karena {$kuota->nama} belum memenuhi syarat minimal masa kerja {$rules['min_tenure_months']} bulan ({$eval['reason']})."
+                ], 422);
+            }
+
+            // Cegah pencatatan CTD ganda pada tanggal yang sama (misal double-klik submit)
+            $normTarget = $this->normalizeName($kuota->nama);
+            $existingCtd = CutiRequest::where('request_type', 'CTD')
+                ->whereIn('status', ['APPROVED_SESUAI', 'APPROVED_SWITCH'])
+                ->where(function ($q) use ($kuota, $normTarget) {
+                    if ($kuota->user_id) {
+                        $q->where('user_id', $kuota->user_id);
+                        if ($normTarget !== '') {
+                            $q->orWhereRaw('LOWER(TRIM(nama)) = ?', [$normTarget]);
+                        }
+                    } elseif ($normTarget !== '') {
+                        $q->whereRaw('LOWER(TRIM(nama)) = ?', [$normTarget]);
+                    }
+                })
+                ->whereDate('start_date', '<=', $tanggal)
+                ->whereDate('end_date', '>=', $tanggal)
+                ->get();
+            foreach ($existingCtd as $ctdRow) {
+                if (in_array($tanggal, $this->extractRequestDates($ctdRow, true), true)) {
+                    DB::rollBack();
+                    return response()->json([
+                        'message' => "CTD untuk {$kuota->nama} pada tanggal {$tanggal} sudah tercatat sebelumnya."
+                    ], 422);
+                }
+            }
+
+            $monthDiff = $this->buildMonthCountMap([$tanggal]);
+            $this->applyKuotaDelta($kuota, 1, 1, $monthDiff);
+
+            // Catat ke cuti_requests sebagai CTD tercatat
+            CutiRequest::create([
+                'user_id'             => $kuota->user_id ?: $currentUser->id,
+                'nama'                => $kuota->nama,
+                'layanan'             => $kuota->layanan,
+                'request_type'        => 'CTD',
+                'start_date'          => $tanggal,
+                'end_date'            => $tanggal,
+                'dates_requested'     => [$tanggal],
+                'dates_approved'      => [$tanggal],
+                'total_days'          => 1,
+                'alasan'              => "[CTD - CUTI MENDADAK] " . $alasan,
+                'kehadiran_pct'       => $kuota->kehadiran_pct,
+                'ketepatan_hadir_pct' => $kuota->ketepatan_hadir_pct,
+                'late_minutes'        => $kuota->total_late_minutes,
+                'status'              => 'APPROVED_SESUAI',
+                'switch_notes'        => 'CTD langsung memotong jatah cuti tahunan.',
+                'approved_by'         => $currentUser->id,
+                'approved_at'         => now(),
+            ]);
+
+            DB::commit();
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            return response()->json(['message' => 'Gagal mencatat CTD: ' . $e->getMessage()], 422);
+        }
+
+        return response()->json([
+            'message' => "CTD untuk {$kuota->nama} pada tanggal {$tanggal} berhasil dicatat. Sisa cuti tahunan terpotong 1 hari (Sisa sekarang: {$kuota->sisa_cuti} hari).",
+            'data'    => $kuota,
+        ], 201);
+    }
+
+    /**
+     * Helper membangun payload awal baris naker pada Schedule Matrix tanpa duplikasi logika.
+     */
+    private function initMatrixNakerRow(
+        string $nama,
+        ?CutiKuota $kuota,
+        ?User $user,
+        int $daysInMonth,
+        int $fallbackId,
+        ?string $layananOverride = null
+    ): array {
+        $sip = $this->ruleService->resolveUsernameSip($user, $nama);
+        $finger = $this->ruleService->resolveFingerId($kuota, $user);
+        $layanan = $this->ruleService->resolveUserLayanan($user, $layananOverride ?: $kuota?->layanan);
+        $level = $this->ruleService->resolveLevel($layanan);
+        $teamLeader = $this->ruleService->resolveTeamLeader($kuota, $user);
+
+        $rules = $this->ruleService->getRules();
+        $eval = $kuota
+            ? $this->ruleService->evaluateKuota($kuota, $rules)
+            : $this->ruleService->evaluateEligibility($user?->join_date, $rules);
+        $hakCuti = (int)$eval['hak_cuti'];
+        $diambil = $kuota ? max(0, (int)$kuota->cuti_diambil) : 0;
+
+        return [
+            'id'           => $user?->id ?: ($kuota?->id ?? $fallbackId),
+            'kuota_id'     => $kuota?->id,
+            'user_id'      => $user?->id ?: $kuota?->user_id,
+            'nama'         => $nama,
+            'username_sip' => $sip,
+            'finger_id'    => $finger,
+            'gender'       => $kuota?->gender ?: ($user?->gender ?? ''),
+            'level'        => $level,
+            'layanan'      => $layanan,
+            'team_leader'  => $teamLeader,
+            'hak_cuti'     => $hakCuti,
+            'sisa_cuti'    => max(0, $hakCuti - $diambil),
+            'eligible_cuti'=> $eval['eligible'],
+            'join_date'    => $eval['join_date'],
+            'days'         => array_fill(1, $daysInMonth, null),
+            'total_l'      => 0,
+            'total_cuti'   => 0,
+            'total_ctd'    => 0,
+            'total_off'    => 0,
+            'requests'     => [],
+        ];
+    }
+
+    /**
+     * Jadwal & Matriks Harian Request Cuti & Request OFF (seperti OUTPUT REQ CUTI & OFF.xlsx).
+     */
+    public function scheduleMatrix(Request $request): JsonResponse
+    {
+        $caller = $request->user();
+        $isManager = $caller ? $this->isCutiManager($caller) : false;
+        $normCaller = $caller ? $this->normalizeName($caller->name) : '';
+
+        $nowWib = Carbon::now('Asia/Jakarta');
+        $month = (int)$request->input('month', $nowWib->month);
+        if ($month < 1 || $month > 12) $month = (int)$nowWib->month;
+        $year = (int)$request->input('year', $nowWib->year);
+        if ($year < 2020 || $year > 2050) $year = (int)$nowWib->year;
+
+        $this->syncOperationalUsersKuota($year);
+
+        $statusFilter = strtoupper(trim((string)$request->input('status', '')));
+        $layananFilter = $request->input('layanan');
+        $searchFilter = trim((string)$request->input('search', ''));
+        $onlyRequested = filter_var($request->input('only_requested', true), FILTER_VALIDATE_BOOLEAN);
+
+        $dtStart = Carbon::createFromDate($year, $month, 1)->startOfMonth();
+        $dtEnd = Carbon::createFromDate($year, $month, 1)->endOfMonth();
+        $daysInMonth = $dtStart->daysInMonth;
+
+        $monthNamesId = [
+            1 => 'Januari', 2 => 'Februari', 3 => 'Maret', 4 => 'April',
+            5 => 'Mei', 6 => 'Juni', 7 => 'Juli', 8 => 'Agustus',
+            9 => 'September', 10 => 'Oktober', 11 => 'November', 12 => 'Desember'
+        ];
+        $monthName = $monthNamesId[$month] . ' ' . $year;
+
+        // Build array of dates in month
+        $dates = [];
+        $dayNamesMap = [
+            'Sunday' => 'Min', 'Monday' => 'Sen', 'Tuesday' => 'Sel',
+            'Wednesday' => 'Rab', 'Thursday' => 'Kam', 'Friday' => 'Jum', 'Saturday' => 'Sab'
+        ];
+
+        for ($d = 1; $d <= $daysInMonth; $d++) {
+            $cur = Carbon::createFromDate($year, $month, $d);
+            $dayNameEn = $cur->format('l');
+            $dates[] = [
+                'day'         => $d,
+                'date'        => $cur->format('Y-m-d'),
+                'day_name'    => $dayNamesMap[$dayNameEn] ?? substr($dayNameEn, 0, 3),
+                'day_name_en' => $dayNameEn,
+                'is_weekend'  => in_array($dayNameEn, ['Saturday', 'Sunday']),
+            ];
+        }
+
+        // Query CutiRequest overlapping with this month
+        $reqQuery = CutiRequest::query()
+            ->where(function ($q) use ($dtStart, $dtEnd) {
+                $q->whereBetween('start_date', [$dtStart->format('Y-m-d'), $dtEnd->format('Y-m-d')])
+                  ->orWhereBetween('end_date', [$dtStart->format('Y-m-d'), $dtEnd->format('Y-m-d')])
+                  ->orWhere(function ($sub) use ($dtStart, $dtEnd) {
+                      $sub->where('start_date', '<=', $dtStart->format('Y-m-d'))
+                          ->where('end_date', '>=', $dtEnd->format('Y-m-d'));
+                  });
+            });
+
+        if ($statusFilter === 'PENDING') {
+            $reqQuery->where('status', 'PENDING');
+        } elseif ($statusFilter === 'FORECAST' || $statusFilter === 'APPROVED') {
+            $reqQuery->whereIn('status', ['APPROVED_SESUAI', 'APPROVED_SWITCH']);
+        } elseif ($statusFilter === 'ACTUAL') {
+            $reqQuery->where(function ($q) {
+                $q->where('company_approved', true)
+                  ->orWhere('status', 'APPROVED_COMPANY');
+            });
+        } elseif ($statusFilter === 'REJECTED') {
+            $reqQuery->where('status', 'REJECTED');
+        }
+
+        if (!empty($layananFilter)) {
+            $reqQuery->where('layanan', $layananFilter);
+        }
+
+        if (!empty($searchFilter)) {
+            $reqQuery->where(function ($b) use ($searchFilter) {
+                $b->where('nama', 'LIKE', "%{$searchFilter}%")
+                  ->orWhere('layanan', 'LIKE', "%{$searchFilter}%");
+            });
+        }
+
+        $requests = $reqQuery->get();
+
+        // Get all Kuotas for enriching naker metadata
+        $allKuotas = CutiKuota::where('tahun', $year)->get();
+        $kuotaMap = [];
+        $availableLayanans = $allKuotas->pluck('layanan')->filter(fn($l) => !empty($l) && !str_starts_with(trim($l), '='))->unique()->sort()->values();
+
+        foreach ($allKuotas as $k) {
+            $norm = $this->normalizeName($k->nama);
+            $kuotaMap[$norm] = $k;
+        }
+
+        // Get Users for SIP account and gender
+        $users = User::with('roles')->get();
+        $userMap = [];
+        foreach ($users as $u) {
+            $norm = $this->normalizeName($u->name);
+            $userMap[$norm] = $u;
+        }
+
+        // Build Nakers Matrix Map
+        $nakersMap = [];
+
+        foreach ($requests as $req) {
+            $norm = $this->normalizeName($req->nama);
+            $canSeePrivateNotes = $isManager || ($normCaller !== '' && $norm === $normCaller);
+
+            if (!isset($nakersMap[$norm])) {
+                $kuota = $kuotaMap[$norm] ?? null;
+                $user = $userMap[$norm] ?? null;
+                $nakersMap[$norm] = $this->initMatrixNakerRow(
+                    $req->nama,
+                    $kuota,
+                    $user,
+                    $daysInMonth,
+                    count($nakersMap) + 1,
+                    $req->layanan
+                );
+            }
+
+            $alasanText = $canSeePrivateNotes ? $req->alasan : null;
+            $switchNotesText = $canSeePrivateNotes ? $req->switch_notes : null;
+            $companyNotesText = $canSeePrivateNotes ? $req->company_notes : null;
+
+            $nakersMap[$norm]['requests'][] = [
+                'id'               => $req->id,
+                'nama'             => $req->nama,
+                'layanan'          => $req->layanan,
+                'request_type'     => $req->request_type,
+                'start_date'       => $req->start_date?->format('Y-m-d'),
+                'end_date'         => $req->end_date?->format('Y-m-d'),
+                'dates_requested'  => $req->dates_requested,
+                'dates_approved'   => $req->dates_approved,
+                'status'           => $req->status,
+                'company_approved' => (bool)$req->company_approved,
+                'total_days'       => $req->total_days,
+                'alasan'           => $alasanText,
+                'switch_notes'     => $switchNotesText,
+                'company_notes'    => $companyNotesText,
+            ];
+
+            $datesToMark = [];
+            if ($statusFilter === 'PENDING') {
+                $datesToMark = !empty($req->dates_requested) ? (array)$req->dates_requested : [];
+            } elseif ($req->status === 'APPROVED_SWITCH' && !empty($req->dates_approved)) {
+                $datesToMark = (array)$req->dates_approved;
+            } elseif (!empty($req->dates_approved)) {
+                $datesToMark = (array)$req->dates_approved;
+            } elseif (!empty($req->dates_requested)) {
+                $datesToMark = (array)$req->dates_requested;
+            }
+
+            if (empty($datesToMark)) {
+                $datesToMark = $this->extractRequestDates($req, false);
+            }
+
+            $tag = match ($req->request_type) {
+                'REQ_OFF' => 'L',
+                'CTD'     => 'CTD',
+                default   => 'CUTI',
+            };
+
+            foreach ($datesToMark as $dStr) {
+                if (empty($dStr)) continue;
+                $dTime = strtotime($dStr);
+                $dMonth = (int)date('n', $dTime);
+                $dYear = (int)date('Y', $dTime);
+                $dDay = (int)date('j', $dTime);
+
+                if ($dMonth === $month && $dYear === $year && $dDay >= 1 && $dDay <= $daysInMonth) {
+                    $nakersMap[$norm]['days'][$dDay] = [
+                        'type'             => $tag,
+                        'request_type'     => $req->request_type,
+                        'status'           => $req->status,
+                        'company_approved' => (bool)$req->company_approved,
+                        'request_id'       => $req->id,
+                        'alasan'           => $alasanText,
+                        'switch_notes'     => $switchNotesText,
+                        'company_notes'    => $companyNotesText,
+                        'is_switched'      => ($req->status === 'APPROVED_SWITCH'),
+                        'date'             => $dStr,
+                    ];
+                }
+            }
+        }
+
+        // 1. Bila user melakukan pencarian (searchFilter), muat seluruh naker yang cocok meskipun belum ada pengajuan
+        if (!empty($searchFilter)) {
+            $sLower = strtolower(trim($searchFilter));
+
+            $matchesSearchTerm = function ($lk) use ($sLower, $userMap) {
+                $norm = $this->normalizeName($lk->nama);
+                $user = $userMap[$norm] ?? null;
+                $sipLower = strtolower((string)($user?->account ?? ''));
+                $emailLower = strtolower((string)($user?->email ?? ''));
+                $layLower = strtolower((string)$lk->layanan);
+
+                return str_contains($norm, $sLower)
+                    || str_contains($layLower, $sLower)
+                    || (!empty($sipLower) && str_contains($sipLower, $sLower))
+                    || (!empty($emailLower) && str_contains($emailLower, $sLower));
+            };
+
+            $matchingKuotas = $allKuotas->filter(function ($lk) use ($layananFilter, $matchesSearchTerm) {
+                if (!empty($layananFilter) && $lk->layanan !== $layananFilter) {
+                    return false;
+                }
+                return $matchesSearchTerm($lk);
+            });
+
+            if ($matchingKuotas->isEmpty() && !empty($layananFilter)) {
+                $matchingKuotas = $allKuotas->filter($matchesSearchTerm);
+            }
+
+            foreach ($matchingKuotas as $lk) {
+                $norm = $this->normalizeName($lk->nama);
+                if (!isset($nakersMap[$norm])) {
+                    $user = $userMap[$norm] ?? null;
+                    $nakersMap[$norm] = $this->initMatrixNakerRow($lk->nama, $lk, $user, $daysInMonth, 1000);
+                }
+            }
+
+            foreach ($users as $u) {
+                $norm = $this->normalizeName($u->name);
+                if (isset($nakersMap[$norm])) continue;
+
+                $uNameLower = strtolower((string)$u->name);
+                $uAccLower = strtolower((string)$u->account);
+                $uEmailLower = strtolower((string)$u->email);
+                $uJabatanLower = strtolower((string)$u->jabatan);
+
+                if (str_contains($uNameLower, $sLower) || str_contains($uAccLower, $sLower) || str_contains($uEmailLower, $sLower) || str_contains($uJabatanLower, $sLower)) {
+                    $kuota = $kuotaMap[$norm] ?? null;
+                    $nakersMap[$norm] = $this->initMatrixNakerRow($u->name, $kuota, $u, $daysInMonth, 1000 + $u->id);
+                }
+            }
+        } elseif (!empty($layananFilter)) {
+            $layananKuotas = $allKuotas->where('layanan', $layananFilter);
+            foreach ($layananKuotas as $lk) {
+                $norm = $this->normalizeName($lk->nama);
+                if (!isset($nakersMap[$norm])) {
+                    $user = $userMap[$norm] ?? null;
+                    $nakersMap[$norm] = $this->initMatrixNakerRow($lk->nama, $lk, $user, $daysInMonth, 1000);
+                }
+            }
+        } elseif (!$onlyRequested) {
+            foreach ($allKuotas as $lk) {
+                $norm = $this->normalizeName($lk->nama);
+                if (!isset($nakersMap[$norm])) {
+                    $user = $userMap[$norm] ?? null;
+                    $nakersMap[$norm] = $this->initMatrixNakerRow($lk->nama, $lk, $user, $daysInMonth, 1000);
+                }
+            }
+        }
+
+        // Compute row totals and daily summary
+        $dailySummary = [];
+        for ($d = 1; $d <= $daysInMonth; $d++) {
+            $dailySummary[$d] = [
+                'day'        => $d,
+                'total_l'    => 0,
+                'total_cuti' => 0,
+                'total_ctd'  => 0,
+                'total_all'  => 0,
+                'on_duty'    => 0,
+            ];
+        }
+
+        $totalLAllNaker = 0;
+        $totalCutiAllNaker = 0;
+        $totalCtdAllNaker = 0;
+
+        foreach ($nakersMap as &$naker) {
+            $rowL = 0;
+            $rowCuti = 0;
+            $rowCtd = 0;
+            for ($d = 1; $d <= $daysInMonth; $d++) {
+                $cell = $naker['days'][$d];
+                if ($cell) {
+                    if ($cell['type'] === 'L') {
+                        $rowL++;
+                        $dailySummary[$d]['total_l']++;
+                        $totalLAllNaker++;
+                    } elseif ($cell['type'] === 'CTD' || ($cell['request_type'] ?? '') === 'CTD') {
+                        $rowCtd++;
+                        $dailySummary[$d]['total_ctd']++;
+                        $totalCtdAllNaker++;
+                    } else {
+                        $rowCuti++;
+                        $dailySummary[$d]['total_cuti']++;
+                        $totalCutiAllNaker++;
+                    }
+                    $dailySummary[$d]['total_all']++;
+                }
+            }
+            $naker['total_l'] = $rowL;
+            $naker['total_cuti'] = $rowCuti;
+            $naker['total_ctd'] = $rowCtd;
+            $naker['total_off'] = $rowL + $rowCuti + $rowCtd;
+            $naker['total_hari_kerja'] = max(0, $daysInMonth - $rowL);
+        }
+        unset($naker);
+
+        $nakerCountInMatrix = count($nakersMap);
+        for ($d = 1; $d <= $daysInMonth; $d++) {
+            $dailySummary[$d]['on_duty'] = max(0, $nakerCountInMatrix - $dailySummary[$d]['total_all']);
+        }
+
+        $nakersList = array_values($nakersMap);
+        usort($nakersList, fn($a, $b) => strcmp($a['nama'], $b['nama']));
+
+        foreach ($nakersList as $idx => &$nk) {
+            $nk['no'] = $idx + 1;
+        }
+        unset($nk);
+
+        // Compute summary counts yang terfilter secara dinamis mengikuti layanan dan periode
+        $summaryReqQuery = CutiRequest::query()
+            ->where(function ($q) use ($dtStart, $dtEnd) {
+                $q->whereBetween('start_date', [$dtStart->format('Y-m-d'), $dtEnd->format('Y-m-d')])
+                  ->orWhereBetween('end_date', [$dtStart->format('Y-m-d'), $dtEnd->format('Y-m-d')])
+                  ->orWhere(function ($sub) use ($dtStart, $dtEnd) {
+                      $sub->where('start_date', '<=', $dtStart->format('Y-m-d'))
+                          ->where('end_date', '>=', $dtEnd->format('Y-m-d'));
+                  });
+            });
+
+        if (!empty($layananFilter)) {
+            $summaryReqQuery->where('layanan', $layananFilter);
+        }
+
+        if (!empty($searchFilter)) {
+            $summaryReqQuery->where(function ($b) use ($searchFilter) {
+                $b->where('nama', 'LIKE', "%{$searchFilter}%")
+                  ->orWhere('layanan', 'LIKE', "%{$searchFilter}%");
+            });
+        }
+
+        $allMonthRequests = $summaryReqQuery->get();
+
+        $countPending = $allMonthRequests->where('status', 'PENDING')->count();
+        $countForecast = $allMonthRequests->whereIn('status', ['APPROVED_SESUAI', 'APPROVED_SWITCH'])->where('company_approved', false)->count();
+        $countActual = $allMonthRequests->where('company_approved', true)->count();
+        $countApproved = $allMonthRequests->whereIn('status', ['APPROVED_SESUAI', 'APPROVED_SWITCH'])->count();
+        $countRejected = $allMonthRequests->where('status', 'REJECTED')->count();
+        $countAll = $allMonthRequests->count();
+
+        $nakersWithRequests = count(array_filter($nakersList, fn($nk) => ($nk['total_off'] ?? 0) > 0));
+        $totalNakersInLayanan = count($nakersList);
+
+        return response()->json([
+            'month'          => $month,
+            'year'           => $year,
+            'month_name'     => $monthName,
+            'days_in_month'  => $daysInMonth,
+            'status_filter'  => $statusFilter,
+            'dates'          => $dates,
+            'nakers'         => $nakersList,
+            'daily_summary'  => $dailySummary,
+            'summary'        => [
+                'total_naker_requesting' => $nakersWithRequests,
+                'total_nakers_in_layanan'=> $totalNakersInLayanan,
+                'total_pending'          => $countPending,
+                'total_forecast'         => $countForecast,
+                'total_actual'           => $countActual,
+                'total_approved'         => $countApproved,
+                'total_rejected'         => $countRejected,
+                'total_all'              => $countAll,
+                'total_days_l'           => $totalLAllNaker,
+                'total_days_cuti'        => $totalCutiAllNaker,
+                'total_days_ctd'         => $totalCtdAllNaker,
+                'total_days_off'         => $totalLAllNaker + $totalCutiAllNaker + $totalCtdAllNaker,
+            ],
+            'layanans'       => $availableLayanans,
+            'team_leaders'   => $isManager ? $this->getTeamLeaderOptions($year) : [],
+        ]);
+    }
+
+    /**
+     * Hapus sekumpulan tanggal dari CutiRequest yang overlap & kembalikan delta pemotongan kuota yang terlepas (per tahun & total).
+     *
+     * @return array{removed_days: int, removed_ctd: int, removed_months: array<string, int>, by_year: array<int, array{days: int, ctd: int, months: array<string, int>}>}
+     */
+    private function removeDatesFromOverlappingRequests(string $nama, string $canonicalNama, array $dates): array
+    {
+        $removedDays = 0;
+        $removedCtd = 0;
+        $removedMonths = [];
+        $byYear = [];
+        $normA = $this->normalizeName($nama);
+        $normB = $this->normalizeName($canonicalNama);
+
+        foreach (array_values(array_unique($dates)) as $d) {
+            $overlaps = CutiRequest::where(function ($q) use ($normA, $normB) {
+                    $q->whereRaw('LOWER(TRIM(nama)) = ?', [$normA]);
+                    if ($normB !== '' && $normB !== $normA) {
+                        $q->orWhereRaw('LOWER(TRIM(nama)) = ?', [$normB]);
+                    }
+                })
+                ->where(function ($q) use ($d) {
+                    $q->whereJsonContains('dates_requested', $d)
+                      ->orWhereJsonContains('dates_approved', $d)
+                      ->orWhere(function ($sub) use ($d) {
+                          $sub->where('start_date', '<=', $d)->where('end_date', '>=', $d);
+                      });
+                })
+                ->get();
+
+            foreach ($overlaps as $reqRecord) {
+                $wasApproved = in_array($reqRecord->status, ['APPROVED_SESUAI', 'APPROVED_SWITCH']);
+                $isCutiType = in_array($reqRecord->request_type, ['CUTI_TAHUNAN', 'CTD']);
+
+                $oldReqDates = !empty($reqRecord->dates_requested)
+                    ? array_map('strval', (array)$reqRecord->dates_requested)
+                    : $this->extractRequestDates($reqRecord, false);
+                $oldAppDates = !empty($reqRecord->dates_approved)
+                    ? array_map('strval', (array)$reqRecord->dates_approved)
+                    : [];
+
+                if ($wasApproved && $isCutiType) {
+                    $effectiveBefore = !empty($oldAppDates) ? $oldAppDates : $oldReqDates;
+                    if (in_array($d, $effectiveBefore, true)) {
+                        $dYear = (int)date('Y', strtotime($d));
+                        $removedDays++;
+                        $byYear[$dYear]['days'] = ($byYear[$dYear]['days'] ?? 0) + 1;
+                        $byYear[$dYear]['ctd'] = $byYear[$dYear]['ctd'] ?? 0;
+                        $byYear[$dYear]['months'] = $byYear[$dYear]['months'] ?? [];
+                        if ($reqRecord->request_type === 'CTD') {
+                            $removedCtd++;
+                            $byYear[$dYear]['ctd']++;
+                        }
+                        foreach ($this->buildMonthCountMap([$d]) as $mName => $cnt) {
+                            $removedMonths[$mName] = ($removedMonths[$mName] ?? 0) + $cnt;
+                            $byYear[$dYear]['months'][$mName] = ($byYear[$dYear]['months'][$mName] ?? 0) + $cnt;
+                        }
+                    }
+                }
+
+                $reqDates = array_values(array_diff($oldReqDates, [$d]));
+                $appDates = array_values(array_diff($oldAppDates, [$d]));
+
+                if (empty($reqDates) && empty($appDates)) {
+                    $reqRecord->delete();
+                } else {
+                    $reqRecord->dates_requested = $reqDates;
+                    $reqRecord->dates_approved = !empty($appDates) ? $appDates : ($wasApproved ? [] : null);
+                    $allRemaining = array_values(array_unique(array_merge($reqDates, $appDates)));
+                    sort($allRemaining);
+                    $reqRecord->start_date = $allRemaining[0];
+                    $reqRecord->end_date = end($allRemaining);
+                    $reqRecord->total_days = count($allRemaining);
+                    $reqRecord->save();
+                }
+            }
+        }
+
+        return [
+            'removed_days'   => $removedDays,
+            'removed_ctd'    => $removedCtd,
+            'removed_months' => $removedMonths,
+            'by_year'        => $byYear,
+        ];
+    }
+
+    /**
+     * Edit / Custom Jadwal Per Kolom (Sel Matriks)
+     */
+    public function updateScheduleCell(Request $request): JsonResponse
+    {
+        $currentUser = $request->user();
+        if (!$this->isCutiManager($currentUser)) {
+            return response()->json(['message' => 'Hanya petugas Desk Control (DC), SPV, atau Admin yang berhak mengelola jadwal matriks cuti.'], 403);
+        }
+
+        $validated = $request->validate([
+            'nama'              => ['required', 'string', 'max:255'],
+            'date'              => ['required', 'date_format:Y-m-d'],
+            'end_date'          => ['nullable', 'date_format:Y-m-d'],
+            'original_date'     => ['nullable', 'date_format:Y-m-d'],
+            'original_end_date' => ['nullable', 'date_format:Y-m-d'],
+            'action'            => ['required', 'in:SET,CLEAR'],
+            'request_type'      => ['nullable', 'in:REQ_OFF,CUTI_TAHUNAN,CTD'],
+            'schedule_status'   => ['nullable', 'in:PENDING,FORECAST,ACTUAL'],
+            'notes'             => ['nullable', 'string', 'max:500'],
+            'layanan'           => ['nullable', 'string', 'max:255'],
+            'existing_req_id'   => ['nullable', 'integer'],
+            'is_shifted'        => ['nullable', 'boolean'],
+        ]);
+
+        $nama = trim($validated['nama']);
+        $startDate = $validated['date'];
+        $endDate = $validated['end_date'] ?? $startDate;
+        if ($endDate < $startDate) {
+            $endDate = $startDate;
+        }
+
+        $action = $validated['action'];
+        $reqType = $validated['request_type'] ?? 'REQ_OFF';
+        $schedStatus = $validated['schedule_status'] ?? 'FORECAST';
+        $notes = $validated['notes'] ?? null;
+
+        // Bangun daftar seluruh tanggal dalam rentang baru
+        $s = Carbon::parse($startDate);
+        $e = Carbon::parse($endDate);
+        $allDates = [];
+        for ($curr = $s->copy(); $curr->lte($e); $curr->addDay()) {
+            $allDates[] = $curr->format('Y-m-d');
+        }
+
+        $origStart = $validated['original_date'] ?? null;
+        $origEnd = $validated['original_end_date'] ?? $origStart;
+        $isShifted = false;
+        if (!empty($origStart)) {
+            if ($origStart !== $startDate || (!empty($origEnd) && $origEnd !== $endDate)) {
+                $isShifted = true;
+            }
+        }
+
+        DB::beginTransaction();
+        try {
+            $primaryYear = (int)Carbon::parse($allDates[0])->year;
+            $user = $this->ruleService->resolveMatchedUser($nama);
+            $kuota = $this->ensureKuotaForNaker($nama, $user, $validated['layanan'] ?? null, $primaryYear);
+            $canonicalNama = $kuota->nama;
+            $layanan = $validated['layanan'] ?? $kuota->layanan;
+
+            if ($action === 'CLEAR') {
+                $datesToClear = $allDates;
+                if ($isShifted && !empty($origStart)) {
+                    $os = Carbon::parse($origStart);
+                    $oe = Carbon::parse($origEnd ?: $origStart);
+                    if ($oe < $os) $oe = $os->copy();
+                    for ($curr = $os->copy(); $curr->lte($oe); $curr->addDay()) {
+                        $datesToClear[] = $curr->format('Y-m-d');
+                    }
+                    $datesToClear = array_values(array_unique($datesToClear));
+                }
+
+                $removed = $this->removeDatesFromOverlappingRequests($nama, $canonicalNama, $datesToClear);
+                foreach ($removed['by_year'] as $yr => $yrData) {
+                    $kuotaYr = ((int)$yr === $primaryYear)
+                        ? $kuota
+                        : $this->ensureKuotaForNaker($canonicalNama, $user, $layanan, (int)$yr);
+                    $monthDiff = [];
+                    foreach ($yrData['months'] as $mName => $cnt) {
+                        $monthDiff[$mName] = -$cnt;
+                    }
+                    if ($yrData['days'] > 0 || $yrData['ctd'] > 0 || !empty($monthDiff)) {
+                        $this->applyKuotaDelta($kuotaYr, -$yrData['days'], -$yrData['ctd'], $monthDiff);
+                    }
+                }
+
+                DB::commit();
+
+                $rangeStr = count($allDates) > 1 ? "{$startDate} s/d {$endDate} (" . count($allDates) . " hari)" : $startDate;
+                return response()->json([
+                    'success' => true,
+                    'message' => "Jadwal {$nama} pada tanggal {$rangeStr} berhasil dikosongkan.",
+                ]);
+            }
+
+            // Action === 'SET'
+            $rules = $this->ruleService->getRules();
+            $eval = $this->ruleService->evaluateKuota($kuota, $rules);
+            if (in_array($reqType, ['CUTI_TAHUNAN', 'CTD'], true) && !$eval['eligible']) {
+                DB::rollBack();
+                return response()->json([
+                    'message' => "Naker {$kuota->nama} belum memenuhi syarat minimal masa kerja {$rules['min_tenure_months']} bulan untuk mengambil {$reqType} ({$eval['reason']})."
+                ], 422);
+            }
+            if ($reqType === 'REQ_OFF' && !$eval['eligible'] && !$rules['allow_req_off_below_tenure']) {
+                DB::rollBack();
+                return response()->json([
+                    'message' => "Naker {$kuota->nama} belum memenuhi syarat minimal masa kerja untuk Request OFF ({$eval['reason']})."
+                ], 422);
+            }
+
+            $removedByYear = [];
+            $mergeYearRemoved = function (array $sourceByYear) use (&$removedByYear): void {
+                foreach ($sourceByYear as $yr => $yrData) {
+                    if (!isset($removedByYear[$yr])) {
+                        $removedByYear[$yr] = ['days' => 0, 'ctd' => 0, 'months' => []];
+                    }
+                    $removedByYear[$yr]['days'] += $yrData['days'];
+                    $removedByYear[$yr]['ctd'] += $yrData['ctd'];
+                    foreach ($yrData['months'] as $mName => $cnt) {
+                        $removedByYear[$yr]['months'][$mName] = ($removedByYear[$yr]['months'][$mName] ?? 0) + $cnt;
+                    }
+                }
+            };
+
+            // 1. JIKA GESER TANGGAL (SHIFT): Hapus state tanggal awal dari jadwal lama secara otomatis
+            if ($isShifted && !empty($origStart)) {
+                $os = Carbon::parse($origStart);
+                $oe = Carbon::parse($origEnd ?: $origStart);
+                if ($oe < $os) $oe = $os->copy();
+
+                $origDates = [];
+                for ($curr = $os->copy(); $curr->lte($oe); $curr->addDay()) {
+                    $origDates[] = $curr->format('Y-m-d');
+                }
+
+                $datesToRemove = array_values(array_diff($origDates, $allDates));
+                if (!empty($datesToRemove)) {
+                    $resShift = $this->removeDatesFromOverlappingRequests($nama, $canonicalNama, $datesToRemove);
+                    $mergeYearRemoved($resShift['by_year']);
+                }
+            }
+
+            // Status konfigurasi untuk tanggal baru
+            $companyApproved = false;
+            $companyApprovedAt = null;
+            $companyApprovedBy = null;
+            $approvedBy = $currentUser?->id;
+            $approvedAt = now();
+            $datesApproved = $allDates;
+
+            if ($schedStatus === 'PENDING') {
+                $dbStatus = 'PENDING';
+                $approvedBy = null;
+                $approvedAt = null;
+                $datesApproved = null;
+            } elseif ($schedStatus === 'ACTUAL') {
+                $dbStatus = 'APPROVED_SESUAI';
+                $companyApproved = true;
+                $companyApprovedAt = now();
+                $companyApprovedBy = $currentUser?->id;
+            } else { // FORECAST
+                $dbStatus = $isShifted ? 'APPROVED_SWITCH' : 'APPROVED_SESUAI';
+            }
+
+            if ($isShifted && empty($notes)) {
+                $origRangeStr = ($origStart === $origEnd) ? $origStart : "{$origStart} s/d {$origEnd}";
+                $newRangeStr = ($startDate === $endDate) ? $startDate : "{$startDate} s/d {$endDate}";
+                $notes = "Jadwal digeser dari tanggal {$origRangeStr} ke {$newRangeStr}";
+            }
+
+            // 2. Bersihkan tanggal yang tumpang tindih pada rentang baru
+            $resOverlap = $this->removeDatesFromOverlappingRequests($nama, $canonicalNama, $allDates);
+            $mergeYearRemoved($resOverlap['by_year']);
+
+            // 3. Hitung kebutuhan & selisih kuota per tahun dari tanggal baru yang berstatus approved
+            $isNewApprovedCuti = ($schedStatus !== 'PENDING') && in_array($reqType, ['CUTI_TAHUNAN', 'CTD']);
+            $addedByYear = [];
+            if ($isNewApprovedCuti) {
+                foreach ($this->groupDatesByYear($allDates) as $yr => $yrDates) {
+                    $addedByYear[$yr] = [
+                        'days'   => count($yrDates),
+                        'ctd'    => $reqType === 'CTD' ? count($yrDates) : 0,
+                        'months' => $this->buildMonthCountMap($yrDates),
+                    ];
+                }
+            }
+
+            $allAffectedYears = array_values(array_unique(array_merge(array_keys($removedByYear), array_keys($addedByYear))));
+            sort($allAffectedYears);
+            $quotaUpdates = [];
+
+            foreach ($allAffectedYears as $yr) {
+                $kuotaYr = ((int)$yr === $primaryYear)
+                    ? $kuota
+                    : $this->ensureKuotaForNaker($canonicalNama, $user, $layanan, (int)$yr);
+
+                $rem = $removedByYear[$yr] ?? ['days' => 0, 'ctd' => 0, 'months' => []];
+                $add = $addedByYear[$yr] ?? ['days' => 0, 'ctd' => 0, 'months' => []];
+                $deltaDays = $add['days'] - $rem['days'];
+                $deltaCtd = $add['ctd'] - $rem['ctd'];
+
+                if ($deltaDays > 0 && $reqType === 'CUTI_TAHUNAN' && $kuotaYr->sisa_cuti < $deltaDays) {
+                    DB::rollBack();
+                    return response()->json([
+                        'message' => "Sisa kuota cuti {$kuotaYr->nama} tahun {$yr} tidak mencukupi (tersisa {$kuotaYr->sisa_cuti} hari, dibutuhkan tambahan {$deltaDays} hari)."
+                    ], 422);
+                }
+
+                $monthDiff = [];
+                foreach (array_unique(array_merge(array_keys($rem['months']), array_keys($add['months']))) as $mName) {
+                    $diff = ($add['months'][$mName] ?? 0) - ($rem['months'][$mName] ?? 0);
+                    if ($diff !== 0) {
+                        $monthDiff[$mName] = $diff;
+                    }
+                }
+
+                if ($deltaDays !== 0 || $deltaCtd !== 0 || !empty($monthDiff)) {
+                    $quotaUpdates[] = [$kuotaYr, $deltaDays, $deltaCtd, $monthDiff];
+                }
+            }
+
+            // Buat 1 batch record CutiRequest mencakup seluruh tanggal ini
+            sort($allDates);
+            CutiRequest::create([
+                'user_id'             => $user?->id ?? $kuota->user_id,
+                'nama'                => $canonicalNama,
+                'layanan'             => $layanan,
+                'request_type'        => $reqType,
+                'start_date'          => $allDates[0],
+                'end_date'            => end($allDates),
+                'dates_requested'     => $allDates,
+                'dates_approved'      => $datesApproved,
+                'total_days'          => count($allDates),
+                'alasan'              => $notes ?: ($isShifted ? 'Jadwal digeser melalui Matriks DC' : 'Diatur langsung melalui Matriks Jadwal DC'),
+                'status'              => $dbStatus,
+                'company_approved'    => $companyApproved,
+                'company_approved_at' => $companyApprovedAt,
+                'company_approved_by' => $companyApprovedBy,
+                'company_notes'       => $companyApproved ? $notes : null,
+                'switch_notes'        => (!$companyApproved && ($schedStatus === 'FORECAST' || $isShifted)) ? $notes : null,
+                'approved_by'         => $approvedBy,
+                'approved_at'         => $approvedAt,
+            ]);
+
+            foreach ($quotaUpdates as [$kuotaYr, $deltaDays, $deltaCtd, $monthDiff]) {
+                $this->applyKuotaDelta($kuotaYr, $deltaDays, $deltaCtd, $monthDiff);
+            }
+
+            DB::commit();
+
+            $rangeStr = count($allDates) > 1 ? "{$startDate} s/d {$endDate} (" . count($allDates) . " hari)" : $startDate;
+            $msg = $isShifted
+                ? "Jadwal {$nama} berhasil digeser dari {$origStart} ke {$rangeStr} [{$reqType} • {$schedStatus}]. State tanggal awal telah otomatis dipindahkan."
+                : "Jadwal {$nama} pada {$rangeStr} berhasil diperbarui [{$reqType} • {$schedStatus}].";
+
+            return response()->json([
+                'success' => true,
+                'message' => $msg,
+            ]);
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            return response()->json(['message' => 'Gagal memperbarui jadwal: ' . $e->getMessage()], 422);
+        }
+    }
+
+    /**
+     * Hitung ulang kuota cuti tahunan per tahun berdasarkan tanggal approved aktual.
+     */
+    protected function recalculateCutiKuota(string $nama, ?int $tahun = null): void
+    {
+        $norm = $this->normalizeName($nama);
+        $kuotaQuery = CutiKuota::whereRaw('LOWER(TRIM(nama)) = ?', [$norm]);
+        if ($tahun !== null) {
+            $kuotaQuery->where('tahun', $tahun);
+        }
+        $kuotas = $kuotaQuery->get();
+        if ($kuotas->isEmpty()) return;
+
+        $cutiRequests = CutiRequest::whereRaw('LOWER(TRIM(nama)) = ?', [$norm])
+            ->whereIn('status', ['APPROVED_SESUAI', 'APPROVED_SWITCH'])
+            ->whereIn('request_type', ['CUTI_TAHUNAN', 'CTD'])
+            ->get();
+
+        $rules = $this->ruleService->getRules();
+
+        foreach ($kuotas as $kuota) {
+            $yr = (int)$kuota->tahun;
+            $totalDays = 0;
+            $totalCtd = 0;
+            $usageDates = [];
+
+            foreach ($cutiRequests as $cr) {
+                $dates = $this->extractRequestDates($cr, true);
+                foreach ($dates as $dStr) {
+                    if ((int)date('Y', strtotime($dStr)) === $yr) {
+                        $totalDays++;
+                        $usageDates[] = $dStr;
+                        if ($cr->request_type === 'CTD') {
+                            $totalCtd++;
+                        }
+                    }
+                }
+            }
+
+            $eval = $this->ruleService->evaluateKuota($kuota, $rules);
+            $hakCuti = (int)$eval['hak_cuti'];
+
+            $kuota->hak_cuti = $hakCuti;
+            $kuota->cuti_diambil = $totalDays;
+            $kuota->sisa_cuti = max(0, $hakCuti - $totalDays);
+            $kuota->total_ctd = $totalCtd;
+            $kuota->monthly_usage = $this->buildMonthCountMap($usageDates);
+            $kuota->status_cuti = $this->ruleService->computeStatusLabel($eval['eligible'], $kuota->sisa_cuti);
+            $kuota->keterangan = $kuota->status_cuti;
+            $kuota->save();
+        }
+    }
+
+    /**
+     * Ambil konfigurasi kuota cuti & daftar naker yang belum memenuhi syarat (sorotan utama).
+     */
+    public function getSettings(Request $request): JsonResponse
+    {
+        $period = $this->getSubmissionPeriodWib();
+
+        // Agent / TS hanya boleh melihat aturan umum, bukan data kuota naker lain
+        if (!$this->isCutiManager($request->user())) {
+            return response()->json([
+                'rules'             => $this->ruleService->getRules(),
+                'submission_period' => $period,
+            ]);
+        }
+
+        $tahun = $this->resolveRequestYear($request);
+        $this->syncOperationalUsersKuota($tahun);
+        $rules = $this->ruleService->getRules();
+        $all = CutiKuota::where('tahun', $tahun)->orderBy('nama', 'asc')->get();
+
+        $total = $all->count();
+        $ineligibleRows = $all->filter(fn($c) => (int)$c->hak_cuti <= 0 || $c->is_below_min_tenure);
+        $ineligible = $ineligibleRows->count();
+        $customCount = $all->filter(fn($c) => $c->custom_hak_cuti !== null && (int)$c->hak_cuti > 0 && (int)$c->custom_hak_cuti !== (int)$rules['annual_quota'])->count();
+        $missingTmt = $all->filter(fn($c) => empty($c->join_date))->count();
+
+        return response()->json([
+            'tahun'             => $tahun,
+            'submission_period' => $period,
+            'rules'             => $rules,
+            'summary'           => [
+                'total_naker'       => $total,
+                'eligible_count'    => $total - $ineligible,
+                'ineligible_count'  => $ineligible,
+                'custom_count'      => $customCount,
+                'missing_tmt_count' => $missingTmt,
+            ],
+            'ineligible_nakers' => $ineligibleRows->values()->map(fn($k) => $this->ruleService->decorateKuotaForApi($k, $rules))->all(),
+        ]);
+    }
+
+    /**
+     * Simpan setting kuota & rules masa kerja minimal (khusus DC / SPV / Admin).
+     */
+    public function updateSettings(Request $request): JsonResponse
+    {
+        if (!$this->isCutiManager($request->user())) {
+            return response()->json(['message' => 'Hanya Desk Control (DC), SPV, atau Admin yang berhak mengubah setting kuota cuti.'], 403);
+        }
+
+        $validated = $request->validate([
+            'annual_quota'               => ['required', 'integer', 'min:0', 'max:60'],
+            'min_tenure_enabled'         => ['nullable', 'boolean'],
+            'min_tenure_months'          => ['required', 'integer', 'min:0', 'max:120'],
+            'null_join_date_eligible'    => ['nullable', 'boolean'],
+            'allow_req_off_below_tenure' => ['nullable', 'boolean'],
+        ]);
+
+        if (!array_key_exists('min_tenure_enabled', $validated)) {
+            $validated['min_tenure_enabled'] = (int)$validated['min_tenure_months'] > 0;
+        }
+
+        $rules = $this->ruleService->updateRules($validated);
+
+        return response()->json([
+            'message' => 'Setting jatah kuota cuti & syarat masa kerja berhasil disimpan.',
+            'rules'   => $rules,
+        ]);
+    }
+
+    /**
+     * Sesuaikan status masa kerja (< 1 tahun / >= 1 tahun), jatah kuota khusus, atau TMT naker.
+     */
+    public function updateNakerTenure(Request $request): JsonResponse
+    {
+        if (!$this->isCutiManager($request->user())) {
+            return response()->json(['message' => 'Hanya Desk Control (DC), SPV, atau Admin yang berhak mengatur jatah kuota naker.'], 403);
+        }
+
+        $validated = $request->validate([
+            'items'                       => ['nullable', 'array', 'min:1'],
+            'items.*.kuota_id'            => ['nullable', 'integer'],
+            'items.*.user_id'             => ['nullable', 'integer'],
+            'items.*.nama'                => ['nullable', 'string', 'max:255'],
+            'items.*.join_date'           => ['nullable', 'date'],
+            'items.*.is_below_min_tenure' => ['nullable', 'boolean'],
+            'items.*.custom_hak_cuti'     => ['nullable', 'integer', 'min:0', 'max:60'],
+            'items.*.reset_to_standard'   => ['nullable', 'boolean'],
+            'kuota_id'                    => ['nullable', 'integer'],
+            'user_id'                     => ['nullable', 'integer'],
+            'nama'                        => ['nullable', 'string', 'max:255'],
+            'join_date'                   => ['nullable', 'date'],
+            'is_below_min_tenure'         => ['nullable', 'boolean'],
+            'custom_hak_cuti'             => ['nullable', 'integer', 'min:0', 'max:60'],
+            'reset_to_standard'           => ['nullable', 'boolean'],
+        ]);
+
+        if (!empty($validated['items'])) {
+            $items = $validated['items'];
+        } else {
+            $single = [];
+            foreach (['kuota_id', 'user_id', 'nama', 'join_date', 'is_below_min_tenure', 'custom_hak_cuti', 'reset_to_standard'] as $f) {
+                if ($request->has($f)) {
+                    $single[$f] = $validated[$f] ?? null;
+                }
+            }
+            $items = [$single];
+        }
+
+        $rules = $this->ruleService->getRules();
+        $fallbackYear = $this->resolveRequestYear($request);
+        $updatedRows = [];
+
+        DB::beginTransaction();
+        try {
+            foreach ($items as $item) {
+                $kuota = null;
+                if (!empty($item['kuota_id'])) {
+                    $kuota = CutiKuota::find($item['kuota_id']);
+                }
+                if (!$kuota && !empty($item['user_id'])) {
+                    $kuota = CutiKuota::where('tahun', $fallbackYear)->where('user_id', $item['user_id'])->first();
+                }
+                if (!$kuota && !empty($item['nama'])) {
+                    $norm = $this->normalizeName($item['nama']);
+                    $kuota = CutiKuota::where('tahun', $fallbackYear)->whereRaw('LOWER(TRIM(nama)) = ?', [$norm])->first();
+                }
+
+                $user = null;
+                if (!empty($item['user_id'])) {
+                    $user = User::with('roles')->find($item['user_id']);
+                } elseif ($kuota?->user_id) {
+                    $user = User::with('roles')->find($kuota->user_id);
+                } elseif (!empty($item['nama'])) {
+                    $user = $this->ruleService->resolveMatchedUser($item['nama']);
+                }
+
+                if (!$kuota && ($user || !empty($item['nama']))) {
+                    $kuota = $this->ensureKuotaForNaker(
+                        $user?->name ?: (string)$item['nama'],
+                        $user,
+                        $user?->jabatan,
+                        $fallbackYear
+                    );
+                }
+
+                if (!$kuota) {
+                    continue;
+                }
+
+                $sharedFields = [];
+                if (array_key_exists('join_date', $item)) {
+                    $joinDate = $this->ruleService->parseJoinDate($item['join_date']);
+                    $kuota->join_date = $joinDate;
+                    $sharedFields['join_date'] = $joinDate;
+                    if ($user) {
+                        $user->join_date = $joinDate;
+                        $user->save();
+                    }
+                }
+
+                if (!empty($item['reset_to_standard'])) {
+                    $kuota->is_below_min_tenure = false;
+                    $kuota->custom_hak_cuti = null;
+                    $sharedFields['is_below_min_tenure'] = false;
+                    $sharedFields['custom_hak_cuti'] = null;
+                } else {
+                    if (array_key_exists('is_below_min_tenure', $item)) {
+                        $below = (bool)$item['is_below_min_tenure'];
+                        $kuota->is_below_min_tenure = $below;
+                        if ($below) {
+                            $kuota->custom_hak_cuti = null;
+                        } elseif (!array_key_exists('custom_hak_cuti', $item)) {
+                            $tmtCheck = $this->ruleService->evaluateEligibility($kuota->join_date, $rules, null, false, null);
+                            $kuota->custom_hak_cuti = $tmtCheck['eligible'] ? null : (int)$rules['annual_quota'];
+                        }
+                        $sharedFields['is_below_min_tenure'] = $kuota->is_below_min_tenure;
+                        $sharedFields['custom_hak_cuti'] = $kuota->custom_hak_cuti;
+                    }
+
+                    if (array_key_exists('custom_hak_cuti', $item)) {
+                        $cHak = $item['custom_hak_cuti'];
+                        $kuota->custom_hak_cuti = $cHak === null ? null : max(0, min(60, (int)$cHak));
+                        if ($kuota->custom_hak_cuti !== null && $kuota->custom_hak_cuti > 0) {
+                            $kuota->is_below_min_tenure = false;
+                        }
+                        $sharedFields['custom_hak_cuti'] = $kuota->custom_hak_cuti;
+                        $sharedFields['is_below_min_tenure'] = $kuota->is_below_min_tenure;
+                    }
+                }
+
+                $eval = $this->ruleService->evaluateKuota($kuota, $rules);
+                $expectedHak = (int)$eval['hak_cuti'];
+                $diambil = max(0, (int)$kuota->cuti_diambil);
+                $expectedSisa = max(0, $expectedHak - $diambil);
+                $status = $this->ruleService->computeStatusLabel($eval['eligible'], $expectedSisa);
+
+                $kuota->hak_cuti = $expectedHak;
+                $kuota->sisa_cuti = $expectedSisa;
+                $kuota->status_cuti = $status;
+                $kuota->keterangan = $status;
+                if ($user && !$kuota->user_id) {
+                    $kuota->user_id = $user->id;
+                }
+                $kuota->save();
+
+                if (!empty($sharedFields)) {
+                    $this->syncSiblingKuotaFields($kuota, $sharedFields, true, $rules);
+                }
+
+                $updatedRows[] = $this->ruleService->decorateKuotaForApi($kuota, $rules);
+            }
+            DB::commit();
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            return response()->json(['message' => 'Gagal menyimpan penyesuaian kuota naker: ' . $e->getMessage()], 422);
+        }
+
+        return response()->json([
+            'message' => count($updatedRows) > 1
+                ? count($updatedRows) . ' data jatah kuota naker berhasil diperbarui.'
+                : 'Penyesuaian jatah kuota naker berhasil disimpan.',
+            'data'    => count($updatedRows) === 1 ? $updatedRows[0] : $updatedRows,
+        ]);
+    }
+
+    /**
+     * ACC Perusahaan (Forecast -> Jadwal Actual)
+     */
+    public function batchApproveCompany(Request $request): JsonResponse
+    {
+        $currentUser = $request->user();
+        if (!$this->isCutiManager($currentUser)) {
+            return response()->json(['message' => 'Hanya petugas Desk Control (DC), SPV, atau Admin yang berhak mengesahkan jadwal Actual.'], 403);
+        }
+
+        $nowWib = Carbon::now('Asia/Jakarta');
+        $month = (int)$request->input('month', $nowWib->month);
+        $year = (int)$request->input('year', $nowWib->year);
+        $requestIds = $request->input('request_ids');
+
+        $query = CutiRequest::whereIn('status', ['APPROVED_SESUAI', 'APPROVED_SWITCH'])
+            ->where('company_approved', false);
+
+        if (!empty($requestIds) && is_array($requestIds)) {
+            $query->whereIn('id', $requestIds);
+        } else {
+            $dtStart = Carbon::createFromDate($year, $month, 1)->startOfMonth();
+            $dtEnd = Carbon::createFromDate($year, $month, 1)->endOfMonth();
+            $query->where(function ($q) use ($dtStart, $dtEnd) {
+                $q->whereBetween('start_date', [$dtStart->format('Y-m-d'), $dtEnd->format('Y-m-d')])
+                  ->orWhereBetween('end_date', [$dtStart->format('Y-m-d'), $dtEnd->format('Y-m-d')])
+                  ->orWhere(function ($sub) use ($dtStart, $dtEnd) {
+                      $sub->where('start_date', '<=', $dtStart->format('Y-m-d'))
+                          ->where('end_date', '>=', $dtEnd->format('Y-m-d'));
+                  });
+            });
+        }
+
+        $count = $query->update([
+            'company_approved'    => true,
+            'company_approved_at' => now(),
+            'company_approved_by' => $currentUser?->id,
+            'company_notes'       => $request->input('notes') ?: 'Disetujui Resmi oleh Manajemen Perusahaan',
+        ]);
+
+        return response()->json([
+            'success'        => true,
+            'message'        => "Berhasil mengesahkan {$count} jadwal Forecast menjadi Jadwal Actual (ACC Perusahaan).",
+            'affected_count' => $count,
+        ]);
+    }
+
+    /**
+     * Perbarui identitas operasional Naker (No Akun Finger, Team Leader, Gender, Layanan)
+     * secara satuan maupun massal per Layanan, tersinkronisasi antara CutiKuota dan User.
+     */
+    public function updateNakerProfile(Request $request): JsonResponse
+    {
+        if (!$this->isCutiManager($request->user())) {
+            return response()->json(['message' => 'Hanya Desk Control (DC), SPV, atau Admin yang berhak mengubah profil operasional naker.'], 403);
+        }
+
+        $validated = $request->validate([
+            'kuota_id'     => ['nullable', 'integer'],
+            'user_id'      => ['nullable', 'integer'],
+            'nama'         => ['nullable', 'string', 'max:255'],
+            'finger_id'    => ['nullable', 'string', 'max:50'],
+            'team_leader'  => ['nullable', 'string', 'max:255'],
+            'gender'       => ['nullable', 'string', 'in:PRIA,WANITA,LAKI-LAKI,PEREMPUAN,'],
+            'layanan'      => ['nullable', 'string', 'max:255'],
+            'bulk_layanan' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        $fallbackYear = $this->resolveRequestYear($request);
+
+        // Mode Bulk Team Leader per Layanan
+        if (!empty($validated['bulk_layanan'])) {
+            $this->syncOperationalUsersKuota($fallbackYear);
+            $targetLayanan = trim((string)$validated['bulk_layanan']);
+            $tlVal = trim((string)($validated['team_leader'] ?? '')) ?: null;
+
+            $kuotas = CutiKuota::where('tahun', '>=', $this->currentWibYear())
+                ->where('layanan', $targetLayanan)
+                ->get();
+
+            $updated = 0;
+            $updatedUserIds = [];
+            DB::beginTransaction();
+            try {
+                foreach ($kuotas as $k) {
+                    $k->team_leader = $tlVal;
+                    $k->save();
+                    if ((int)$k->tahun === $fallbackYear) {
+                        $updated++;
+                    }
+                    if ($k->user_id) {
+                        $updatedUserIds[] = $k->user_id;
+                    }
+                }
+                if (!empty($updatedUserIds)) {
+                    User::whereIn('id', array_values(array_unique($updatedUserIds)))->update(['team_leader' => $tlVal]);
+                }
+                DB::commit();
+            } catch (\Throwable $e) {
+                DB::rollBack();
+                return response()->json(['message' => 'Gagal menerapkan Team Leader massal: ' . $e->getMessage()], 422);
+            }
+
+            return response()->json([
+                'success'        => true,
+                'affected_count' => $updated,
+                'message'        => $tlVal
+                    ? "Team Leader '{$tlVal}' berhasil ditetapkan ke {$updated} naker pada layanan {$targetLayanan}."
+                    : "Team Leader dikosongkan untuk {$updated} naker pada layanan {$targetLayanan}.",
+            ]);
+        }
+
+        // Mode Single Naker
+        $kuota = null;
+        if (!empty($validated['kuota_id'])) {
+            $kuota = CutiKuota::find($validated['kuota_id']);
+        }
+        if (!$kuota && !empty($validated['user_id'])) {
+            $kuota = CutiKuota::where('tahun', $fallbackYear)->where('user_id', $validated['user_id'])->first();
+        }
+        if (!$kuota && !empty($validated['nama'])) {
+            $norm = $this->normalizeName($validated['nama']);
+            $kuota = CutiKuota::where('tahun', $fallbackYear)->whereRaw('LOWER(TRIM(nama)) = ?', [$norm])->first();
+        }
+
+        $user = null;
+        if (!empty($validated['user_id'])) {
+            $user = User::with('roles')->find($validated['user_id']);
+        } elseif ($kuota?->user_id) {
+            $user = User::with('roles')->find($kuota->user_id);
+        } elseif (!empty($validated['nama'])) {
+            $user = $this->ruleService->resolveMatchedUser($validated['nama']);
+        }
+
+        if (!$kuota && ($user || !empty($validated['nama']))) {
+            $kuota = $this->ensureKuotaForNaker(
+                $user?->name ?: (string)$validated['nama'],
+                $user,
+                $validated['layanan'] ?? $user?->jabatan,
+                $fallbackYear
+            );
+        }
+
+        if (!$kuota) {
+            return response()->json(['message' => 'Data naker tidak ditemukan.'], 404);
+        }
+
+        DB::beginTransaction();
+        try {
+            $sharedProfileFields = [];
+            if (array_key_exists('finger_id', $validated)) {
+                $finger = trim((string)($validated['finger_id'] ?? '')) ?: null;
+                $kuota->finger_id = $finger;
+                $sharedProfileFields['finger_id'] = $finger;
+                if ($user) {
+                    $user->finger_id = $finger;
+                }
+            }
+            if (array_key_exists('team_leader', $validated)) {
+                $tl = trim((string)($validated['team_leader'] ?? '')) ?: null;
+                $kuota->team_leader = $tl;
+                $sharedProfileFields['team_leader'] = $tl;
+                if ($user) {
+                    $user->team_leader = $tl;
+                }
+            }
+            if (!empty($validated['gender'])) {
+                $g = strtoupper(trim((string)$validated['gender']));
+                if ($g === 'LAKI-LAKI') $g = 'PRIA';
+                if ($g === 'PEREMPUAN') $g = 'WANITA';
+                $kuota->gender = $g;
+                $sharedProfileFields['gender'] = $g;
+                if ($user) {
+                    $user->gender = $g;
+                }
+            }
+            if (!empty($validated['layanan'])) {
+                $lay = trim((string)$validated['layanan']);
+                $kuota->layanan = $lay;
+                $sharedProfileFields['layanan'] = $lay;
+                if ($user) {
+                    $user->jabatan = $lay;
+                }
+            }
+
+            if ($user) {
+                if (!$kuota->user_id) {
+                    $kuota->user_id = $user->id;
+                }
+                $user->save();
+            }
+            $kuota->save();
+            if (!empty($sharedProfileFields)) {
+                $this->syncSiblingKuotaFields($kuota, $sharedProfileFields, false);
+            }
+            DB::commit();
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            return response()->json(['message' => 'Gagal memperbarui profil naker: ' . $e->getMessage()], 422);
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => "Data operasional {$kuota->nama} berhasil diperbarui.",
+            'data'    => $this->ruleService->decorateKuotaForApi($kuota, null, $user),
+        ]);
+    }
+}

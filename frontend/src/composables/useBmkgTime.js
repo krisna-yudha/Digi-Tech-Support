@@ -21,8 +21,8 @@ const showSecondsInTitle = ref(localStorage.getItem('bmkg_title_seconds') !== 'f
 // Mode tampilan judul tab browser: 'time_only' (Waktu Saja) atau 'time_with_app' (Waktu + TS Monitoring)
 const titleMode = ref(localStorage.getItem('bmkg_title_mode') || 'time_only');
 
-// Fase inisialisasi awal (60 detik) agar preview tab browser menangkap title aplikasi ("TS Monitoring") terlebih dahulu
-const isInitialTitlePhase = ref(true);
+// Fase inisialisasi awal (langsung false agar tab title menampilkan Time : (waktu) seketika)
+const isInitialTitlePhase = ref(false);
 let initialTitleTimeout = null;
 
 function skipInitialTitlePhase() {
