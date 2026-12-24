@@ -33,6 +33,15 @@ class CutiFinalScheduleController extends Controller
         return $user && ($user->hasRole('DC') || $user->hasRole('SPV') || $user->hasRole('Admin'));
     }
 
+    private function isWeekRestrictedRole($user): bool
+    {
+        // Pembatasan tampilan per-minggu hanya berlaku untuk role Agent.
+        // Role TS, DC, SPV, Admin tetap melihat jadwal penuh seperti biasa.
+        return $user
+            && !$this->isManager($user)
+            && !$user->hasRole('TS');
+    }
+
     /**
      * Daftar jadwal final yang telah di-upload DC.
      */
@@ -334,6 +343,7 @@ class CutiFinalScheduleController extends Controller
     {
         $user = $request->user();
         $isManager = $this->isManager($user);
+        $isWeekLocked = $this->isWeekRestrictedRole($user);
 
         $nowWib = Carbon::now('Asia/Jakarta');
         $year = (int)($request->input('year') ?? $request->input('tahun') ?? $nowWib->year);
@@ -345,7 +355,7 @@ class CutiFinalScheduleController extends Controller
             $month = (int)$nowWib->month;
         }
 
-        $availablePeriods = CutiFinalSchedule::query()
+        $allAvailablePeriods = CutiFinalSchedule::query()
             ->where('imported_nakers_count', '>', 0)
             ->select('tahun', 'bulan')
             ->distinct()
@@ -363,6 +373,10 @@ class CutiFinalScheduleController extends Controller
             ->values()
             ->all();
 
+        if ($isWeekLocked) {
+            return $this->buildLockedAgentMatrixResponse($request, $user, $year, $month, $nowWib, $allAvailablePeriods);
+        }
+
         $specificScheduleId = ($isManager && $request->filled('final_schedule_id'))
             ? (int)$request->input('final_schedule_id')
             : null;
@@ -374,10 +388,10 @@ class CutiFinalScheduleController extends Controller
         } elseif (
             $resolved['entries']->isEmpty()
             && $request->boolean('auto', false)
-            && !empty($availablePeriods)
+            && !empty($allAvailablePeriods)
         ) {
-            $year = $availablePeriods[0]['tahun'];
-            $month = $availablePeriods[0]['bulan'];
+            $year = $allAvailablePeriods[0]['tahun'];
+            $month = $allAvailablePeriods[0]['bulan'];
             $resolved = $this->importService->resolveActiveScheduleEntries($year, $month);
         }
 
@@ -393,8 +407,9 @@ class CutiFinalScheduleController extends Controller
             $fallbackLay = trim((string)($user->jabatan ?? ''));
             return response()->json([
                 'has_schedule'       => false,
+                'schedule_locked'    => false,
                 'schedule'           => null,
-                'available_periods'  => $availablePeriods,
+                'available_periods'  => $allAvailablePeriods,
                 'month'              => $month,
                 'year'               => $year,
                 'month_name'         => $monthName,
@@ -402,7 +417,12 @@ class CutiFinalScheduleController extends Controller
                 'dates'              => $calendar['dates'],
                 'weeks'              => $calendar['weeks'],
                 'default_week_index' => $calendar['default_week_index'],
+                'default_week_key'   => "{$year}-{$month}-w{$calendar['default_week_index']}",
+                'is_h2_window'       => false,
+                'is_month_end_h2'    => false,
+                'is_week_locked'     => false,
                 'user_layanan'       => $fallbackLay,
+                'total_in_layanan'   => 0,
                 'is_layanan_locked'  => !$isManager,
                 'my_entry'           => null,
                 'layanans'           => [],
@@ -412,12 +432,345 @@ class CutiFinalScheduleController extends Controller
             ]);
         }
 
-        // Tentukan cakupan layanan:
-        // - Non-manager (Agent / TS): WAJIB terkunci pada layanan user tersebut ("all naker pada layanan agent tersebut")
-        // - Manager (DC / SPV / Admin): dapat memilih layanan atau melihat semua
-        $userMatch = $this->importService->resolveUserMatchedLayanan($user, $entries);
-        $isLayananLocked = !$isManager;
+        $reqLayanan = $isManager ? trim((string)$request->input('layanan', '')) : '';
+        $scoped = $this->resolveScopedEntriesForUser($user, $entries, !$isManager, $reqLayanan);
+        $scopedEntries = $scoped['scoped_entries'];
+        $availableLayanans = $scoped['available_layanans'];
+        $activeLayananLabel = $scoped['active_layanan_label'];
 
+        $teamLeaders = $this->extractTeamLeaders($scopedEntries);
+        $filtered = $this->filterEntries($scopedEntries, $request);
+
+        $shiftCodesSeen = [];
+        $nakersList = [];
+        foreach ($filtered as $idx => $entry) {
+            $row = $this->formatMatrixEntry($entry, $idx + 1, $user, $year, $month, $calendar['dates']);
+            foreach ($row['days'] as $code) {
+                if ($code !== '') {
+                    $shiftCodesSeen[$code] = true;
+                }
+            }
+            $nakersList[] = $row;
+        }
+
+        $myEntryFormatted = $scoped['self_entry']
+            ? $this->formatMatrixEntry($scoped['self_entry'], 0, $user, $year, $month, $calendar['dates'])
+            : collect($nakersList)->firstWhere('is_me', true);
+
+        return response()->json([
+            'has_schedule'       => true,
+            'schedule_locked'    => false,
+            'schedule'           => $this->formatScheduleHeader($schedule),
+            'available_periods'  => $allAvailablePeriods,
+            'month'              => $month,
+            'year'               => $year,
+            'month_name'         => $monthName,
+            'days_in_month'      => count($calendar['dates']),
+            'dates'              => $calendar['dates'],
+            'weeks'              => $calendar['weeks'],
+            'default_week_index' => $calendar['default_week_index'],
+            'default_week_key'   => "{$year}-{$month}-w{$calendar['default_week_index']}",
+            'is_h2_window'       => false,
+            'is_month_end_h2'    => false,
+            'is_week_locked'     => false,
+            'user_layanan'       => $activeLayananLabel,
+            'total_in_layanan'   => $scopedEntries->count(),
+            'is_layanan_locked'  => !$isManager,
+            'my_entry'           => $myEntryFormatted,
+            'layanans'           => $availableLayanans,
+            'team_leaders'       => $teamLeaders,
+            'shift_codes'        => array_keys($shiftCodesSeen),
+            'nakers'             => $nakersList,
+        ]);
+    }
+
+    /**
+     * Mode khusus Role Agent:
+     * - Minggu yang sudah & sedang berjalan tetap ditampilkan secara kumulatif (Minggu 1 s/d Minggu berjalan).
+     * - Minggu berikutnya baru terbuka H-2 sebelum minggu berjalan berakhir (sisa <= 2 hari).
+     * - Pada H-2 akhir bulan, Minggu 1 bulan berikutnya ikut tampil.
+     * - Bulan yang sudah lewat tetap dapat dilihat penuh; bulan depan sebelum H-2 akhir bulan terkunci.
+     */
+    private function buildLockedAgentMatrixResponse(
+        Request $request,
+        $user,
+        int $reqYear,
+        int $reqMonth,
+        Carbon $nowWib,
+        array $allAvailablePeriods
+    ): JsonResponse {
+        $vis = $this->importService->computeAgentWeekVisibility($nowWib);
+        $curY = $vis['current_year'];
+        $curM = $vis['current_month'];
+        $nextY = $vis['next_year'];
+        $nextM = $vis['next_month'];
+        $curYm = $curY * 12 + $curM;
+
+        $agentAvailablePeriods = array_values(array_filter($allAvailablePeriods, function ($ap) use ($curYm, $nextY, $nextM, $vis) {
+            $apYm = ((int)$ap['tahun']) * 12 + ((int)$ap['bulan']);
+            if ($apYm <= $curYm) {
+                return true;
+            }
+            return $vis['is_month_end_h2'] && (int)$ap['tahun'] === $nextY && (int)$ap['bulan'] === $nextM;
+        }));
+
+        if ($request->boolean('auto', false) || (!$request->filled('month') && !$request->filled('year'))) {
+            $hasCurUploaded = collect($agentAvailablePeriods)->contains(fn($ap) => (int)$ap['tahun'] === $curY && (int)$ap['bulan'] === $curM);
+            if ($hasCurUploaded || empty($agentAvailablePeriods)) {
+                $year = $curY;
+                $month = $curM;
+            } else {
+                // Fallback auto hanya ke periode yang diizinkan (bulan lalu atau H-2 bulan depan)
+                $year = (int)$agentAvailablePeriods[0]['tahun'];
+                $month = (int)$agentAvailablePeriods[0]['bulan'];
+            }
+        } else {
+            $year = $reqYear;
+            $month = $reqMonth;
+        }
+
+        $reqYm = $year * 12 + $month;
+        $isPastReq = ($reqYm < $curYm);
+        $isCurrentReq = ($reqYm === $curYm);
+        $isAllowedNextReq = ($vis['is_month_end_h2'] && $year === $nextY && $month === $nextM);
+
+        $fallbackLay = trim((string)($user->jabatan ?? ''));
+        $monthName = (self::MONTH_NAMES_ID[$month] ?? (string)$month) . ' ' . $year;
+
+        if (!$isPastReq && !$isCurrentReq && !$isAllowedNextReq) {
+            return response()->json([
+                'has_schedule'       => false,
+                'schedule_locked'    => true,
+                'lock_message'       => 'Jadwal bulan berikutnya otomatis dibuka mulai H-2 sebelum akhir bulan.',
+                'schedule'           => null,
+                'available_periods'  => $agentAvailablePeriods,
+                'month'              => $month,
+                'year'               => $year,
+                'month_name'         => $monthName,
+                'days_in_month'      => 0,
+                'dates'              => [],
+                'weeks'              => [],
+                'default_week_index' => 1,
+                'default_week_key'   => null,
+                'is_h2_window'       => $vis['is_h2_window'],
+                'is_month_end_h2'    => $vis['is_month_end_h2'],
+                'is_week_locked'     => true,
+                'user_layanan'       => $fallbackLay,
+                'total_in_layanan'   => 0,
+                'is_layanan_locked'  => true,
+                'my_entry'           => null,
+                'layanans'           => [],
+                'team_leaders'       => [],
+                'shift_codes'        => [],
+                'nakers'             => [],
+            ]);
+        }
+
+        if ($isPastReq) {
+            $pastCal = $this->importService->buildMonthCalendarAndWeeks($year, $month);
+            $visibleWeeks = $pastCal['weeks'];
+        } elseif ($isAllowedNextReq && $vis['next_month_week']) {
+            $visibleWeeks = [$vis['next_month_week']];
+        } else {
+            $visibleWeeks = $vis['allowed_weeks'];
+        }
+
+        $periodBuckets = [];
+        foreach ($visibleWeeks as $wk) {
+            $wkY = (int)($wk['year'] ?? $year);
+            $wkM = (int)($wk['month'] ?? $month);
+            $pKey = "{$wkY}-{$wkM}";
+            if (!isset($periodBuckets[$pKey])) {
+                $periodBuckets[$pKey] = ['year' => $wkY, 'month' => $wkM, 'weeks' => []];
+            }
+            $periodBuckets[$pKey]['weeks'][] = $wk['week_key'];
+        }
+
+        $visibleDates = [];
+        $nakerMerged = [];
+        $myEntryMerged = null;
+        $primarySchedule = null;
+        $primaryLayananLabel = $fallbackLay;
+        $primaryTotalInLayanan = 0;
+        $allTeamLeaders = [];
+        $shiftCodesSeen = [];
+        $weekHasScheduleMap = [];
+
+        foreach ($periodBuckets as $bucket) {
+            $bY = $bucket['year'];
+            $bM = $bucket['month'];
+            $bWeekKeys = $bucket['weeks'];
+
+            $bCal = $this->importService->buildMonthCalendarAndWeeks($bY, $bM);
+            $bDates = array_values(array_filter(
+                $bCal['dates'],
+                fn($d) => in_array($d['week_key'] ?? '', $bWeekKeys, true)
+            ));
+            foreach ($bDates as $bd) {
+                $visibleDates[] = $bd;
+            }
+
+            $res = $this->importService->resolveActiveScheduleEntries($bY, $bM);
+            $bSchedule = $res['schedule'];
+            $bEntries = $res['entries'];
+
+            if (!$bSchedule || $bEntries->isEmpty()) {
+                foreach ($bWeekKeys as $wkKey) {
+                    $weekHasScheduleMap[$wkKey] = false;
+                }
+                continue;
+            }
+
+            $this->importService->overlayActiveCtdOntoEntries($bEntries, $bY, $bM);
+            if ($primarySchedule === null || ($bY === $year && $bM === $month)) {
+                $primarySchedule = $bSchedule;
+            }
+
+            $scoped = $this->resolveScopedEntriesForUser($user, $bEntries, true, null);
+            $bScopedEntries = $scoped['scoped_entries'];
+            if ($scoped['active_layanan_label'] !== '' && ($primaryLayananLabel === $fallbackLay || ($bY === $year && $bM === $month))) {
+                $primaryLayananLabel = $scoped['active_layanan_label'];
+                $primaryTotalInLayanan = $bScopedEntries->count();
+            }
+
+            foreach ($bWeekKeys as $wkKey) {
+                $weekHasScheduleMap[$wkKey] = true;
+            }
+
+            foreach ($this->extractTeamLeaders($bScopedEntries) as $tl) {
+                $allTeamLeaders[strtolower($tl)] = $tl;
+            }
+
+            $bFiltered = $this->filterEntries($bScopedEntries, $request);
+            foreach ($bFiltered as $entry) {
+                $row = $this->formatMatrixEntry($entry, 0, $user, $bY, $bM, $bDates);
+                $mergeKey = $this->ruleService->normalizeName((string)$entry->nama) ?: ('e-' . $entry->id);
+
+                if (!isset($nakerMerged[$mergeKey])) {
+                    $nakerMerged[$mergeKey] = $row;
+                    $nakerMerged[$mergeKey]['visible_in_weeks'] = $bWeekKeys;
+                } else {
+                    foreach ($row['days'] as $dk => $dv) {
+                        $nakerMerged[$mergeKey]['days'][$dk] = $dv;
+                    }
+                    foreach (($row['days_by_date'] ?? []) as $dStr => $dv) {
+                        $nakerMerged[$mergeKey]['days_by_date'][$dStr] = $dv;
+                    }
+                    $nakerMerged[$mergeKey]['visible_in_weeks'] = array_values(array_unique(array_merge(
+                        $nakerMerged[$mergeKey]['visible_in_weeks'] ?? [],
+                        $bWeekKeys
+                    )));
+                    if ($row['is_me']) {
+                        $nakerMerged[$mergeKey]['is_me'] = true;
+                    }
+                }
+
+                foreach ($row['days'] as $code) {
+                    if ($code !== '') {
+                        $shiftCodesSeen[$code] = true;
+                    }
+                }
+            }
+
+            if ($scoped['self_entry']) {
+                $selfRow = $this->formatMatrixEntry($scoped['self_entry'], 0, $user, $bY, $bM, $bDates);
+                if ($myEntryMerged === null) {
+                    $myEntryMerged = $selfRow;
+                } else {
+                    foreach ($selfRow['days'] as $dk => $dv) {
+                        $myEntryMerged['days'][$dk] = $dv;
+                    }
+                    foreach (($selfRow['days_by_date'] ?? []) as $dStr => $dv) {
+                        $myEntryMerged['days_by_date'][$dStr] = $dv;
+                    }
+                }
+            }
+        }
+
+        $enrichedWeeks = array_map(function ($wk) use ($weekHasScheduleMap) {
+            $wk['has_schedule'] = (bool)($weekHasScheduleMap[$wk['week_key']] ?? false);
+            return $wk;
+        }, $visibleWeeks);
+
+        $anyWeekHasSchedule = collect($enrichedWeeks)->contains(fn($w) => !empty($w['has_schedule']));
+        if (!$anyWeekHasSchedule) {
+            return response()->json([
+                'has_schedule'       => false,
+                'schedule_locked'    => false,
+                'schedule'           => null,
+                'available_periods'  => $agentAvailablePeriods,
+                'month'              => $month,
+                'year'               => $year,
+                'month_name'         => $monthName,
+                'days_in_month'      => count($visibleDates),
+                'dates'              => $visibleDates,
+                'weeks'              => $enrichedWeeks,
+                'default_week_index' => $enrichedWeeks[0]['week_index'] ?? 1,
+                'default_week_key'   => $enrichedWeeks[0]['week_key'] ?? null,
+                'is_h2_window'       => $vis['is_h2_window'],
+                'is_month_end_h2'    => $vis['is_month_end_h2'],
+                'is_week_locked'     => true,
+                'user_layanan'       => $primaryLayananLabel,
+                'total_in_layanan'   => 0,
+                'is_layanan_locked'  => true,
+                'my_entry'           => null,
+                'layanans'           => [],
+                'team_leaders'       => [],
+                'shift_codes'        => [],
+                'nakers'             => [],
+            ]);
+        }
+
+        $nakersList = collect(array_values($nakerMerged))
+            ->sortBy('nama', SORT_NATURAL | SORT_FLAG_CASE)
+            ->values()
+            ->map(function ($row, $idx) {
+                $row['no'] = $idx + 1;
+                return $row;
+            })
+            ->all();
+
+        if ($myEntryMerged === null) {
+            $myEntryMerged = collect($nakersList)->firstWhere('is_me', true);
+        }
+
+        $defaultWeek = collect($enrichedWeeks)->first(fn($w) => !empty($w['is_current_week']) && !empty($w['has_schedule']))
+            ?? collect($enrichedWeeks)->last(fn($w) => !empty($w['has_schedule']))
+            ?? $enrichedWeeks[0];
+
+        $teamLeaders = array_values($allTeamLeaders);
+        sort($teamLeaders, SORT_NATURAL | SORT_FLAG_CASE);
+
+        return response()->json([
+            'has_schedule'       => true,
+            'schedule_locked'    => false,
+            'schedule'           => $primarySchedule ? $this->formatScheduleHeader($primarySchedule) : null,
+            'available_periods'  => $agentAvailablePeriods,
+            'month'              => $month,
+            'year'               => $year,
+            'month_name'         => $monthName,
+            'days_in_month'      => count($visibleDates),
+            'dates'              => $visibleDates,
+            'weeks'              => $enrichedWeeks,
+            'default_week_index' => $defaultWeek['week_index'] ?? 1,
+            'default_week_key'   => $defaultWeek['week_key'] ?? null,
+            'is_h2_window'       => $vis['is_h2_window'],
+            'is_month_end_h2'    => $vis['is_month_end_h2'],
+            'is_week_locked'     => true,
+            'user_layanan'       => $primaryLayananLabel,
+            'total_in_layanan'   => $primaryTotalInLayanan,
+            'is_layanan_locked'  => true,
+            'my_entry'           => $myEntryMerged,
+            'layanans'           => $primaryLayananLabel !== '' ? [$primaryLayananLabel] : [],
+            'team_leaders'       => $teamLeaders,
+            'shift_codes'        => array_keys($shiftCodesSeen),
+            'nakers'             => $nakersList,
+        ]);
+    }
+
+    private function resolveScopedEntriesForUser($user, $entries, bool $isLayananLocked, ?string $reqLayanan): array
+    {
+        $userMatch = $this->importService->resolveUserMatchedLayanan($user, $entries);
         $allScheduleLayanans = $entries->pluck('layanan')
             ->filter(fn($l) => trim((string)$l) !== '')
             ->unique()
@@ -425,7 +778,6 @@ class CutiFinalScheduleController extends Controller
             ->values()
             ->all();
 
-        $activeLayananLabel = '';
         if ($isLayananLocked) {
             $targetNormLay = $userMatch['norm_layanan'];
             $activeLayananLabel = $userMatch['layanan'];
@@ -445,7 +797,7 @@ class CutiFinalScheduleController extends Controller
             }
             $availableLayanans = $activeLayananLabel !== '' ? [$activeLayananLabel] : [];
         } else {
-            $reqLayanan = trim((string)$request->input('layanan', ''));
+            $reqLayanan = trim((string)$reqLayanan);
             $availableLayanans = $allScheduleLayanans;
             if ($reqLayanan !== '' && strtoupper($reqLayanan) !== 'ALL LAYANAN') {
                 $reqNormLay = $this->importService->normalizeLayananKey($reqLayanan);
@@ -457,55 +809,31 @@ class CutiFinalScheduleController extends Controller
             }
         }
 
-        $teamLeaders = $scopedEntries->pluck('team_leader')
+        return [
+            'scoped_entries'       => $scopedEntries,
+            'available_layanans'   => $availableLayanans,
+            'active_layanan_label' => $activeLayananLabel,
+            'self_entry'           => $userMatch['self_entry'],
+        ];
+    }
+
+    private function extractTeamLeaders($scopedEntries): array
+    {
+        return $scopedEntries->pluck('team_leader')
             ->map(fn($tl) => trim((string)$tl))
             ->filter(fn($tl) => $tl !== '' && $tl !== '0')
             ->unique(fn($tl) => strtolower($tl))
             ->sort()
             ->values()
             ->all();
+    }
 
-        $normCaller = $this->ruleService->normalizeName($user->name);
-        $callerEmailLocal = strtolower(trim(explode('@', (string)$user->email)[0] ?? ''));
-
-        $formatEntry = function (CutiFinalScheduleEntry $e, int $no) use ($user, $normCaller, $callerEmailLocal): array {
-            $isMe = ($e->user_id && (int)$e->user_id === (int)$user->id)
-                || ($normCaller !== '' && $e->norm_nama === $normCaller)
-                || ($callerEmailLocal !== '' && strtolower(trim((string)$e->username_sip)) === $callerEmailLocal);
-
-            return [
-                'no'               => $no,
-                'id'               => $e->id,
-                'user_id'          => $e->user_id,
-                'is_me'            => $isMe,
-                'nama'             => $e->nama,
-                'username_sip'     => $e->username_sip,
-                'finger_id'        => $e->finger_id,
-                'gender'           => $e->gender,
-                'level'            => $e->level,
-                'layanan'          => $e->layanan,
-                'team_leader'      => $e->team_leader,
-                'days'             => $e->days ?? [],
-                'shift_summary'    => $e->shift_summary ?? [],
-                'total_hari_kerja' => $e->total_hari_kerja,
-                'total_hari'       => $e->total_hari,
-                'is_resigned'      => (bool)$e->is_resigned,
-                'prev_layanan'     => $e->prev_layanan,
-                'change_status'    => $e->change_status,
-                'change_notes'     => $e->change_notes,
-            ];
-        };
-
-        $myEntryFormatted = null;
-        if ($userMatch['self_entry']) {
-            $myEntryFormatted = $formatEntry($userMatch['self_entry'], 0);
-        }
-
-        // Filter opsional Team Leader & Search
+    private function filterEntries($scopedEntries, Request $request)
+    {
         $tlFilter = strtolower(trim((string)$request->input('team_leader', '')));
         $searchFilter = strtolower(trim((string)$request->input('search', '')));
 
-        $filtered = $scopedEntries->filter(function (CutiFinalScheduleEntry $e) use ($tlFilter, $searchFilter) {
+        return $scopedEntries->filter(function (CutiFinalScheduleEntry $e) use ($tlFilter, $searchFilter) {
             if ($tlFilter !== '' && strtolower(trim((string)$e->team_leader)) !== $tlFilter) {
                 return false;
             }
@@ -519,58 +847,79 @@ class CutiFinalScheduleController extends Controller
             }
             return true;
         })->sortBy('nama', SORT_NATURAL | SORT_FLAG_CASE)->values();
+    }
 
-        $shiftCodesSeen = [];
-        $nakersList = [];
-        foreach ($filtered as $idx => $entry) {
-            $row = $formatEntry($entry, $idx + 1);
-            if ($row['is_me'] && $myEntryFormatted === null) {
-                $myEntryFormatted = $row;
+    private function formatMatrixEntry(
+        CutiFinalScheduleEntry $e,
+        int $no,
+        $user,
+        int $year,
+        int $month,
+        array $allowedDates
+    ): array {
+        $normCaller = $this->ruleService->normalizeName($user->name);
+        $callerEmailLocal = strtolower(trim(explode('@', (string)$user->email)[0] ?? ''));
+        $isMe = ($e->user_id && (int)$e->user_id === (int)$user->id)
+            || ($normCaller !== '' && $e->norm_nama === $normCaller)
+            || ($callerEmailLocal !== '' && strtolower(trim((string)$e->username_sip)) === $callerEmailLocal);
+
+        $rawDays = is_array($e->days) ? $e->days : [];
+        $filteredDays = [];
+        $daysByDate = [];
+
+        foreach ($allowedDates as $dInfo) {
+            $dayNum = (int)$dInfo['day'];
+            $dateStr = $dInfo['date'] ?? sprintf('%04d-%02d-%02d', $year, $month, $dayNum);
+            $val = $rawDays[$dayNum] ?? $rawDays[(string)$dayNum] ?? null;
+            if ($val !== null && $val !== '') {
+                $filteredDays[(string)$dayNum] = $val;
+                $daysByDate[$dateStr] = $val;
             }
-            foreach ($row['days'] as $code) {
-                if ($code !== '') {
-                    $shiftCodesSeen[$code] = true;
-                }
-            }
-            $nakersList[] = $row;
         }
 
-        return response()->json([
-            'has_schedule'       => true,
-            'schedule'           => [
-                'id'                    => $schedule->id,
-                'title'                 => $schedule->title,
-                'tahun'                 => $schedule->tahun,
-                'bulan'                 => $schedule->bulan,
-                'month_name'            => (self::MONTH_NAMES_ID[$schedule->bulan] ?? $schedule->bulan) . ' ' . $schedule->tahun,
-                'layanan'               => $schedule->layanan,
-                'source_sheet'          => $schedule->source_sheet,
-                'original_filename'     => $schedule->original_filename,
-                'mime_type'             => $schedule->mime_type,
-                'file_size'             => (int)($schedule->file_size ?? 0),
-                'has_file'              => (bool)($schedule->file_path && Storage::disk('public')->exists($schedule->file_path)),
-                'imported_nakers_count' => $schedule->imported_nakers_count,
-                'change_summary'        => $schedule->change_summary ?? null,
-                'uploader_name'         => $schedule->uploader?->name ?? 'Desk Control',
-                'uploaded_at'           => $schedule->created_at?->toIso8601String(),
-            ],
-            'available_periods'  => $availablePeriods,
-            'month'              => $month,
-            'year'               => $year,
-            'month_name'         => $monthName,
-            'days_in_month'      => count($calendar['dates']),
-            'dates'              => $calendar['dates'],
-            'weeks'              => $calendar['weeks'],
-            'default_week_index' => $calendar['default_week_index'],
-            'user_layanan'       => $activeLayananLabel,
-            'total_in_layanan'   => $scopedEntries->count(),
-            'is_layanan_locked'  => $isLayananLocked,
-            'my_entry'           => $myEntryFormatted,
-            'layanans'           => $availableLayanans,
-            'team_leaders'       => $teamLeaders,
-            'shift_codes'        => array_keys($shiftCodesSeen),
-            'nakers'             => $nakersList,
-        ]);
+        return [
+            'no'               => $no,
+            'id'               => $e->id,
+            'user_id'          => $e->user_id,
+            'is_me'            => $isMe,
+            'nama'             => $e->nama,
+            'username_sip'     => $e->username_sip,
+            'finger_id'        => $e->finger_id,
+            'gender'           => $e->gender,
+            'level'            => $e->level,
+            'layanan'          => $e->layanan,
+            'team_leader'      => $e->team_leader,
+            'days'             => $filteredDays,
+            'days_by_date'     => $daysByDate,
+            'shift_summary'    => $e->shift_summary ?? [],
+            'total_hari_kerja' => $e->total_hari_kerja,
+            'total_hari'       => $e->total_hari,
+            'is_resigned'      => (bool)$e->is_resigned,
+            'prev_layanan'     => $e->prev_layanan,
+            'change_status'    => $e->change_status,
+            'change_notes'     => $e->change_notes,
+        ];
+    }
+
+    private function formatScheduleHeader(CutiFinalSchedule $schedule): array
+    {
+        return [
+            'id'                    => $schedule->id,
+            'title'                 => $schedule->title,
+            'tahun'                 => $schedule->tahun,
+            'bulan'                 => $schedule->bulan,
+            'month_name'            => (self::MONTH_NAMES_ID[$schedule->bulan] ?? $schedule->bulan) . ' ' . $schedule->tahun,
+            'layanan'               => $schedule->layanan,
+            'source_sheet'          => $schedule->source_sheet,
+            'original_filename'     => $schedule->original_filename,
+            'mime_type'             => $schedule->mime_type,
+            'file_size'             => (int)($schedule->file_size ?? 0),
+            'has_file'              => (bool)($schedule->file_path && Storage::disk('public')->exists($schedule->file_path)),
+            'imported_nakers_count' => $schedule->imported_nakers_count,
+            'change_summary'        => $schedule->change_summary ?? null,
+            'uploader_name'         => $schedule->uploader?->name ?? 'Desk Control',
+            'uploaded_at'           => $schedule->created_at?->toIso8601String(),
+        ];
     }
 
     /**

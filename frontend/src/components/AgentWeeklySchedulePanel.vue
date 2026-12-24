@@ -8,6 +8,7 @@ import {
   computeWeeklyRowCounts,
   getFinalShiftBadgeClass,
   getFinalShiftLabel,
+  resolveShiftCodeForDate,
 } from '../utils/finalScheduleHelper';
 
 const props = defineProps({
@@ -50,17 +51,31 @@ function getDefaultNextPeriod() {
 
 const nextPeriod = computed(() => props.submissionPeriod || getDefaultNextPeriod());
 
+const isAgentWeekRestrictedDefault = computed(() => (
+  auth.hasRole('Agent')
+  && !auth.hasRole('TS')
+  && !auth.hasRole('DC')
+  && !auth.hasRole('SPV')
+  && !auth.hasRole('Admin')
+));
+
 const finalMonth = ref(currentMonthDefault);
 const finalYear = ref(currentYearDefault);
 const finalWeekIndex = ref(1);
+const finalWeekKey = ref('');
 const finalSearch = ref('');
 const finalTlFilter = ref('');
 const finalLoading = ref(false);
 const finalLoadedOnce = ref(false);
 
-const initialFallback = buildMonthWeeksFallback(currentYearDefault, currentMonthDefault);
+const initialFallback = buildMonthWeeksFallback(currentYearDefault, currentMonthDefault, {
+  cumulativeUpToCurrent: isAgentWeekRestrictedDefault.value,
+});
+finalWeekKey.value = initialFallback.defaultWeekKey;
 const finalData = ref({
   has_schedule: false,
+  schedule_locked: false,
+  lock_message: '',
   schedule: null,
   available_periods: [],
   month: currentMonthDefault,
@@ -70,6 +85,10 @@ const finalData = ref({
   dates: initialFallback.dates,
   weeks: initialFallback.weeks,
   default_week_index: initialFallback.defaultWeekIndex,
+  default_week_key: initialFallback.defaultWeekKey,
+  is_h2_window: false,
+  is_month_end_h2: false,
+  is_week_locked: isAgentWeekRestrictedDefault.value,
   user_layanan: auth.userLayanan || '',
   total_in_layanan: 0,
   is_layanan_locked: true,
@@ -87,14 +106,29 @@ const isFinalNextMonth = computed(
   () => Number(finalMonth.value) === Number(nextPeriod.value.month) && Number(finalYear.value) === Number(nextPeriod.value.year)
 );
 
+function getWeekIdentifier(wk) {
+  if (!wk) return '';
+  return wk.week_key || String(wk.week_index);
+}
+
 const activeFinalWeek = computed(() => {
   const weeks = finalData.value?.weeks || [];
-  return weeks.find(w => w.week_index === finalWeekIndex.value) || weeks[0] || null;
+  if (!weeks.length) return null;
+  if (finalWeekKey.value) {
+    const byKey = weeks.find(w => getWeekIdentifier(w) === finalWeekKey.value);
+    if (byKey) return byKey;
+  }
+  return weeks.find(w => w.week_index === finalWeekIndex.value) || weeks[0];
 });
 
 const activeFinalWeekDates = computed(() => {
   const dates = finalData.value?.dates || [];
-  const days = activeFinalWeek.value?.days || [];
+  const wk = activeFinalWeek.value;
+  if (!wk) return [];
+  if (wk.week_key && dates.some(d => d.week_key)) {
+    return dates.filter(d => d.week_key === wk.week_key);
+  }
+  const days = wk.days || [];
   if (!days.length) return [];
   const daySet = new Set(days);
   return dates.filter(d => daySet.has(d.day));
@@ -102,6 +136,10 @@ const activeFinalWeekDates = computed(() => {
 
 const filteredFinalNakers = computed(() => {
   let list = finalData.value?.nakers || [];
+  const wkKey = activeFinalWeek.value?.week_key;
+  if (wkKey) {
+    list = list.filter(nk => !Array.isArray(nk.visible_in_weeks) || nk.visible_in_weeks.includes(wkKey));
+  }
   if (finalTlFilter.value) {
     const tlTarget = finalTlFilter.value.trim().toLowerCase();
     list = list.filter(nk => (nk.team_leader || '').trim().toLowerCase() === tlTarget);
@@ -132,9 +170,23 @@ const finalWeeklyDailySummary = computed(() => {
 
 const myFinalWeekSummary = computed(() => {
   const me = finalData.value?.my_entry;
-  if (!me || !activeFinalWeek.value) return null;
-  return computeWeeklyRowCounts(me.days || {}, activeFinalWeek.value.days || []);
+  if (!me || !activeFinalWeek.value || activeFinalWeek.value.has_schedule === false) return null;
+  return computeWeeklyRowCounts(me, activeFinalWeek.value.days || [], activeFinalWeekDates.value);
 });
+
+const activePeriodLabel = computed(() => {
+  const wk = activeFinalWeek.value;
+  if (wk?.year && wk?.month && monthNamesFullId[wk.month - 1]) {
+    return `${monthNamesFullId[wk.month - 1]} ${wk.year}`;
+  }
+  return finalData.value?.month_name || `${monthNamesFullId[finalMonth.value - 1]} ${finalYear.value}`;
+});
+
+function selectWeekTab(wk) {
+  if (!wk) return;
+  finalWeekKey.value = getWeekIdentifier(wk);
+  finalWeekIndex.value = wk.week_index;
+}
 
 async function fetchFinalTeamMatrix({ auto = false, weekMode = 'default' } = {}) {
   finalLoading.value = true;
@@ -153,11 +205,20 @@ async function fetchFinalTeamMatrix({ auto = false, weekMode = 'default' } = {})
 
       const weeks = data.weeks || [];
       if (weekMode === 'last' && weeks.length > 0) {
-        finalWeekIndex.value = weeks[weeks.length - 1].week_index;
-      } else if (weekMode === 'first') {
-        finalWeekIndex.value = 1;
+        selectWeekTab(weeks[weeks.length - 1]);
+      } else if (weekMode === 'first' && weeks.length > 0) {
+        selectWeekTab(weeks[0]);
       } else {
-        finalWeekIndex.value = Number(data.default_week_index) || 1;
+        const defKey = data.default_week_key;
+        const matched = (defKey && weeks.find(w => getWeekIdentifier(w) === defKey))
+          || weeks.find(w => w.week_index === Number(data.default_week_index))
+          || weeks[0];
+        if (matched) {
+          selectWeekTab(matched);
+        } else {
+          finalWeekKey.value = '';
+          finalWeekIndex.value = Number(data.default_week_index) || 1;
+        }
       }
       finalTlFilter.value = '';
     }
@@ -202,20 +263,23 @@ defineExpose({
 watch(
   [finalLoading, finalLoadedOnce, finalData, activeFinalWeek, activeFinalWeekDates, myFinalWeekSummary, finalMonth, finalYear],
   () => {
+    const curWkHasSched = activeFinalWeek.value ? activeFinalWeek.value.has_schedule !== false : false;
     emit('state-change', {
       loading: finalLoading.value,
       loadedOnce: finalLoadedOnce.value,
-      hasSchedule: Boolean(finalData.value?.has_schedule),
-      monthName: finalData.value?.month_name || `${monthNamesFullId[finalMonth.value - 1]} ${finalYear.value}`,
+      hasSchedule: Boolean(finalData.value?.has_schedule) && curWkHasSched,
+      monthName: activePeriodLabel.value,
       activeWeek: activeFinalWeek.value
         ? {
             week_index: activeFinalWeek.value.week_index,
+            week_key: activeFinalWeek.value.week_key,
             label: activeFinalWeek.value.label,
             range_label: activeFinalWeek.value.range_label,
           }
         : null,
       activeWeekDates: activeFinalWeekDates.value || [],
       myEntryDays: finalData.value?.my_entry?.days || null,
+      myEntryDaysByDate: finalData.value?.my_entry?.days_by_date || null,
       myWeekSummary: myFinalWeekSummary.value,
     });
   },
@@ -248,33 +312,57 @@ onMounted(() => {
       </div>
 
       <div class="awsp-month-controls">
-        <select v-model="finalMonth" @change="onFinalPeriodChanged" class="awsp-select-sm">
-          <option v-for="m in monthOptions" :key="'awm-' + m.value" :value="m.value">{{ m.label }}</option>
-        </select>
-        <input
-          v-model.number="finalYear"
-          @change="onFinalPeriodChanged"
-          type="number"
-          min="2020"
-          max="2050"
-          class="awsp-year-input"
-        />
-        <button
-          type="button"
-          class="awsp-quick-btn"
-          :class="{ active: isFinalCurrentMonth }"
-          @click="jumpToFinalCurrentMonth"
-        >
-          Bulan Ini
-        </button>
-        <button
-          type="button"
-          class="awsp-quick-btn"
-          :class="{ active: isFinalNextMonth }"
-          @click="jumpToFinalNextMonth"
-        >
-          Bulan Depan
-        </button>
+        <template v-if="!finalData.is_week_locked">
+          <select v-model="finalMonth" @change="onFinalPeriodChanged" class="awsp-select-sm">
+            <option v-for="m in monthOptions" :key="'awm-' + m.value" :value="m.value">{{ m.label }}</option>
+          </select>
+          <input
+            v-model.number="finalYear"
+            @change="onFinalPeriodChanged"
+            type="number"
+            min="2020"
+            max="2050"
+            class="awsp-year-input"
+          />
+          <button
+            type="button"
+            class="awsp-quick-btn"
+            :class="{ active: isFinalCurrentMonth }"
+            @click="jumpToFinalCurrentMonth"
+          >
+            Bulan Ini
+          </button>
+          <button
+            type="button"
+            class="awsp-quick-btn"
+            :class="{ active: isFinalNextMonth }"
+            @click="jumpToFinalNextMonth"
+          >
+            Bulan Depan
+          </button>
+        </template>
+        <template v-else>
+          <span class="awsp-period-readonly">{{ activePeriodLabel }}</span>
+          <button
+            v-if="!isFinalCurrentMonth"
+            type="button"
+            class="awsp-quick-btn"
+            @click="jumpToFinalCurrentMonth"
+          >
+            Bulan Ini
+          </button>
+          <button
+            v-if="finalData.is_month_end_h2 && !isFinalNextMonth"
+            type="button"
+            class="awsp-quick-btn"
+            @click="jumpToFinalNextMonth"
+          >
+            Bulan Depan
+          </button>
+          <span v-if="finalData.is_h2_window" class="awsp-h2-pill" title="Minggu berikutnya terbuka mulai H-2 sebelum minggu berjalan berakhir">
+            Week Berikutnya Terbuka (H-2)
+          </span>
+        </template>
         <button
           type="button"
           class="awsp-nav-btn awsp-refresh-sq"
@@ -294,7 +382,11 @@ onMounted(() => {
 
       <div v-else-if="!finalData.has_schedule" class="awsp-empty-box">
         <div>
-          <strong>Belum ada Jadwal Final yang diunggah Desk Control untuk {{ finalData.month_name || `${monthNamesFullId[finalMonth - 1]} ${finalYear}` }}.</strong>
+          <strong>
+            {{ finalData.schedule_locked
+              ? (finalData.lock_message || 'Periode jadwal bulan depan belum dibuka.')
+              : `Belum ada Jadwal Final yang diunggah Desk Control untuk ${activePeriodLabel}.` }}
+          </strong>
           <p class="awsp-empty-sub">
             Setelah DC mengunggah Jadwal Final, jadwal mingguan Anda dan rekan satu layanan akan tampil langsung di sini.
           </p>
@@ -314,46 +406,20 @@ onMounted(() => {
       </div>
 
       <template v-else>
-        <!-- Ringkasan Jadwal Pribadi Minggu Aktif (opsional jika belum tampil di panel atas) -->
-        <div v-if="showPersonalStrip && finalData.my_entry && activeFinalWeek" class="awsp-my-week-strip">
-          <div class="mws-head">
-            <span class="mws-title">👤 Jadwal Anda — {{ activeFinalWeek.label }} ({{ activeFinalWeek.range_label }})</span>
-            <span v-if="myFinalWeekSummary" class="mws-stats">
-              Shift: <strong>{{ myFinalWeekSummary.shift }}</strong> &bull;
-              OFF (L): <strong>{{ myFinalWeekSummary.off }}</strong>
-              <template v-if="myFinalWeekSummary.cuti > 0"> &bull; Cuti: <strong>{{ myFinalWeekSummary.cuti }}</strong></template>
-            </span>
-          </div>
-          <div class="mws-days">
-            <div
-              v-for="d in activeFinalWeekDates"
-              :key="'mws-' + d.day"
-              class="mws-day-chip"
-              :class="{ 'is-today': d.is_today, 'is-wknd': d.is_weekend }"
-            >
-              <span class="mws-d-lbl">{{ d.day_name }} {{ d.day }}</span>
-              <span
-                v-if="finalData.my_entry.days?.[d.day] || finalData.my_entry.days?.[String(d.day)]"
-                class="fs-badge"
-                :class="getFinalShiftBadgeClass(finalData.my_entry.days?.[d.day] || finalData.my_entry.days?.[String(d.day)])"
-              >
-                {{ finalData.my_entry.days?.[d.day] || finalData.my_entry.days?.[String(d.day)] }}
-              </span>
-              <span v-else class="mws-dash">-</span>
-            </div>
-          </div>
-        </div>
-
         <!-- Bar Pilihan Minggu + Legenda -->
         <div class="awsp-week-bar">
           <div class="awsp-week-pills">
             <button
               v-for="wk in finalData.weeks"
-              :key="'wk-' + wk.week_index"
+              :key="'wk-' + getWeekIdentifier(wk)"
               type="button"
               class="awsp-week-btn"
-              :class="{ active: activeFinalWeek?.week_index === wk.week_index, 'is-current': wk.is_current_week }"
-              @click="finalWeekIndex = wk.week_index"
+              :class="{
+                active: getWeekIdentifier(activeFinalWeek) === getWeekIdentifier(wk),
+                'is-current': wk.is_current_week,
+                'is-next-unlocked': finalData.is_week_locked && !wk.is_current_week && wk.is_next_month,
+              }"
+              @click="selectWeekTab(wk)"
             >
               <span v-if="wk.is_current_week" class="wk-now-dot" title="Minggu Ini"></span>
               <span>{{ wk.label }}</span>
@@ -381,7 +447,47 @@ onMounted(() => {
           </div>
         </div>
 
-        <!-- Filter Pencarian & Team Leader -->
+        <!-- Ringkasan Jadwal Pribadi Minggu Aktif -->
+        <div v-if="showPersonalStrip && finalData.my_entry && activeFinalWeek && activeFinalWeek.has_schedule !== false" class="awsp-my-week-strip">
+          <div class="mws-head">
+            <span class="mws-title">👤 Jadwal Anda — {{ activeFinalWeek.label }} ({{ activeFinalWeek.range_label }})</span>
+            <span v-if="myFinalWeekSummary" class="mws-stats">
+              Shift: <strong>{{ myFinalWeekSummary.shift }}</strong> &bull;
+              OFF (L): <strong>{{ myFinalWeekSummary.off }}</strong>
+              <template v-if="myFinalWeekSummary.cuti > 0"> &bull; Cuti: <strong>{{ myFinalWeekSummary.cuti }}</strong></template>
+            </span>
+          </div>
+          <div class="mws-days">
+            <div
+              v-for="d in activeFinalWeekDates"
+              :key="'mws-' + d.date"
+              class="mws-day-chip"
+              :class="{ 'is-today': d.is_today, 'is-wknd': d.is_weekend }"
+            >
+              <span class="mws-d-lbl">{{ d.day_name }} {{ d.day }}</span>
+              <span
+                v-if="resolveShiftCodeForDate(finalData.my_entry, d)"
+                class="fs-badge"
+                :class="getFinalShiftBadgeClass(resolveShiftCodeForDate(finalData.my_entry, d))"
+              >
+                {{ resolveShiftCodeForDate(finalData.my_entry, d) }}
+              </span>
+              <span v-else class="mws-dash">-</span>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="activeFinalWeek && activeFinalWeek.has_schedule === false" class="awsp-empty-box">
+          <div>
+            <strong>Jadwal {{ activeFinalWeek.label }} ({{ activeFinalWeek.range_label }}) belum diunggah Desk Control.</strong>
+            <p class="awsp-empty-sub">
+              Begitu Desk Control mengunggah Jadwal Final bulan berikutnya, jadwal {{ activeFinalWeek.label }} akan tampil otomatis di tab ini.
+            </p>
+          </div>
+        </div>
+
+        <template v-else>
+          <!-- Filter Pencarian & Team Leader -->
         <div class="awsp-matrix-filters">
           <input
             v-model="finalSearch"
@@ -419,7 +525,7 @@ onMounted(() => {
                 <th class="sticky-nama">NAMA &amp; TEAM LEADER</th>
                 <th
                   v-for="d in activeFinalWeekDates"
-                  :key="'mh-' + d.day"
+                  :key="'mh-' + d.date"
                   class="th-day th-week-day"
                   :class="{ 'is-wknd': d.is_weekend, 'is-today-col': d.is_today }"
                 >
@@ -437,7 +543,7 @@ onMounted(() => {
             <tbody>
               <tr
                 v-for="(nk, idx) in filteredFinalNakers"
-                :key="'mr-' + nk.id"
+                :key="'mr-' + (nk.id || nk.nama)"
                 :class="{ 'is-me': nk.is_me }"
               >
                 <td class="sticky-no">{{ idx + 1 }}</td>
@@ -453,28 +559,28 @@ onMounted(() => {
                 </td>
                 <td
                   v-for="d in activeFinalWeekDates"
-                  :key="'mc-' + nk.id + '-' + d.day"
+                  :key="'mc-' + (nk.id || nk.nama) + '-' + d.date"
                   class="td-day td-week-day"
                   :class="{ 'is-wknd': d.is_weekend, 'is-today-col': d.is_today }"
-                  :title="`${nk.nama} • ${d.date} • ${getFinalShiftLabel(nk.days?.[d.day] || nk.days?.[String(d.day)])}`"
+                  :title="`${nk.nama} • ${d.date} • ${getFinalShiftLabel(resolveShiftCodeForDate(nk, d))}`"
                 >
                   <span
-                    v-if="nk.days?.[d.day] || nk.days?.[String(d.day)]"
+                    v-if="resolveShiftCodeForDate(nk, d)"
                     class="fs-badge"
-                    :class="getFinalShiftBadgeClass(nk.days?.[d.day] || nk.days?.[String(d.day)])"
+                    :class="getFinalShiftBadgeClass(resolveShiftCodeForDate(nk, d))"
                   >
-                    {{ nk.days?.[d.day] || nk.days?.[String(d.day)] }}
+                    {{ resolveShiftCodeForDate(nk, d) }}
                   </span>
                   <span v-else class="td-dash">-</span>
                 </td>
                 <td class="td-sum text-emerald">
-                  {{ computeWeeklyRowCounts(nk.days, activeFinalWeek?.days || []).shift }}
+                  {{ computeWeeklyRowCounts(nk, activeFinalWeek?.days || [], activeFinalWeekDates).shift }}
                 </td>
                 <td class="td-sum text-off-dark">
-                  {{ computeWeeklyRowCounts(nk.days, activeFinalWeek?.days || []).off }}
+                  {{ computeWeeklyRowCounts(nk, activeFinalWeek?.days || [], activeFinalWeekDates).off }}
                 </td>
                 <td class="td-sum text-purple">
-                  {{ computeWeeklyRowCounts(nk.days, activeFinalWeek?.days || []).cuti }}
+                  {{ computeWeeklyRowCounts(nk, activeFinalWeek?.days || [], activeFinalWeekDates).cuti }}
                 </td>
               </tr>
             </tbody>
@@ -484,19 +590,20 @@ onMounted(() => {
                 <td class="sticky-nama"><strong>ON DUTY / OFF (L) / CUTI</strong></td>
                 <td
                   v-for="d in activeFinalWeekDates"
-                  :key="'wf-' + d.day"
+                  :key="'wf-' + d.date"
                   class="td-wk-foot"
                   :class="{ 'is-wknd': d.is_weekend, 'is-today-col': d.is_today }"
                 >
-                  <span class="text-emerald">{{ finalWeeklyDailySummary[d.day]?.onDuty || 0 }}</span> /
-                  <span class="text-off-dark">{{ finalWeeklyDailySummary[d.day]?.off || 0 }}</span> /
-                  <span class="text-purple">{{ finalWeeklyDailySummary[d.day]?.leave || 0 }}</span>
+                  <span class="text-emerald">{{ (finalWeeklyDailySummary[d.date] || finalWeeklyDailySummary[d.day])?.onDuty || 0 }}</span> /
+                  <span class="text-off-dark">{{ (finalWeeklyDailySummary[d.date] || finalWeeklyDailySummary[d.day])?.off || 0 }}</span> /
+                  <span class="text-purple">{{ (finalWeeklyDailySummary[d.date] || finalWeeklyDailySummary[d.day])?.leave || 0 }}</span>
                 </td>
                 <td colspan="3" class="td-wk-foot">Total: {{ filteredFinalNakers.length }} Org</td>
               </tr>
             </tfoot>
           </table>
         </div>
+        </template>
       </template>
     </div>
   </section>
@@ -1202,5 +1309,35 @@ onMounted(() => {
   .th-week-day {
     min-width: 48px;
   }
+}
+
+.awsp-period-readonly {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #0f172a;
+  font-size: 0.76rem;
+  font-weight: 800;
+}
+.awsp-h2-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #047857;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+.awsp-week-btn.is-next-unlocked:not(.active) {
+  border-style: dashed;
+  border-color: #93c5fd;
+  background: #f8fafc;
 }
 </style>

@@ -1204,7 +1204,7 @@ class FinalScheduleImportService
 
             // Mulai minggu baru setiap Senin (kecuali tanggal 1 yang langsung masuk Minggu 1)
             if ($d > 1 && $dayNameEn === 'Monday') {
-                $weeks[] = $this->formatWeekBucket($weekIdx, $currentWeekDays, $shortMonth, $isCurrentMonth, $todayDay);
+                $weeks[] = $this->formatWeekBucket($weekIdx, $currentWeekDays, $shortMonth, $isCurrentMonth, $todayDay, $year, $month);
                 if ($isCurrentMonth && in_array($todayDay, $currentWeekDays, true)) {
                     $defaultWeekIndex = $weekIdx;
                 }
@@ -1215,17 +1215,20 @@ class FinalScheduleImportService
             $currentWeekDays[] = $d;
             $dates[] = [
                 'day'         => $d,
+                'month'       => $month,
+                'year'        => $year,
                 'date'        => $cur->format('Y-m-d'),
                 'day_name'    => self::DAY_NAMES_ID[$dayNameEn] ?? substr($dayNameEn, 0, 3),
                 'day_name_en' => $dayNameEn,
                 'is_weekend'  => in_array($dayNameEn, ['Saturday', 'Sunday'], true),
                 'is_today'    => $isCurrentMonth && $d === $todayDay,
                 'week_index'  => $weekIdx,
+                'week_key'    => "{$year}-{$month}-w{$weekIdx}",
             ];
         }
 
         if (!empty($currentWeekDays)) {
-            $weeks[] = $this->formatWeekBucket($weekIdx, $currentWeekDays, $shortMonth, $isCurrentMonth, $todayDay);
+            $weeks[] = $this->formatWeekBucket($weekIdx, $currentWeekDays, $shortMonth, $isCurrentMonth, $todayDay, $year, $month);
             if ($isCurrentMonth && in_array($todayDay, $currentWeekDays, true)) {
                 $defaultWeekIndex = $weekIdx;
             }
@@ -1238,8 +1241,15 @@ class FinalScheduleImportService
         ];
     }
 
-    private function formatWeekBucket(int $weekIdx, array $days, string $shortMonth, bool $isCurrentMonth, int $todayDay): array
-    {
+    private function formatWeekBucket(
+        int $weekIdx,
+        array $days,
+        string $shortMonth,
+        bool $isCurrentMonth,
+        int $todayDay,
+        ?int $year = null,
+        ?int $month = null
+    ): array {
         $startDay = $days[0];
         $endDay = end($days);
         $rangeLabel = ($startDay === $endDay)
@@ -1248,12 +1258,87 @@ class FinalScheduleImportService
 
         return [
             'week_index'      => $weekIdx,
+            'week_key'        => ($year && $month) ? "{$year}-{$month}-w{$weekIdx}" : "w{$weekIdx}",
+            'year'            => $year,
+            'month'           => $month,
+            'month_short'     => $shortMonth,
             'label'           => "Minggu {$weekIdx}",
             'range_label'     => $rangeLabel,
             'start_day'       => $startDay,
             'end_day'         => $endDay,
             'days'            => $days,
             'is_current_week' => $isCurrentMonth && in_array($todayDay, $days, true),
+            'is_next_month'   => false,
+            'has_schedule'    => true,
+        ];
+    }
+
+    /**
+     * Visibilitas jadwal per minggu KHUSUS role Agent:
+     * - Minggu yang sudah berjalan dan sedang berjalan TETAP ditampilkan secara kumulatif (Minggu 1 s/d Minggu berjalan).
+     * - Minggu selanjutnya baru terbuka saat minggu berjalan mencapai H-2 sebelum berakhir (sisa <= 2 hari).
+     * - Saat akhir bulan H-2 (sisa <= 2 hari sebelum akhir bulan), Minggu 1 bulan berikutnya ikut tampil.
+     */
+    public function computeAgentWeekVisibility(?Carbon $nowWib = null): array
+    {
+        $now = ($nowWib ?? Carbon::now('Asia/Jakarta'))->copy()->timezone('Asia/Jakarta');
+        $curY = (int)$now->year;
+        $curM = (int)$now->month;
+        $curD = (int)$now->day;
+
+        $curCal = $this->buildMonthCalendarAndWeeks($curY, $curM);
+        $curWeeks = $curCal['weeks'];
+        $runningIdx = (int)$curCal['default_week_index'];
+        $runningWeek = collect($curWeeks)->firstWhere('week_index', $runningIdx) ?? $curWeeks[0];
+
+        $daysRemainingInWeek = (int)$runningWeek['end_day'] - $curD;
+        $daysInMonth = count($curCal['dates']);
+        $daysRemainingInMonth = $daysInMonth - $curD;
+
+        $isH2Window = $daysRemainingInWeek <= 2;
+        $isLastWeekOfMonth = $runningIdx >= count($curWeeks);
+        $isMonthEndH2 = $daysRemainingInMonth <= 2;
+
+        // Kumulatif: Minggu 1..runningIdx selalu tetap tampil (+1 jika H-2 dan bukan minggu terakhir bulan ini)
+        $maxVisibleWeekIndex = ($isH2Window && !$isLastWeekOfMonth) ? ($runningIdx + 1) : $runningIdx;
+        $allowedWeeks = array_values(array_filter(
+            $curWeeks,
+            fn($wk) => (int)$wk['week_index'] <= $maxVisibleWeekIndex
+        ));
+
+        $nextDt = Carbon::createFromDate($curY, $curM, 1)->addMonth();
+        $nextY = (int)$nextDt->year;
+        $nextM = (int)$nextDt->month;
+        $nextWeekMeta = null;
+
+        if ($isMonthEndH2) {
+            $nextCal = $this->buildMonthCalendarAndWeeks($nextY, $nextM);
+            if (!empty($nextCal['weeks'])) {
+                $w1 = $nextCal['weeks'][0];
+                $nextShort = self::MONTH_SHORT_ID[$nextM] ?? (string)$nextM;
+                $w1['label'] = "Minggu 1 {$nextShort}";
+                $w1['is_current_week'] = false;
+                $w1['is_next_month'] = true;
+                $allowedWeeks[] = $w1;
+                $nextWeekMeta = $w1;
+            }
+        }
+
+        return [
+            'current_year'           => $curY,
+            'current_month'          => $curM,
+            'current_day'            => $curD,
+            'running_week_index'     => $runningIdx,
+            'running_week_key'       => $runningWeek['week_key'],
+            'max_visible_week_index' => $maxVisibleWeekIndex,
+            'days_remaining_in_week' => max(0, $daysRemainingInWeek),
+            'is_h2_window'           => $isH2Window,
+            'is_month_end_h2'        => $isMonthEndH2,
+            'next_year'              => $nextY,
+            'next_month'             => $nextM,
+            'next_month_week'        => $nextWeekMeta,
+            'allowed_weeks'          => $allowedWeeks,
+            'cur_calendar'           => $curCal,
         ];
     }
 

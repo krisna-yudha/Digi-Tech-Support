@@ -51,13 +51,29 @@ export function getFinalShiftLabel(rawCode) {
   }
 }
 
-export function computeWeeklyRowCounts(daysMap = {}, weekDays = []) {
+export function resolveShiftCodeForDate(entryOrDays, dateObjOrDay) {
+  if (!entryOrDays) return '';
+  if (dateObjOrDay && typeof dateObjOrDay === 'object') {
+    const dateKey = dateObjOrDay.date;
+    if (dateKey && entryOrDays.days_by_date && entryOrDays.days_by_date[dateKey] !== undefined) {
+      return String(entryOrDays.days_by_date[dateKey] || '').trim().toUpperCase();
+    }
+    const dayNum = dateObjOrDay.day;
+    const daysMap = entryOrDays.days && typeof entryOrDays.days === 'object' ? entryOrDays.days : entryOrDays;
+    return String(daysMap?.[dayNum] ?? daysMap?.[String(dayNum)] ?? '').trim().toUpperCase();
+  }
+  const daysMap = entryOrDays.days && typeof entryOrDays.days === 'object' ? entryOrDays.days : entryOrDays;
+  return String(daysMap?.[dateObjOrDay] ?? daysMap?.[String(dateObjOrDay)] ?? '').trim().toUpperCase();
+}
+
+export function computeWeeklyRowCounts(entryOrDays = {}, weekDays = [], weekDates = null) {
   let shift = 0;
   let off = 0;
   let cuti = 0;
 
-  for (const dayNum of weekDays) {
-    const code = daysMap?.[dayNum] ?? daysMap?.[String(dayNum)] ?? '';
+  const list = Array.isArray(weekDates) && weekDates.length ? weekDates : weekDays;
+  for (const item of list) {
+    const code = resolveShiftCodeForDate(entryOrDays, item);
     const cat = classifyFinalShiftCode(code);
     if (cat === 'SHIFT' || cat === 'TRAINING') {
       shift++;
@@ -74,13 +90,13 @@ export function computeWeeklyRowCounts(daysMap = {}, weekDays = []) {
 export function computeWeeklyDailySummary(nakers = [], weekDates = []) {
   const summary = {};
   for (const d of weekDates) {
-    const dayNum = d.day;
+    const dateKey = d.date || String(d.day);
     let onDuty = 0;
     let off = 0;
     let leave = 0;
 
     for (const nk of nakers) {
-      const code = nk.days?.[dayNum] ?? nk.days?.[String(dayNum)] ?? '';
+      const code = resolveShiftCodeForDate(nk, d);
       const cat = classifyFinalShiftCode(code);
       if (cat === 'SHIFT' || cat === 'TRAINING') {
         onDuty++;
@@ -91,12 +107,13 @@ export function computeWeeklyDailySummary(nakers = [], weekDates = []) {
       }
     }
 
-    summary[dayNum] = { onDuty, off, leave };
+    summary[d.day] = { onDuty, off, leave };
+    summary[dateKey] = { onDuty, off, leave };
   }
   return summary;
 }
 
-export function buildMonthWeeksFallback(year, month) {
+export function buildMonthWeeksFallback(year, month, { cumulativeUpToCurrent = false } = {}) {
   const daysInMonth = new Date(year, month, 0).getDate();
   const shortMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   const dayNamesId = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
@@ -106,7 +123,7 @@ export function buildMonthWeeksFallback(year, month) {
   const todayDay = now.getDate();
 
   const dates = [];
-  const weeks = [];
+  const allWeeks = [];
   let weekIdx = 1;
   let currentDays = [];
   let defaultWeekIndex = 1;
@@ -115,16 +132,23 @@ export function buildMonthWeeksFallback(year, month) {
     const dt = new Date(year, month - 1, d);
     const dow = dt.getDay();
     if (d > 1 && dow === 1) {
-      weeks.push({
+      const isCur = isCurrentMonth && currentDays.includes(todayDay);
+      allWeeks.push({
         week_index: weekIdx,
+        week_key: `${year}-${month}-w${weekIdx}`,
+        year,
+        month,
+        month_short: shortMonth,
         label: `Minggu ${weekIdx}`,
         range_label: `${currentDays[0]}–${currentDays[currentDays.length - 1]} ${shortMonth}`,
         start_day: currentDays[0],
         end_day: currentDays[currentDays.length - 1],
         days: [...currentDays],
-        is_current_week: isCurrentMonth && currentDays.includes(todayDay),
+        is_current_week: isCur,
+        is_next_month: false,
+        has_schedule: true,
       });
-      if (isCurrentMonth && currentDays.includes(todayDay)) {
+      if (isCur) {
         defaultWeekIndex = weekIdx;
       }
       weekIdx++;
@@ -133,28 +157,48 @@ export function buildMonthWeeksFallback(year, month) {
     currentDays.push(d);
     dates.push({
       day: d,
+      month,
+      year,
       date: `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
       day_name: dayNamesId[dow],
       is_weekend: dow === 0 || dow === 6,
       is_today: isCurrentMonth && d === todayDay,
       week_index: weekIdx,
+      week_key: `${year}-${month}-w${weekIdx}`,
     });
   }
 
   if (currentDays.length) {
-    weeks.push({
+    const isCur = isCurrentMonth && currentDays.includes(todayDay);
+    allWeeks.push({
       week_index: weekIdx,
+      week_key: `${year}-${month}-w${weekIdx}`,
+      year,
+      month,
+      month_short: shortMonth,
       label: `Minggu ${weekIdx}`,
       range_label: `${currentDays[0]}–${currentDays[currentDays.length - 1]} ${shortMonth}`,
       start_day: currentDays[0],
       end_day: currentDays[currentDays.length - 1],
       days: [...currentDays],
-      is_current_week: isCurrentMonth && currentDays.includes(todayDay),
+      is_current_week: isCur,
+      is_next_month: false,
+      has_schedule: true,
     });
-    if (isCurrentMonth && currentDays.includes(todayDay)) {
+    if (isCur) {
       defaultWeekIndex = weekIdx;
     }
   }
 
-  return { dates, weeks, defaultWeekIndex };
+  const runningWk = allWeeks.find(w => w.week_index === defaultWeekIndex) || allWeeks[0];
+  const visibleWeeks = (cumulativeUpToCurrent && isCurrentMonth)
+    ? allWeeks.filter(w => w.week_index <= defaultWeekIndex)
+    : allWeeks;
+
+  return {
+    dates,
+    weeks: visibleWeeks,
+    defaultWeekIndex,
+    defaultWeekKey: runningWk ? runningWk.week_key : `${year}-${month}-w1`,
+  };
 }

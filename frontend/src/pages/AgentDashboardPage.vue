@@ -32,6 +32,7 @@ const weeklyState = ref({
   activeWeek: null,
   activeWeekDates: [],
   myEntryDays: null,
+  myEntryDaysByDate: null,
   myWeekSummary: null,
 });
 
@@ -39,10 +40,19 @@ function onWeeklyPanelState(state) {
   if (state) weeklyState.value = state;
 }
 
-function getMyDayCode(dayNum) {
+function getMyDayCode(dayOrObj) {
+  if (dayOrObj && typeof dayOrObj === 'object') {
+    const byDate = weeklyState.value?.myEntryDaysByDate;
+    if (byDate && dayOrObj.date && byDate[dayOrObj.date] !== undefined) {
+      return String(byDate[dayOrObj.date] || '').trim().toUpperCase();
+    }
+    const days = weeklyState.value?.myEntryDays;
+    if (!days) return '';
+    return String(days[dayOrObj.day] ?? days[String(dayOrObj.day)] ?? '').trim().toUpperCase();
+  }
   const days = weeklyState.value?.myEntryDays;
   if (!days) return '';
-  return String(days[dayNum] ?? days[String(dayNum)] ?? '').trim().toUpperCase();
+  return String(days[dayOrObj] ?? days[String(dayOrObj)] ?? '').trim().toUpperCase();
 }
 
 function getCompactShiftText(rawCode) {
@@ -269,7 +279,7 @@ onMounted(async () => {
           >
             <div
               v-for="d in weeklyState.activeWeekDates"
-              :key="'myw-' + d.day"
+              :key="'myw-' + d.date"
               class="my-day-card"
               :class="{ 'is-today': d.is_today, 'is-wknd': d.is_weekend }"
             >
@@ -278,13 +288,13 @@ onMounted(async () => {
                 <span v-if="d.is_today" class="mdc-today-tag">HARI INI</span>
               </div>
               <span
-                v-if="getMyDayCode(d.day)"
-                :class="['mdc-badge', getFinalShiftBadgeClass(getMyDayCode(d.day))]"
+                v-if="getMyDayCode(d)"
+                :class="['mdc-badge', getFinalShiftBadgeClass(getMyDayCode(d))]"
               >
-                {{ getMyDayCode(d.day) }}
+                {{ getMyDayCode(d) }}
               </span>
               <span v-else class="mdc-dash">-</span>
-              <span class="mdc-sub">{{ getCompactShiftText(getMyDayCode(d.day)) }}</span>
+              <span class="mdc-sub">{{ getCompactShiftText(getMyDayCode(d)) }}</span>
             </div>
           </div>
 
