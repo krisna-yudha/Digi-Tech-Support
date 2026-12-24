@@ -28,6 +28,21 @@ class FinalScheduleImportService
         9 => 'Sep', 10 => 'Okt', 11 => 'Nov', 12 => 'Des',
     ];
 
+    private const MONTH_LOOKUP = [
+        'JANUARI' => 1, 'JANUARY' => 1, 'JAN' => 1,
+        'FEBRUARI' => 2, 'FEBRUARY' => 2, 'FEB' => 2,
+        'MARET' => 3, 'MARCH' => 3, 'MAR' => 3,
+        'APRIL' => 4, 'APR' => 4,
+        'MEI' => 5, 'MAY' => 5,
+        'JUNI' => 6, 'JUNE' => 6, 'JUN' => 6,
+        'JULI' => 7, 'JULY' => 7, 'JUL' => 7,
+        'AGUSTUS' => 8, 'AUGUST' => 8, 'AGU' => 8, 'AUG' => 8,
+        'SEPTEMBER' => 9, 'SEPT' => 9, 'SEP' => 9,
+        'OKTOBER' => 10, 'OCTOBER' => 10, 'OKT' => 10, 'OCT' => 10,
+        'NOVEMBER' => 11, 'NOV' => 11,
+        'DESEMBER' => 12, 'DECEMBER' => 12, 'DES' => 12, 'DEC' => 12,
+    ];
+
     public const DAY_NAMES_ID = [
         'Sunday' => 'Min', 'Monday' => 'Sen', 'Tuesday' => 'Sel',
         'Wednesday' => 'Rab', 'Thursday' => 'Kam', 'Friday' => 'Jum', 'Saturday' => 'Sab',
@@ -97,7 +112,9 @@ class FinalScheduleImportService
         string $ext,
         ?int $preferredYear = null,
         ?int $preferredMonth = null,
-        bool $allowAutoDetectPeriod = true
+        bool $allowAutoDetectPeriod = true,
+        ?string $originalFilename = null,
+        bool $allowPeriodOverride = false
     ): array {
         $ext = strtolower(trim($ext));
 
@@ -111,13 +128,19 @@ class FinalScheduleImportService
             throw new \InvalidArgumentException('Tidak ada sheet jadwal yang dapat dibaca dari file.');
         }
 
+        $filenameBase = $originalFilename ? (pathinfo($originalFilename, PATHINFO_FILENAME) ?: $originalFilename) : '';
+        $filenameHint = $filenameBase !== ''
+            ? $this->extractPeriodHintFromText($filenameBase)
+            : ['ym' => null, 'month' => null, 'year' => null];
+        $hintYearForDates = $filenameHint['year'] ?? $preferredYear;
+
         // Cari semua kandidat baris jadwal dari sheet prioritas (GABUNGAN / sheet layanan)
         $parsedCandidates = [];
         $sourceSheetsUsed = [];
         $periodHistogram = [];
 
         foreach ($sheets as $sheet) {
-            $res = $this->extractDateHeaderAndRows($sheet['rows'], $sheet['name']);
+            $res = $this->extractDateHeaderAndRows($sheet['rows'], $sheet['name'], $hintYearForDates);
             if ($res === null) {
                 continue;
             }
@@ -134,16 +157,44 @@ class FinalScheduleImportService
             );
         }
 
-        // Tentukan periode (tahun, bulan) target
-        $detectedYear = null;
-        $detectedMonth = null;
+        // Tentukan periode (tahun, bulan) target dari header tanggal + sinyal judul sheet & nama file
+        $headerYm = null;
         if (!empty($periodHistogram)) {
             arsort($periodHistogram);
             $topYm = array_key_first($periodHistogram);
-            if ($topYm && preg_match('/^(\d{4})-(\d{2})$/', (string)$topYm, $m)) {
-                $detectedYear = (int)$m[1];
-                $detectedMonth = (int)$m[2];
+            if ($topYm && preg_match('/^(\d{4})-(\d{2})$/', (string)$topYm)) {
+                $headerYm = (string)$topYm;
             }
+        }
+
+        [$explicitHintYm, $hintSource] = $this->resolveBestExplicitPeriodHint(
+            $parsedCandidates,
+            $filenameHint,
+            $headerYm,
+            $preferredYear,
+            $preferredMonth
+        );
+
+        $periodWarning = null;
+        $detectedYm = null;
+        if ($headerYm !== null) {
+            if ($explicitHintYm !== null && $explicitHintYm !== $headerYm) {
+                $detectedYm = $explicitHintYm;
+                $headerLabel = $this->formatYmLabel($headerYm);
+                $detLabel = $this->formatYmLabel($detectedYm);
+                $periodWarning = "Header tanggal di sheet terbaca {$headerLabel}, namun {$hintSource} menunjukkan {$detLabel}. Periode otomatis disesuaikan ke {$detLabel}.";
+            } else {
+                $detectedYm = $headerYm;
+            }
+        } elseif ($explicitHintYm !== null) {
+            $detectedYm = $explicitHintYm;
+        }
+
+        $detectedYear = null;
+        $detectedMonth = null;
+        if ($detectedYm !== null && preg_match('/^(\d{4})-(\d{2})$/', $detectedYm, $dm)) {
+            $detectedYear = (int)$dm[1];
+            $detectedMonth = (int)$dm[2];
         }
 
         $targetYear = $preferredYear;
@@ -153,11 +204,20 @@ class FinalScheduleImportService
             $prefYm = ($preferredYear && $preferredMonth)
                 ? sprintf('%04d-%02d', $preferredYear, $preferredMonth)
                 : null;
+            $resolvedDetectedYm = sprintf('%04d-%02d', $detectedYear, $detectedMonth);
 
-            if ($prefYm && isset($periodHistogram[$prefYm])) {
+            if ($allowPeriodOverride && $prefYm !== null) {
                 $targetYear = $preferredYear;
                 $targetMonth = $preferredMonth;
-            } elseif ($allowAutoDetectPeriod || !$prefYm) {
+                if ($prefYm !== $resolvedDetectedYm) {
+                    $reqLabel = $this->formatYmLabel($prefYm);
+                    $detLabel = $this->formatYmLabel($resolvedDetectedYm);
+                    $periodWarning = "Menggunakan periode pilihan manual ({$reqLabel}); file terdeteksi {$detLabel}.";
+                }
+            } elseif ($prefYm && isset($periodHistogram[$prefYm]) && ($explicitHintYm === null || $explicitHintYm === $prefYm)) {
+                $targetYear = $preferredYear;
+                $targetMonth = $preferredMonth;
+            } elseif ($allowAutoDetectPeriod || !$prefYm || $prefYm === $resolvedDetectedYm) {
                 $targetYear = $detectedYear;
                 $targetMonth = $detectedMonth;
             } else {
@@ -186,6 +246,16 @@ class FinalScheduleImportService
             $dayColMap = $cand['date_columns_by_ym'][$targetYm] ?? [];
             if (empty($dayColMap) && !empty($cand['plain_day_columns'])) {
                 foreach ($cand['plain_day_columns'] as $cIdx => $dayNum) {
+                    if ($dayNum >= 1 && $dayNum <= $daysInMonth) {
+                        $dayColMap[$cIdx] = $dayNum;
+                    }
+                }
+            }
+            if (empty($dayColMap) && !empty($cand['date_columns_by_ym'])) {
+                // Gunakan urutan kolom tanggal header sebagai nomor hari 1..N jika template berasal dari bulan lain
+                $fallbackYm = array_key_first($cand['date_columns_by_ym']);
+                $fallbackCols = $fallbackYm ? ($cand['date_columns_by_ym'][$fallbackYm] ?? []) : [];
+                foreach ($fallbackCols as $cIdx => $dayNum) {
                     if ($dayNum >= 1 && $dayNum <= $daysInMonth) {
                         $dayColMap[$cIdx] = $dayNum;
                     }
@@ -306,6 +376,7 @@ class FinalScheduleImportService
             'month_name'          => $monthLabel,
             'detected_year'       => $detectedYear,
             'detected_month'      => $detectedMonth,
+            'period_warning'      => $periodWarning,
             'detected_layanan'    => $detectedLayanan,
             'is_combined'         => $isCombined,
             'source_sheet'        => implode(', ', $sourceSheetsUsed),
@@ -1421,10 +1492,14 @@ class FinalScheduleImportService
             $rows = [];
             for ($r = 1; $r <= $hRow; $r++) {
                 $rowArr = [];
+                $formulaOverrideCols = [];
                 for ($c = 0; $c <= $hColIdx; $c++) {
                     $cell = $ws->getCell([$c + 1, $r]);
                     $rawVal = $cell->getValue();
-                    if (is_string($rawVal) && str_starts_with($rawVal, '=')) {
+                    if ($r <= 15 && is_string($rawVal) && str_starts_with($rawVal, '=')) {
+                        $calc = $cell->getOldCalculatedValue();
+                        $rowArr[] = $this->resolveCellRawOrFormulaValue($rawVal, $calc, $formulaOverrideCols, $c);
+                    } elseif (is_string($rawVal) && str_starts_with($rawVal, '=')) {
                         $calc = $cell->getOldCalculatedValue();
                         $rowArr[] = ($calc !== null && $calc !== '') ? $calc : $rawVal;
                     } else {
@@ -1639,6 +1714,7 @@ class FinalScheduleImportService
 
                     $rowArr = [];
                     $cursor = 0;
+                    $formulaOverrideCols = [];
                     foreach ($rowNode->c as $cellNode) {
                         $ref = (string)($cellNode['r'] ?? '');
                         if ($ref !== '' && preg_match('/^([A-Z]+)\d+$/i', $ref, $m)) {
@@ -1652,6 +1728,8 @@ class FinalScheduleImportService
                         }
 
                         $type = (string)($cellNode['t'] ?? '');
+                        $formulaStr = isset($cellNode->f) ? ('=' . (string)$cellNode->f) : null;
+                        $cachedText = (isset($cellNode->v) && (string)$cellNode->v !== '') ? (string)$cellNode->v : null;
                         if ($type === 's') {
                             $val = $sharedStrings[(int)$cellNode->v] ?? '';
                         } elseif ($type === 'inlineStr') {
@@ -1669,10 +1747,12 @@ class FinalScheduleImportService
                             $val = ((string)($cellNode->v ?? '') === '1') ? 'TRUE' : 'FALSE';
                         } elseif ($type === 'e') {
                             $val = '';
-                        } elseif (isset($cellNode->v) && (string)$cellNode->v !== '') {
-                            $val = (string)$cellNode->v;
-                        } elseif (isset($cellNode->f)) {
-                            $val = '=' . (string)$cellNode->f;
+                        } elseif ($rIdx < 15 && $formulaStr !== null) {
+                            $val = $this->resolveCellRawOrFormulaValue($formulaStr, $cachedText, $formulaOverrideCols, $cIdx);
+                        } elseif ($cachedText !== null) {
+                            $val = $cachedText;
+                        } elseif ($formulaStr !== null) {
+                            $val = $formulaStr;
                         } else {
                             $val = '';
                         }
@@ -1871,7 +1951,7 @@ class FinalScheduleImportService
      * @param array<int, array<int, mixed>> $rows
      * @return ?array<string, mixed>
      */
-    private function extractDateHeaderAndRows(array $rows, string $sheetName): ?array
+    private function extractDateHeaderAndRows(array $rows, string $sheetName, ?int $hintYear = null): ?array
     {
         $rowCount = count($rows);
         if ($rowCount < 2) {
@@ -1934,6 +2014,9 @@ class FinalScheduleImportService
         $lastLeftMetaIdx = max(array_filter($metaIndices, fn($idx) => $idx < 15) ?: [1]);
         $dateScanStartCol = max($lastLeftMetaIdx + 1, $colMap['nama'] + 1);
 
+        $bannerHints = $this->extractBannerPeriodHints($rows, $sheetName, $headerRowIdx);
+        $dateContextYear = $bannerHints['year'] ?? $hintYear;
+
         // 2. Cari baris tanggal (di headerRowIdx .. headerRowIdx + 3)
         $dateRowIdx = null;
         $dateColumnsByYm = [];
@@ -1957,7 +2040,7 @@ class FinalScheduleImportService
                     break;
                 }
 
-                $dt = $this->parseHeaderDateValue($cellVal, $lastResolvedCarbon);
+                $dt = $this->parseHeaderDateValue($cellVal, $lastResolvedCarbon, $dateContextYear);
                 if ($dt !== null) {
                     $parsedDateCols[$c] = $dt;
                     $lastResolvedCarbon = $dt;
@@ -2074,6 +2157,7 @@ class FinalScheduleImportService
 
         return [
             'sheet_name'          => $sheetName,
+            'banner_hints'        => $bannerHints,
             'date_columns_by_ym'  => $dateColumnsByYm,
             'plain_day_columns'   => $plainDayColumns,
             'period_counts'       => $periodCounts,
@@ -2081,7 +2165,311 @@ class FinalScheduleImportService
         ];
     }
 
-    private function parseHeaderDateValue(mixed $val, ?Carbon $prevDate = null): ?Carbon
+    /**
+     * Memilih formula DATE(...) atau chain =REF+N secara prioritas apabila cache XML kosong atau tidak sinkron.
+     */
+    private function resolveCellRawOrFormulaValue(
+        string $formulaStr,
+        mixed $cachedVal,
+        array &$formulaOverrideCols,
+        int $cIdx
+    ): mixed {
+        $formulaDt = $this->parseExplicitDateFormula($formulaStr);
+        if ($formulaDt !== null) {
+            $cachedDt = ($cachedVal !== null && $cachedVal !== '')
+                ? $this->parseHeaderDateValue($cachedVal)
+                : null;
+            if ($cachedDt === null || $cachedDt->format('Y-m-d') !== $formulaDt->format('Y-m-d')) {
+                $formulaOverrideCols[$cIdx] = true;
+                return $formulaStr;
+            }
+            return ($cachedVal !== null && $cachedVal !== '') ? $cachedVal : $formulaStr;
+        }
+
+        if (!empty($formulaOverrideCols) && preg_match('/^=\$?([A-Z]+)\$?\d+\s*\+\s*(\d+)$/i', trim($formulaStr), $m)) {
+            $refIdx = $this->excelColLettersToIndex($m[1]);
+            if (isset($formulaOverrideCols[$refIdx])) {
+                $formulaOverrideCols[$cIdx] = true;
+                return $formulaStr;
+            }
+        }
+
+        return ($cachedVal !== null && $cachedVal !== '') ? $cachedVal : $formulaStr;
+    }
+
+    private function parseExplicitDateFormula(string $str): ?Carbon
+    {
+        $trimmed = trim($str);
+        if (preg_match('/^=DATE\(\s*(\d{4})\s*[,;]\s*(\d{1,2})\s*[,;]\s*(\d{1,2})\s*\)$/i', $trimmed, $m)) {
+            $y = (int)$m[1];
+            $mo = (int)$m[2];
+            $d = (int)$m[3];
+            if ($y >= 2000 && $y <= 2099 && checkdate($mo, $d, $y)) {
+                return Carbon::createFromDate($y, $mo, $d);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Ekstrak sinyal bulan/tahun dari teks judul banner, nama sheet, atau nama file.
+     *
+     * @return array{ym: ?string, month: ?int, year: ?int}
+     */
+    private function extractPeriodHintFromText(string $text): array
+    {
+        $cleaned = preg_replace('/[_\-\.\(\)\[\]\/|:]+/', ' ', strtoupper(trim($text)));
+        $cleaned = preg_replace('/\s+/', ' ', (string)$cleaned);
+        if ($cleaned === '') {
+            return ['ym' => null, 'month' => null, 'year' => null];
+        }
+
+        $monthKeys = array_keys(self::MONTH_LOOKUP);
+        usort($monthKeys, fn($a, $b) => strlen($b) <=> strlen($a));
+        $monthPattern = implode('|', array_map(fn($k) => preg_quote($k, '/'), $monthKeys));
+
+        // 1. Pasangan eksplisit BULAN + TAHUN 4 digit dalam satu string (mis. "JANUARI 2027", "DESEMBER TAHUN 2026", "2027 JAN")
+        if (preg_match('/\b(' . $monthPattern . ')\b(?:\s+TAHUN)?\s*(20[2-4]\d)\b/u', $cleaned, $m)) {
+            $month = self::MONTH_LOOKUP[$m[1]] ?? null;
+            $year = (int)$m[2];
+            if ($month !== null) {
+                return [
+                    'ym'    => sprintf('%04d-%02d', $year, $month),
+                    'month' => $month,
+                    'year'  => $year,
+                ];
+            }
+        }
+        if (preg_match('/\b(20[2-4]\d)\s*\b(' . $monthPattern . ')\b/u', $cleaned, $m)) {
+            $month = self::MONTH_LOOKUP[$m[2]] ?? null;
+            $year = (int)$m[1];
+            if ($month !== null) {
+                return [
+                    'ym'    => sprintf('%04d-%02d', $year, $month),
+                    'month' => $month,
+                    'year'  => $year,
+                ];
+            }
+        }
+
+        // 2. Pasangan bulan + tahun 2 digit (khusus 24..39, mis. "JAN 27", "JANUARI 27")
+        if (preg_match('/\b(' . $monthPattern . ')\s+(2[4-9]|3[0-9])\b/u', $cleaned, $m)) {
+            $month = self::MONTH_LOOKUP[$m[1]] ?? null;
+            $year = 2000 + (int)$m[2];
+            if ($month !== null) {
+                return [
+                    'ym'    => sprintf('%04d-%02d', $year, $month),
+                    'month' => $month,
+                    'year'  => $year,
+                ];
+            }
+        }
+
+        $month = null;
+        if (preg_match('/\b(' . $monthPattern . ')\b/u', $cleaned, $m)) {
+            $month = self::MONTH_LOOKUP[$m[1]] ?? null;
+        }
+        $year = null;
+        if (preg_match('/\b(20[2-4]\d)\b/', $cleaned, $ymMatch)) {
+            $year = (int)$ymMatch[1];
+        }
+
+        return [
+            'ym'    => ($month !== null && $year !== null) ? sprintf('%04d-%02d', $year, $month) : null,
+            'month' => $month,
+            'year'  => $year,
+        ];
+    }
+
+    /**
+     * Memindai baris judul di atas tabel dan nama sheet untuk mendeteksi periode dokumen.
+     *
+     * @return array{ym: ?string, month: ?int, year: ?int, month_only: ?int, sheet_ym: ?string, sheet_month_only: ?int}
+     */
+    private function extractBannerPeriodHints(array $rows, string $sheetName, int $headerRowIdx): array
+    {
+        $priorityTexts = [];
+        $secondaryTexts = [];
+        $rowLimit = min(count($rows) - 1, $headerRowIdx);
+
+        for ($r = 0; $r <= $rowLimit; $r++) {
+            $colLimit = ($r === $headerRowIdx) ? min(15, count($rows[$r])) : min(45, count($rows[$r]));
+            $rowTokens = [];
+            for ($c = 0; $c < $colLimit; $c++) {
+                $raw = $rows[$r][$c] ?? null;
+                if (!is_string($raw) && !is_numeric($raw)) {
+                    continue;
+                }
+                $txt = trim((string)$raw);
+                if ($txt === '' || is_numeric($txt)) {
+                    continue;
+                }
+                $upper = strtoupper($txt);
+                if (str_starts_with($upper, 'PRINT') || str_starts_with($upper, 'DICETAK') || str_starts_with($upper, 'CETAK')) {
+                    continue;
+                }
+                $rowTokens[] = $txt;
+                if (str_contains($upper, 'PERIODE') || str_contains($upper, 'BULAN') || str_contains($upper, 'JADWAL')) {
+                    $priorityTexts[] = $txt;
+                } else {
+                    $secondaryTexts[] = $txt;
+                }
+            }
+            if (count($rowTokens) > 1) {
+                $joined = implode(' ', $rowTokens);
+                $joinedUpper = strtoupper($joined);
+                if (str_contains($joinedUpper, 'PERIODE') || str_contains($joinedUpper, 'BULAN') || str_contains($joinedUpper, 'JADWAL')) {
+                    $priorityTexts[] = $joined;
+                } else {
+                    $secondaryTexts[] = $joined;
+                }
+            }
+        }
+
+        $bannerYm = null;
+        $bannerMonth = null;
+        $bannerYear = null;
+
+        foreach (array_merge($priorityTexts, $secondaryTexts) as $txt) {
+            $hint = $this->extractPeriodHintFromText($txt);
+            if ($hint['ym'] !== null && $bannerYm === null) {
+                $bannerYm = $hint['ym'];
+                $bannerMonth = $hint['month'];
+                $bannerYear = $hint['year'];
+                break;
+            }
+            if ($bannerMonth === null && $hint['month'] !== null) {
+                $bannerMonth = $hint['month'];
+            }
+            if ($bannerYear === null && $hint['year'] !== null) {
+                $bannerYear = $hint['year'];
+            }
+        }
+
+        if ($bannerYm === null && $bannerMonth !== null && $bannerYear !== null) {
+            $bannerYm = sprintf('%04d-%02d', $bannerYear, $bannerMonth);
+        }
+
+        $sheetHint = $this->extractPeriodHintFromText($sheetName);
+
+        return [
+            'ym'               => $bannerYm,
+            'month'            => $bannerMonth,
+            'year'             => $bannerYear,
+            'month_only'       => ($bannerYm === null) ? $bannerMonth : null,
+            'sheet_ym'         => $sheetHint['ym'],
+            'sheet_month_only' => ($sheetHint['ym'] === null) ? $sheetHint['month'] : null,
+        ];
+    }
+
+    /**
+     * Menentukan petunjuk periode paling kuat di luar sel tanggal (judul sheet -> nama sheet -> nama file).
+     *
+     * @return array{0: ?string, 1: ?string}
+     */
+    private function resolveBestExplicitPeriodHint(
+        array $parsedCandidates,
+        array $filenameHint,
+        ?string $headerYm,
+        ?int $preferredYear,
+        ?int $preferredMonth
+    ): array {
+        $bannerYm = null;
+        $bannerMonthOnly = null;
+        $bannerYearOnly = null;
+        $sheetYm = null;
+        $sheetMonthOnly = null;
+
+        foreach ($parsedCandidates as $cand) {
+            $bh = $cand['banner_hints'] ?? [];
+            if ($bannerYm === null && !empty($bh['ym'])) {
+                $bannerYm = $bh['ym'];
+            }
+            if ($bannerMonthOnly === null && !empty($bh['month_only'])) {
+                $bannerMonthOnly = (int)$bh['month_only'];
+            }
+            if ($bannerYearOnly === null && !empty($bh['year'])) {
+                $bannerYearOnly = (int)$bh['year'];
+            }
+            if ($sheetYm === null && !empty($bh['sheet_ym'])) {
+                $sheetYm = $bh['sheet_ym'];
+            }
+            if ($sheetMonthOnly === null && !empty($bh['sheet_month_only'])) {
+                $sheetMonthOnly = (int)$bh['sheet_month_only'];
+            }
+        }
+
+        if ($bannerYm !== null) {
+            return [$bannerYm, 'judul sheet'];
+        }
+
+        if ($bannerMonthOnly !== null) {
+            $yr = $bannerYearOnly
+                ?? $filenameHint['year']
+                ?? (($preferredYear && $preferredMonth === $bannerMonthOnly) ? $preferredYear : null)
+                ?? $this->inferYearForStandaloneMonth($bannerMonthOnly, $headerYm, $preferredYear);
+            if ($yr !== null) {
+                return [sprintf('%04d-%02d', $yr, $bannerMonthOnly), 'judul kolom bulan di sheet'];
+            }
+        }
+
+        if ($sheetYm !== null) {
+            return [$sheetYm, 'nama sheet'];
+        }
+
+        if (!empty($filenameHint['ym'])) {
+            return [$filenameHint['ym'], 'nama file'];
+        }
+
+        $standaloneMonth = $sheetMonthOnly ?? $filenameHint['month'];
+        if ($standaloneMonth !== null) {
+            $yr = $this->inferYearForStandaloneMonth($standaloneMonth, $headerYm, $preferredYear);
+            if ($yr !== null) {
+                $src = $sheetMonthOnly !== null ? 'nama sheet' : 'nama file';
+                return [sprintf('%04d-%02d', $yr, $standaloneMonth), $src];
+            }
+        }
+
+        return [null, null];
+    }
+
+    private function inferYearForStandaloneMonth(int $month, ?string $headerYm, ?int $preferredYear): ?int
+    {
+        if ($headerYm !== null && preg_match('/^(\d{4})-(\d{2})$/', $headerYm, $m)) {
+            $hYear = (int)$m[1];
+            $hMonth = (int)$m[2];
+            if ($hMonth === 12 && $month === 1) {
+                return $hYear + 1;
+            }
+            if ($hMonth === 1 && $month === 12) {
+                return $hYear - 1;
+            }
+            return $hYear;
+        }
+        if ($preferredYear) {
+            return $preferredYear;
+        }
+        $nowWib = Carbon::now('Asia/Jakarta');
+        if ((int)$nowWib->month === 12 && $month === 1) {
+            return (int)$nowWib->year + 1;
+        }
+        if ((int)$nowWib->month === 1 && $month === 12) {
+            return (int)$nowWib->year - 1;
+        }
+        return (int)$nowWib->year;
+    }
+
+    private function formatYmLabel(string $ym): string
+    {
+        if (preg_match('/^(\d{4})-(\d{2})$/', $ym, $m)) {
+            $y = (int)$m[1];
+            $mo = (int)$m[2];
+            return (self::MONTH_NAMES_ID[$mo] ?? (string)$mo) . ' ' . $y;
+        }
+        return $ym;
+    }
+
+    private function parseHeaderDateValue(mixed $val, ?Carbon $prevDate = null, ?int $defaultYear = null): ?Carbon
     {
         if ($val === null || $val === '') {
             return null;
@@ -2096,10 +2484,14 @@ class FinalScheduleImportService
             return null;
         }
 
-        // Formula fallback e.g. =K5+1 when cached value is missing
+        // Formula =DATE(YYYY,M,D) atau fallback =REF+N bila nilai cache kosong/stale
         if (str_starts_with($str, '=')) {
-            if ($prevDate !== null && preg_match('/^=[A-Z]+\d+\s*\+\s*1$/i', $str)) {
-                return $prevDate->copy()->addDay();
+            $explicitFormula = $this->parseExplicitDateFormula($str);
+            if ($explicitFormula !== null) {
+                return $explicitFormula;
+            }
+            if ($prevDate !== null && preg_match('/^=\$?[A-Z]+\$?\d+\s*\+\s*(\d+)$/i', $str, $m)) {
+                return $prevDate->copy()->addDays((int)$m[1]);
             }
             return null;
         }
@@ -2122,10 +2514,29 @@ class FinalScheduleImportService
             return null;
         }
 
-        foreach (['Y-m-d', 'd/m/Y', 'd-m-Y', 'Y/m/d'] as $fmt) {
+        // Tanggal teks dengan nama bulan Indonesia/Inggris (mis. 01-Jan-27, 1 Jan 2027, 1 Januari 2027)
+        if (preg_match('/^(\d{1,2})[\s\-\/\.]+([A-Za-z]+)[\s\-\/\.,]+(\d{2}|\d{4})$/', $str, $m)) {
+            $day = (int)$m[1];
+            $mo = self::MONTH_LOOKUP[strtoupper($m[2])] ?? null;
+            $yr = strlen($m[3]) === 2 ? (2000 + (int)$m[3]) : (int)$m[3];
+            if ($mo !== null && $yr >= 2000 && $yr <= 2099 && checkdate($mo, $day, $yr)) {
+                return Carbon::createFromDate($yr, $mo, $day);
+            }
+        }
+
+        // Tanggal teks tanpa tahun (mis. 1-Jan, 01 Jan) dipasangkan dengan tahun konteks header/nama file
+        if ($defaultYear !== null && preg_match('/^(\d{1,2})[\s\-\/\.]+([A-Za-z]+)$/', $str, $m)) {
+            $day = (int)$m[1];
+            $mo = self::MONTH_LOOKUP[strtoupper($m[2])] ?? null;
+            if ($mo !== null && $defaultYear >= 2000 && $defaultYear <= 2099 && checkdate($mo, $day, $defaultYear)) {
+                return Carbon::createFromDate($defaultYear, $mo, $day);
+            }
+        }
+
+        foreach (['!Y-m-d', '!d/m/Y', '!d-m-Y', '!Y/m/d', '!d/m/y', '!d-m-y'] as $fmt) {
             try {
                 $dt = Carbon::createFromFormat($fmt, $str);
-                if ($dt !== false) {
+                if ($dt !== false && $dt->year >= 2000 && $dt->year <= 2099) {
                     return $dt;
                 }
             } catch (\Throwable) {

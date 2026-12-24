@@ -58,6 +58,7 @@ const previewSearch = ref('');
 const previewWeekIndex = ref(1);
 const previewViewMode = ref('weekly');
 const showCodeBreakdown = ref(false);
+const manualPeriodOverridden = ref(false);
 
 const successMsg = ref('');
 const errorMsg = ref('');
@@ -342,7 +343,7 @@ function onMonthlyLayananChange() {
   monthlyTlFilter.value = '';
 }
 
-async function detectAndPreviewFile(file) {
+async function detectAndPreviewFile(file, useFormPeriod = false) {
   previewData.value = null;
   previewError.value = '';
   previewLayananFilter.value = '';
@@ -357,19 +358,31 @@ async function detectAndPreviewFile(file) {
   try {
     const fd = new FormData();
     fd.append('file', file);
+    if (useFormPeriod) {
+      fd.append('bulan', String(form.value.bulan));
+      fd.append('tahun', String(form.value.tahun));
+      fd.append('override_period', '1');
+    }
     const { data } = await api.post('/cuti/final-schedules/preview', fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
 
     if (data?.is_spreadsheet) {
       previewData.value = data;
-      if (data.detected_month) {
-        form.value.bulan = Number(data.detected_month);
+      if (!useFormPeriod) {
+        if (data.detected_month) {
+          form.value.bulan = Number(data.detected_month);
+        }
+        if (data.detected_year) {
+          form.value.tahun = Number(data.detected_year);
+        }
+        manualPeriodOverridden.value = false;
+      } else {
+        manualPeriodOverridden.value = true;
       }
-      if (data.detected_year) {
-        form.value.tahun = Number(data.detected_year);
+      if (!useFormPeriod) {
+        form.value.layanan = data.is_combined ? '' : (data.detected_layanan || '');
       }
-      form.value.layanan = data.is_combined ? '' : (data.detected_layanan || '');
       previewWeekIndex.value = Number(data.default_week_index) || 1;
     }
   } catch (err) {
@@ -380,13 +393,25 @@ async function detectAndPreviewFile(file) {
   }
 }
 
+function onManualPeriodChange() {
+  if (!selectedFile.value || !isSpreadsheetFile(selectedFile.value.name)) {
+    return;
+  }
+  const yr = Number(form.value.tahun);
+  const mo = Number(form.value.bulan);
+  if (yr >= 2020 && yr <= 2050 && mo >= 1 && mo <= 12) {
+    detectAndPreviewFile(selectedFile.value, true);
+  }
+}
+
 function onFileChange(e) {
   const f = e.target.files?.[0] || null;
   selectedFile.value = f;
+  manualPeriodOverridden.value = false;
   errorMsg.value = '';
   successMsg.value = '';
   if (f) {
-    detectAndPreviewFile(f);
+    detectAndPreviewFile(f, false);
   } else {
     previewData.value = null;
     previewError.value = '';
@@ -400,6 +425,7 @@ function clearFile() {
   previewLayananFilter.value = '';
   previewSearch.value = '';
   showCodeBreakdown.value = false;
+  manualPeriodOverridden.value = false;
   if (fileInputRef.value) {
     fileInputRef.value.value = '';
   }
@@ -444,6 +470,7 @@ async function submitUpload() {
     fd.append('notes', form.value.notes || '');
     fd.append('mark_company_approved', form.value.mark_company_approved ? '1' : '0');
     fd.append('auto_detect_period', previewData.value ? '0' : '1');
+    fd.append('override_period', previewData.value ? '1' : '0');
 
     const { data } = await api.post('/cuti/final-schedules', fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
@@ -709,7 +736,9 @@ watch(
           <div class="uf-preview-head">
             <div class="uf-preview-badges">
               <span class="uf-det-pill is-ok">✓ Jadwal Terdeteksi</span>
-              <span class="uf-det-pill">📅 {{ previewData.detected_month_name }}</span>
+              <span class="uf-det-pill" :class="{ 'is-manual': manualPeriodOverridden }">
+                📅 {{ previewData.detected_month_name }}{{ manualPeriodOverridden ? ' (Manual)' : '' }}
+              </span>
               <span class="uf-det-pill">📄 Sheet: {{ previewData.source_sheet }}</span>
             </div>
 
@@ -736,6 +765,10 @@ watch(
                 {{ showCodeBreakdown ? '▲ Tutup Detail Kode' : `📊 Detail Kode (${previewShiftTags.length})` }}
               </button>
             </div>
+          </div>
+
+          <div v-if="previewData.period_warning" class="uf-period-warn-bar">
+            <span>⚠️ {{ previewData.period_warning }}</span>
           </div>
 
           <!-- Panel Deteksi Perubahan & Eliminasi Naker (Acuan Data Naker) -->
@@ -968,14 +1001,14 @@ watch(
 
         <div class="uf-field">
           <label class="uf-label">BULAN JADWAL *</label>
-          <select v-model.number="form.bulan" class="uf-input" required>
+          <select v-model.number="form.bulan" class="uf-input" required @change="onManualPeriodChange">
             <option v-for="m in monthOptions" :key="'ub-' + m.value" :value="m.value">{{ m.label }}</option>
           </select>
         </div>
 
         <div class="uf-field">
           <label class="uf-label">TAHUN *</label>
-          <input v-model.number="form.tahun" type="number" min="2020" max="2050" class="uf-input" required />
+          <input v-model.number="form.tahun" type="number" min="2020" max="2050" class="uf-input" required @change="onManualPeriodChange" />
         </div>
 
         <div class="uf-field">
@@ -1806,6 +1839,22 @@ watch(
   border-color: #a7f3d0;
   color: #047857;
   font-weight: 800;
+}
+.uf-det-pill.is-manual {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+.uf-period-warn-bar {
+  margin-top: 8px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 0.76rem;
+  font-weight: 600;
+  line-height: 1.4;
 }
 .uf-preview-metrics {
   display: flex;

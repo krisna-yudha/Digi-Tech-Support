@@ -120,13 +120,16 @@ class CutiFinalScheduleController extends Controller
         try {
             $prefYear = $request->filled('tahun') ? (int)$request->input('tahun') : null;
             $prefMonth = $request->filled('bulan') ? (int)$request->input('bulan') : null;
+            $overridePeriod = filter_var($request->input('override_period', false), FILTER_VALIDATE_BOOLEAN);
 
             $parsed = $this->importService->parseSpreadsheet(
                 $file->getRealPath(),
                 $ext,
                 $prefYear,
                 $prefMonth,
-                true
+                !$overridePeriod,
+                $file->getClientOriginalName(),
+                $overridePeriod
             );
             $changeSummary = $this->importService->analyzeAndSyncScheduleChanges($parsed, false, $user);
         } catch (\Throwable $e) {
@@ -143,6 +146,7 @@ class CutiFinalScheduleController extends Controller
             'detected_year'       => $parsed['tahun'],
             'detected_month'      => $parsed['bulan'],
             'detected_month_name' => $parsed['month_name'],
+            'period_warning'      => $parsed['period_warning'] ?? null,
             'detected_layanan'    => $parsed['detected_layanan'],
             'is_combined'         => $parsed['is_combined'],
             'source_sheet'        => $parsed['source_sheet'],
@@ -194,6 +198,7 @@ class CutiFinalScheduleController extends Controller
         $bulan = (int)$validated['bulan'];
         $layananInput = trim((string)($validated['layanan'] ?? ''));
         $autoDetectPeriod = filter_var($request->input('auto_detect_period', false), FILTER_VALIDATE_BOOLEAN);
+        $overridePeriod = filter_var($request->input('override_period', false), FILTER_VALIDATE_BOOLEAN);
 
         $parsed = null;
         if (in_array($ext, self::SPREADSHEET_EXTS, true)) {
@@ -203,7 +208,9 @@ class CutiFinalScheduleController extends Controller
                     $ext,
                     $tahun,
                     $bulan,
-                    $autoDetectPeriod
+                    $autoDetectPeriod,
+                    $originalFilename,
+                    $overridePeriod
                 );
             } catch (\Throwable $e) {
                 return response()->json([
@@ -211,7 +218,7 @@ class CutiFinalScheduleController extends Controller
                 ], 422);
             }
 
-            if ($autoDetectPeriod) {
+            if ($autoDetectPeriod && !$overridePeriod) {
                 $tahun = (int)$parsed['tahun'];
                 $bulan = (int)$parsed['bulan'];
             }

@@ -3726,4 +3726,148 @@ class CutiMonitoringTest extends TestCase
         $this->assertEquals(0, $kuota->cuti_diambil);
         $this->assertEquals(12, $kuota->sisa_cuti);
     }
+
+    public function test_januari_2027_final_schedule_period_detection_handles_plain_numbers_text_formulas_and_copied_december_templates(): void
+    {
+        Storage::fake('public');
+        Carbon::setTestNow(Carbon::create(2026, 12, 24, 16, 8, 0, 'Asia/Jakarta'));
+
+        $dc = User::factory()->create(['name' => 'DC Period Guard', 'jabatan' => 'NON CSO - MIDDLE MANAGEMENT DESK CONTROL']);
+        $dc->assignRole('DC');
+
+        // Helper pembangun XLSX ringan untuk menguji 4 variasi header template Januari 2027
+        $makeVariantXlsx = function (string $mode): string {
+            $spreadsheet = new Spreadsheet();
+            $gab = $spreadsheet->getActiveSheet();
+            $gab->setTitle('GABUNGAN');
+            $gab->setCellValue('A1', 'JADWAL GABUNGAN');
+
+            $baseHeaders = [
+                1 => 'NO', 2 => 'NAMA', 3 => 'LAYANAN', 4 => 'TEAM LEADER',
+            ];
+            foreach ($baseHeaders as $colIdx => $label) {
+                $gab->setCellValue([$colIdx, 3], $label);
+            }
+
+            if ($mode === 'copied_dec_template_with_jan_label') {
+                $gab->setCellValue([5, 3], 'January');
+            }
+
+            for ($d = 1; $d <= 31; $d++) {
+                $colIdx = 4 + $d; // E..AI
+                if ($mode === 'plain_numbers') {
+                    $gab->setCellValue([$colIdx, 5], $d);
+                } elseif ($mode === 'text_id_en_short') {
+                    $dt = Carbon::create(2027, 1, $d);
+                    $gab->setCellValue([$colIdx, 5], $d === 1 ? '01-Jan-27' : $dt->format('j-M-y'));
+                } elseif ($mode === 'copied_dec_template_with_jan_label') {
+                    $decDt = Carbon::create(2026, 12, $d);
+                    $gab->setCellValue([$colIdx, 5], ExcelDate::PHPToExcel($decDt));
+                } elseif ($mode === 'formula_stale_cache') {
+                    if ($d === 1) {
+                        $gab->setCellValue([$colIdx, 5], '=DATE(2027,1,1)');
+                        // Sengaja set nilai cache XML usang dari Des 2026 pada sel formula
+                        $gab->getCell([$colIdx, 5])->setCalculatedValue(ExcelDate::PHPToExcel(Carbon::create(2026, 12, 1)));
+                    } else {
+                        $prevCol = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($colIdx - 1);
+                        $gab->setCellValue([$colIdx, 5], "={$prevCol}5+1");
+                        $gab->getCell([$colIdx, 5])->setCalculatedValue(ExcelDate::PHPToExcel(Carbon::create(2026, 12, $d)));
+                    }
+                }
+            }
+
+            $gab->setCellValue([1, 6], 1);
+            $gab->setCellValue([2, 6], 'SHANIA SADHANA PUJA');
+            $gab->setCellValue([3, 6], 'CSO INBOUND');
+            $gab->setCellValue([4, 6], 'FANNY ALDIAN PUTRA');
+            for ($d = 1; $d <= 31; $d++) {
+                $gab->setCellValue([4 + $d, 6], $d % 7 === 0 ? 'L' : 'E');
+            }
+
+            $tmp = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'test_jan_' . $mode . '_' . uniqid() . '.xlsx';
+            $writer = new Xlsx($spreadsheet);
+            $writer->setPreCalculateFormulas(false);
+            $writer->save($tmp);
+            $spreadsheet->disconnectWorksheets();
+            unset($spreadsheet);
+
+            return $tmp;
+        };
+
+        $plainPath = $makeVariantXlsx('plain_numbers');
+        $textPath = $makeVariantXlsx('text_id_en_short');
+        $copiedPath = $makeVariantXlsx('copied_dec_template_with_jan_label');
+        $formulaPath = $makeVariantXlsx('formula_stale_cache');
+
+        try {
+            // 1. Header angka polos 1..31 + nama file "JADWAL ALL LAYANAN BULAN JANUARI 2027 FIX.xlsx" (diuji pada tgl 24 Des 2026) -> wajib terdeteksi Januari 2027
+            $fPlain = new UploadedFile($plainPath, 'JADWAL ALL LAYANAN BULAN JANUARI 2027 FIX.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
+            $this->actingAs($dc, 'sanctum')->post('/api/cuti/final-schedules/preview', ['file' => $fPlain], ['Accept' => 'application/json'])
+                ->assertStatus(200)
+                ->assertJsonPath('detected_year', 2027)
+                ->assertJsonPath('detected_month', 1)
+                ->assertJsonPath('detected_month_name', 'Januari 2027')
+                ->assertJsonPath('entries_count', 31);
+
+            // 2. Header teks "01-Jan-27" dengan nama file generik -> terdeteksi Januari 2027
+            $fText = new UploadedFile($textPath, 'jadwal_upload.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
+            $this->actingAs($dc, 'sanctum')->post('/api/cuti/final-schedules/preview', ['file' => $fText], ['Accept' => 'application/json'])
+                ->assertStatus(200)
+                ->assertJsonPath('detected_year', 2027)
+                ->assertJsonPath('detected_month', 1)
+                ->assertJsonPath('detected_month_name', 'Januari 2027');
+
+            // 3. Template Excel salinan Desember 2026 yang header tanggalnya masih serial Des 2026, namun berlabel "January" / nama file JANUARI 2027
+            $fCopied = new UploadedFile($copiedPath, 'JADWAL ALL LAYANAN BULAN JANUARI 2027 FIX.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
+            $copiedPreview = $this->actingAs($dc, 'sanctum')->post('/api/cuti/final-schedules/preview', ['file' => $fCopied], ['Accept' => 'application/json'])
+                ->assertStatus(200)
+                ->assertJsonPath('detected_year', 2027)
+                ->assertJsonPath('detected_month', 1)
+                ->assertJsonPath('detected_month_name', 'Januari 2027')
+                ->assertJsonPath('entries_count', 31);
+            $this->assertNotEmpty($copiedPreview->json('period_warning'));
+
+            // 4. Formula =DATE(2027,1,1) + =PREV+1 dengan cached XML value usang Des 2026 tetap terbaca sebagai Januari 2027 di PhpSpreadsheet maupun native XML reader
+            $fFormula = new UploadedFile($formulaPath, 'jadwal_formula.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
+            $this->actingAs($dc, 'sanctum')->post('/api/cuti/final-schedules/preview', ['file' => $fFormula], ['Accept' => 'application/json'])
+                ->assertStatus(200)
+                ->assertJsonPath('detected_year', 2027)
+                ->assertJsonPath('detected_month', 1)
+                ->assertJsonPath('detected_month_name', 'Januari 2027');
+
+            // Verifikasi override periode manual (mis. DC ubah ke Februari 2027 dari UI dropdown lalu upload) berjalan tanpa error 422
+            $fOverridePreview = new UploadedFile($copiedPath, 'JADWAL ALL LAYANAN BULAN JANUARI 2027 FIX.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
+            $this->actingAs($dc, 'sanctum')->post('/api/cuti/final-schedules/preview', [
+                'file'            => $fOverridePreview,
+                'tahun'           => 2027,
+                'bulan'           => 2,
+                'override_period' => 1,
+            ], ['Accept' => 'application/json'])
+                ->assertStatus(200)
+                ->assertJsonPath('detected_year', 2027)
+                ->assertJsonPath('detected_month', 2)
+                ->assertJsonPath('detected_month_name', 'Februari 2027')
+                ->assertJsonPath('days_in_month', 28)
+                ->assertJsonPath('entries_count', 28);
+
+            $fStore = new UploadedFile($copiedPath, 'JADWAL ALL LAYANAN BULAN JANUARI 2027 FIX.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
+            $this->actingAs($dc, 'sanctum')->post('/api/cuti/final-schedules', [
+                'file'               => $fStore,
+                'tahun'              => 2027,
+                'bulan'              => 1,
+                'auto_detect_period' => 0,
+                'override_period'    => 1,
+            ], ['Accept' => 'application/json'])
+                ->assertStatus(201)
+                ->assertJsonPath('data.tahun', 2027)
+                ->assertJsonPath('data.bulan', 1)
+                ->assertJsonPath('data.imported_nakers_count', 1)
+                ->assertJsonPath('data.imported_entries_count', 31);
+        } finally {
+            @unlink($plainPath);
+            @unlink($textPath);
+            @unlink($copiedPath);
+            @unlink($formulaPath);
+        }
+    }
 }
