@@ -51,25 +51,18 @@ function getDefaultNextPeriod() {
 
 const nextPeriod = computed(() => props.submissionPeriod || getDefaultNextPeriod());
 
-const isAgentWeekRestrictedDefault = computed(() => (
-  auth.hasRole('Agent')
-  && !auth.hasRole('TS')
-  && !auth.hasRole('DC')
-  && !auth.hasRole('SPV')
-  && !auth.hasRole('Admin')
-));
-
 const finalMonth = ref(currentMonthDefault);
 const finalYear = ref(currentYearDefault);
 const finalWeekIndex = ref(1);
 const finalWeekKey = ref('');
+const finalViewMode = ref('weekly'); // 'weekly' | 'full'
 const finalSearch = ref('');
 const finalTlFilter = ref('');
 const finalLoading = ref(false);
 const finalLoadedOnce = ref(false);
 
 const initialFallback = buildMonthWeeksFallback(currentYearDefault, currentMonthDefault, {
-  cumulativeUpToCurrent: isAgentWeekRestrictedDefault.value,
+  cumulativeUpToCurrent: false,
 });
 finalWeekKey.value = initialFallback.defaultWeekKey;
 const finalData = ref({
@@ -88,7 +81,7 @@ const finalData = ref({
   default_week_key: initialFallback.defaultWeekKey,
   is_h2_window: false,
   is_month_end_h2: false,
-  is_week_locked: isAgentWeekRestrictedDefault.value,
+  is_week_locked: false,
   user_layanan: auth.userLayanan || '',
   total_in_layanan: 0,
   is_layanan_locked: true,
@@ -97,6 +90,14 @@ const finalData = ref({
   team_leaders: [],
   shift_codes: [],
   nakers: [],
+});
+
+const hasNextMonthUploaded = computed(() => {
+  const nY = Number(nextPeriod.value.year);
+  const nM = Number(nextPeriod.value.month);
+  return (finalData.value?.available_periods || []).some(
+    ap => Number(ap.tahun) === nY && Number(ap.bulan) === nM
+  );
 });
 
 const isFinalCurrentMonth = computed(
@@ -134,9 +135,20 @@ const activeFinalWeekDates = computed(() => {
   return dates.filter(d => daySet.has(d.day));
 });
 
+const displayedFinalDates = computed(() => {
+  if (finalViewMode.value === 'full') {
+    return finalData.value?.dates || [];
+  }
+  return activeFinalWeekDates.value;
+});
+
+const displayedFinalDayNumbers = computed(() => {
+  return displayedFinalDates.value.map(d => d.day);
+});
+
 const filteredFinalNakers = computed(() => {
   let list = finalData.value?.nakers || [];
-  const wkKey = activeFinalWeek.value?.week_key;
+  const wkKey = finalViewMode.value === 'weekly' ? activeFinalWeek.value?.week_key : null;
   if (wkKey) {
     list = list.filter(nk => !Array.isArray(nk.visible_in_weeks) || nk.visible_in_weeks.includes(wkKey));
   }
@@ -165,7 +177,7 @@ const filteredFinalNakers = computed(() => {
 });
 
 const finalWeeklyDailySummary = computed(() => {
-  return computeWeeklyDailySummary(filteredFinalNakers.value, activeFinalWeekDates.value);
+  return computeWeeklyDailySummary(filteredFinalNakers.value, displayedFinalDates.value);
 });
 
 const myFinalWeekSummary = computed(() => {
@@ -174,12 +186,21 @@ const myFinalWeekSummary = computed(() => {
   return computeWeeklyRowCounts(me, activeFinalWeek.value.days || [], activeFinalWeekDates.value);
 });
 
+const myDisplayedSummary = computed(() => {
+  const me = finalData.value?.my_entry;
+  if (!me || !displayedFinalDates.value.length) return null;
+  return computeWeeklyRowCounts(me, displayedFinalDayNumbers.value, displayedFinalDates.value);
+});
+
 const activePeriodLabel = computed(() => {
+  if (finalData.value?.month_name) {
+    return finalData.value.month_name;
+  }
   const wk = activeFinalWeek.value;
   if (wk?.year && wk?.month && monthNamesFullId[wk.month - 1]) {
     return `${monthNamesFullId[wk.month - 1]} ${wk.year}`;
   }
-  return finalData.value?.month_name || `${monthNamesFullId[finalMonth.value - 1]} ${finalYear.value}`;
+  return `${monthNamesFullId[finalMonth.value - 1]} ${finalYear.value}`;
 });
 
 function selectWeekTab(wk) {
@@ -230,6 +251,26 @@ async function fetchFinalTeamMatrix({ auto = false, weekMode = 'default' } = {})
 }
 
 function onFinalPeriodChanged() {
+  fetchFinalTeamMatrix({ auto: false, weekMode: 'default' });
+}
+
+function prevFinalMonth() {
+  if (finalMonth.value <= 1) {
+    finalMonth.value = 12;
+    finalYear.value -= 1;
+  } else {
+    finalMonth.value -= 1;
+  }
+  fetchFinalTeamMatrix({ auto: false, weekMode: 'default' });
+}
+
+function nextFinalMonth() {
+  if (finalMonth.value >= 12) {
+    finalMonth.value = 1;
+    finalYear.value += 1;
+  } else {
+    finalMonth.value += 1;
+  }
   fetchFinalTeamMatrix({ auto: false, weekMode: 'default' });
 }
 
@@ -297,78 +338,77 @@ onMounted(() => {
     <div class="awsp-head">
       <div class="awsp-head-left">
         <div class="awsp-title-row">
-          <span class="awsp-badge">📅 JADWAL MINGGUAN</span>
+          <span class="awsp-badge">{{ finalViewMode === 'full' ? '📅 JADWAL FULL BULAN' : '📅 JADWAL MINGGUAN' }}</span>
           <span class="awsp-layanan-chip">
             Layanan: <strong>{{ finalData.user_layanan || auth.userLayanan || '-' }}</strong>
             <template v-if="finalData.has_schedule"> ({{ finalData.total_in_layanan || 0 }} Naker)</template>
           </span>
         </div>
         <p v-if="!embedded" class="awsp-sub">
-          <template v-if="showPersonalStrip">Jadwal kerja mingguan Anda &amp; rekan satu layanan</template>
-          <template v-else>Jadwal kerja mingguan tim satu layanan</template>
+          <template v-if="showPersonalStrip">Jadwal kerja Anda &amp; rekan satu layanan</template>
+          <template v-else>Jadwal kerja tim satu layanan</template>
           dari <strong>Jadwal Final DC</strong>
           <template v-if="finalData.schedule"> &bull; {{ finalData.schedule.title }}</template>
         </p>
       </div>
 
       <div class="awsp-month-controls">
-        <template v-if="!finalData.is_week_locked">
-          <select v-model="finalMonth" @change="onFinalPeriodChanged" class="awsp-select-sm">
-            <option v-for="m in monthOptions" :key="'awm-' + m.value" :value="m.value">{{ m.label }}</option>
-          </select>
-          <input
-            v-model.number="finalYear"
-            @change="onFinalPeriodChanged"
-            type="number"
-            min="2020"
-            max="2050"
-            class="awsp-year-input"
-          />
+        <button type="button" class="awsp-nav-btn" @click="prevFinalMonth" title="Bulan Sebelumnya">&larr;</button>
+        <select v-model="finalMonth" @change="onFinalPeriodChanged" class="awsp-select-sm" title="Pilih Bulan Jadwal">
+          <option v-for="m in monthOptions" :key="'awm-' + m.value" :value="m.value">{{ m.label }}</option>
+        </select>
+        <input
+          v-model.number="finalYear"
+          @change="onFinalPeriodChanged"
+          type="number"
+          min="2020"
+          max="2050"
+          class="awsp-year-input"
+          title="Pilih Tahun Jadwal"
+        />
+        <button type="button" class="awsp-nav-btn" @click="nextFinalMonth" title="Bulan Berikutnya">&rarr;</button>
+        <button
+          type="button"
+          class="awsp-quick-btn"
+          :class="{ active: isFinalCurrentMonth }"
+          @click="jumpToFinalCurrentMonth"
+        >
+          Bulan Ini
+        </button>
+        <button
+          type="button"
+          class="awsp-quick-btn"
+          :class="{ active: isFinalNextMonth, 'has-uploaded': hasNextMonthUploaded }"
+          @click="jumpToFinalNextMonth"
+          :title="`Lihat jadwal ${nextPeriod.label}${hasNextMonthUploaded ? ' (Sudah Diupload DC)' : ''}`"
+        >
+          <span v-if="hasNextMonthUploaded" class="wk-now-dot" title="Sudah diunggah DC"></span>
+          <span>Bulan Depan</span>
+        </button>
+        <div class="awsp-mode-switch" role="group" aria-label="Mode tampilan jadwal">
           <button
             type="button"
-            class="awsp-quick-btn"
-            :class="{ active: isFinalCurrentMonth }"
-            @click="jumpToFinalCurrentMonth"
+            class="awsp-mode-btn"
+            :class="{ active: finalViewMode === 'weekly' }"
+            @click="finalViewMode = 'weekly'"
           >
-            Bulan Ini
+            Per Minggu
           </button>
           <button
             type="button"
-            class="awsp-quick-btn"
-            :class="{ active: isFinalNextMonth }"
-            @click="jumpToFinalNextMonth"
+            class="awsp-mode-btn"
+            :class="{ active: finalViewMode === 'full' }"
+            @click="finalViewMode = 'full'"
           >
-            Bulan Depan
+            Full Bulan ({{ finalData.dates?.length || 0 }} Hari)
           </button>
-        </template>
-        <template v-else>
-          <span class="awsp-period-readonly">{{ activePeriodLabel }}</span>
-          <button
-            v-if="!isFinalCurrentMonth"
-            type="button"
-            class="awsp-quick-btn"
-            @click="jumpToFinalCurrentMonth"
-          >
-            Bulan Ini
-          </button>
-          <button
-            v-if="finalData.is_month_end_h2 && !isFinalNextMonth"
-            type="button"
-            class="awsp-quick-btn"
-            @click="jumpToFinalNextMonth"
-          >
-            Bulan Depan
-          </button>
-          <span v-if="finalData.is_h2_window" class="awsp-h2-pill" title="Minggu berikutnya terbuka mulai H-2 sebelum minggu berjalan berakhir">
-            Week Berikutnya Terbuka (H-2)
-          </span>
-        </template>
+        </div>
         <button
           type="button"
           class="awsp-nav-btn awsp-refresh-sq"
           @click="fetchFinalTeamMatrix({ auto: false, weekMode: 'default' })"
           :disabled="finalLoading"
-          title="Muat ulang jadwal mingguan"
+          title="Muat ulang jadwal"
         >
           ↻
         </button>
@@ -406,9 +446,24 @@ onMounted(() => {
       </div>
 
       <template v-else>
-        <!-- Bar Pilihan Minggu + Legenda -->
+        <!-- Bar Pilihan Periode Terupload (Jika lebih dari 1 bulan telah diunggah DC) -->
+        <div v-if="finalData.available_periods?.length > 1" class="awsp-uploaded-periods-strip">
+          <span class="awsp-up-lbl">Arsip Jadwal Terunggah:</span>
+          <button
+            v-for="ap in finalData.available_periods"
+            :key="'up-' + ap.tahun + '-' + ap.bulan"
+            type="button"
+            class="awsp-up-btn"
+            :class="{ active: Number(ap.bulan) === Number(finalMonth) && Number(ap.tahun) === Number(finalYear) }"
+            @click="jumpToUploadedPeriod(ap)"
+          >
+            📅 {{ ap.label }}
+          </button>
+        </div>
+
+        <!-- Bar Pilihan Minggu / Info Full Bulan + Legenda -->
         <div class="awsp-week-bar">
-          <div class="awsp-week-pills">
+          <div v-if="finalViewMode === 'weekly'" class="awsp-week-pills">
             <button
               v-for="wk in finalData.weeks"
               :key="'wk-' + getWeekIdentifier(wk)"
@@ -417,7 +472,6 @@ onMounted(() => {
               :class="{
                 active: getWeekIdentifier(activeFinalWeek) === getWeekIdentifier(wk),
                 'is-current': wk.is_current_week,
-                'is-next-unlocked': finalData.is_week_locked && !wk.is_current_week && wk.is_next_month,
               }"
               @click="selectWeekTab(wk)"
             >
@@ -425,6 +479,9 @@ onMounted(() => {
               <span>{{ wk.label }}</span>
               <small>({{ wk.range_label }})</small>
             </button>
+          </div>
+          <div v-else class="awsp-full-info">
+            Menampilkan keseluruhan jadwal tanggal 1–{{ finalData.dates?.length || 31 }} (<strong>{{ activePeriodLabel }}</strong>) &bull; Geser tabel ke kanan untuk melihat seluruh tanggal.
           </div>
 
           <div class="awsp-week-right">
@@ -437,6 +494,7 @@ onMounted(() => {
               <span class="leg-chip fs-badge-ctd">CTD</span>
             </div>
             <button
+              v-if="finalViewMode === 'weekly'"
               type="button"
               class="awsp-quick-btn"
               :class="{ active: isFinalCurrentMonth && activeFinalWeek?.is_current_week }"
@@ -447,19 +505,21 @@ onMounted(() => {
           </div>
         </div>
 
-        <!-- Ringkasan Jadwal Pribadi Minggu Aktif -->
-        <div v-if="showPersonalStrip && finalData.my_entry && activeFinalWeek && activeFinalWeek.has_schedule !== false" class="awsp-my-week-strip">
+        <!-- Ringkasan Jadwal Pribadi -->
+        <div v-if="showPersonalStrip && finalData.my_entry && displayedFinalDates.length && (finalViewMode === 'full' || !activeFinalWeek || activeFinalWeek.has_schedule !== false)" class="awsp-my-week-strip">
           <div class="mws-head">
-            <span class="mws-title">👤 Jadwal Anda — {{ activeFinalWeek.label }} ({{ activeFinalWeek.range_label }})</span>
-            <span v-if="myFinalWeekSummary" class="mws-stats">
-              Shift: <strong>{{ myFinalWeekSummary.shift }}</strong> &bull;
-              OFF (L): <strong>{{ myFinalWeekSummary.off }}</strong>
-              <template v-if="myFinalWeekSummary.cuti > 0"> &bull; Cuti: <strong>{{ myFinalWeekSummary.cuti }}</strong></template>
+            <span class="mws-title">
+              👤 Jadwal Anda — {{ finalViewMode === 'full' ? activePeriodLabel : `${activeFinalWeek?.label || ''} (${activeFinalWeek?.range_label || ''})` }}
+            </span>
+            <span v-if="myDisplayedSummary" class="mws-stats">
+              Shift: <strong>{{ myDisplayedSummary.shift }}</strong> &bull;
+              OFF (L): <strong>{{ myDisplayedSummary.off }}</strong>
+              <template v-if="myDisplayedSummary.cuti > 0"> &bull; Cuti: <strong>{{ myDisplayedSummary.cuti }}</strong></template>
             </span>
           </div>
-          <div class="mws-days">
+          <div class="mws-days" :class="{ 'is-scroll': finalViewMode === 'full' }">
             <div
-              v-for="d in activeFinalWeekDates"
+              v-for="d in displayedFinalDates"
               :key="'mws-' + d.date"
               class="mws-day-chip"
               :class="{ 'is-today': d.is_today, 'is-wknd': d.is_weekend }"
@@ -477,7 +537,7 @@ onMounted(() => {
           </div>
         </div>
 
-        <div v-if="activeFinalWeek && activeFinalWeek.has_schedule === false" class="awsp-empty-box">
+        <div v-if="finalViewMode === 'weekly' && activeFinalWeek && activeFinalWeek.has_schedule === false" class="awsp-empty-box">
           <div>
             <strong>Jadwal {{ activeFinalWeek.label }} ({{ activeFinalWeek.range_label }}) belum diunggah Desk Control.</strong>
             <p class="awsp-empty-sub">
@@ -517,14 +577,14 @@ onMounted(() => {
           </template>
         </div>
 
-        <div v-else class="awsp-table-scroll" :class="{ 'is-compact': !embedded }">
+        <div v-else class="awsp-table-scroll" :class="{ 'is-compact': !embedded, 'is-full-month': finalViewMode === 'full' }">
           <table class="awsp-matrix-table">
             <thead>
               <tr>
                 <th class="sticky-no">NO</th>
                 <th class="sticky-nama">NAMA &amp; TEAM LEADER</th>
                 <th
-                  v-for="d in activeFinalWeekDates"
+                  v-for="d in displayedFinalDates"
                   :key="'mh-' + d.date"
                   class="th-day th-week-day"
                   :class="{ 'is-wknd': d.is_weekend, 'is-today-col': d.is_today }"
@@ -558,7 +618,7 @@ onMounted(() => {
                   </div>
                 </td>
                 <td
-                  v-for="d in activeFinalWeekDates"
+                  v-for="d in displayedFinalDates"
                   :key="'mc-' + (nk.id || nk.nama) + '-' + d.date"
                   class="td-day td-week-day"
                   :class="{ 'is-wknd': d.is_weekend, 'is-today-col': d.is_today }"
@@ -574,13 +634,13 @@ onMounted(() => {
                   <span v-else class="td-dash">-</span>
                 </td>
                 <td class="td-sum text-emerald">
-                  {{ computeWeeklyRowCounts(nk, activeFinalWeek?.days || [], activeFinalWeekDates).shift }}
+                  {{ computeWeeklyRowCounts(nk, displayedFinalDayNumbers, displayedFinalDates).shift }}
                 </td>
                 <td class="td-sum text-off-dark">
-                  {{ computeWeeklyRowCounts(nk, activeFinalWeek?.days || [], activeFinalWeekDates).off }}
+                  {{ computeWeeklyRowCounts(nk, displayedFinalDayNumbers, displayedFinalDates).off }}
                 </td>
                 <td class="td-sum text-purple">
-                  {{ computeWeeklyRowCounts(nk, activeFinalWeek?.days || [], activeFinalWeekDates).cuti }}
+                  {{ computeWeeklyRowCounts(nk, displayedFinalDayNumbers, displayedFinalDates).cuti }}
                 </td>
               </tr>
             </tbody>
@@ -589,7 +649,7 @@ onMounted(() => {
                 <td class="sticky-no"></td>
                 <td class="sticky-nama"><strong>ON DUTY / OFF (L) / CUTI</strong></td>
                 <td
-                  v-for="d in activeFinalWeekDates"
+                  v-for="d in displayedFinalDates"
                   :key="'wf-' + d.date"
                   class="td-wk-foot"
                   :class="{ 'is-wknd': d.is_weekend, 'is-today-col': d.is_today }"
@@ -745,6 +805,7 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
   height: 30px;
   margin: 0;
   padding: 0 10px;
@@ -761,6 +822,81 @@ onMounted(() => {
   background: #2563eb;
   border-color: #2563eb;
   color: #ffffff;
+}
+.awsp-quick-btn.has-uploaded:not(.active) {
+  border-color: #6ee7b7;
+  background: #ecfdf5;
+  color: #047857;
+}
+.awsp-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #f8fafc;
+}
+.awsp-mode-btn {
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  background: transparent;
+  color: #475569;
+  font-size: 0.73rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.awsp-mode-btn.active {
+  background: #0f766e;
+  color: #ffffff;
+}
+.awsp-uploaded-periods-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+.awsp-up-lbl {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #475569;
+}
+.awsp-up-btn {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.71rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.awsp-up-btn.active {
+  background: #eff6ff;
+  border-color: #2563eb;
+  color: #1d4ed8;
+  font-weight: 800;
+}
+.awsp-full-info {
+  font-size: 0.75rem;
+  color: #475569;
+}
+.mws-days.is-scroll {
+  display: flex;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+.mws-days.is-scroll .mws-day-chip {
+  min-width: 66px;
+  flex-shrink: 0;
+}
+.awsp-table-scroll.is-full-month .th-week-day {
+  min-width: 44px;
 }
 
 .awsp-body {

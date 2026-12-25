@@ -2518,9 +2518,8 @@ class CutiMonitoringTest extends TestCase
             $endahEntry = CutiFinalScheduleEntry::where('nama', 'ENDAH TRI UTAMI')->firstOrFail();
             $this->assertEquals('L', $endahEntry->days['1'] ?? $endahEntry->days[1]);
 
-            // 4. Agent DANANG SETYADI melihat Matriks Tim -> hanya tampil semua naker pada layanan CSO INBOUND
-            // Karena tgl uji = 13 Des 2026 (Minggu 2 berakhir 13 Des -> H-2 aktif), minggu yang tampil bersifat kumulatif:
-            // Minggu 1 (sudah berjalan), Minggu 2 (sedang berjalan), dan Minggu 3 (terbuka H-2); Minggu 4 & 5 tetap tersembunyi.
+            // 4. Agent DANANG SETYADI melihat Matriks Tim -> hanya tampil semua naker pada layanan CSO INBOUND,
+            // dengan seluruh 5 minggu dan seluruh 31 hari terlihat penuh tanpa penguncian minggu
             $agentRes = $this->actingAs($danang, 'sanctum')
                 ->getJson('/api/cuti/final-schedules/matrix?month=1&year=2027&auto=1&layanan=SECURITY')
                 ->assertStatus(200)
@@ -2528,14 +2527,11 @@ class CutiMonitoringTest extends TestCase
                 ->assertJsonPath('month', 12)
                 ->assertJsonPath('year', 2026)
                 ->assertJsonPath('is_layanan_locked', true)
-                ->assertJsonPath('is_week_locked', true)
+                ->assertJsonPath('is_week_locked', false)
                 ->assertJsonPath('user_layanan', 'CSO INBOUND')
-                ->assertJsonPath('is_h2_window', true)
                 ->assertJsonPath('default_week_index', 2)
-                ->assertJsonCount(3, 'weeks')
-                ->assertJsonPath('weeks.0.week_index', 1)
-                ->assertJsonPath('weeks.1.week_index', 2)
-                ->assertJsonPath('weeks.2.week_index', 3)
+                ->assertJsonCount(5, 'weeks')
+                ->assertJsonCount(31, 'dates')
                 ->assertJsonCount(2, 'nakers');
 
             $nakers = $agentRes->json('nakers');
@@ -2546,7 +2542,8 @@ class CutiMonitoringTest extends TestCase
             $this->assertArrayHasKey('1', $danangRow['days']);
             $this->assertEquals('I', $danangRow['days']['7'] ?? $danangRow['days'][7]);
             $this->assertEquals('L', $danangRow['days']['10'] ?? $danangRow['days'][10]);
-            $this->assertArrayNotHasKey('25', $danangRow['days']);
+            $this->assertArrayHasKey('25', $danangRow['days']);
+            $this->assertArrayHasKey('31', $danangRow['days']);
 
             // 5. Agent dari layanan 'CSO DIGILIVE CHAT - MY ICON+' (alias nama DB) tetap cocok ke 'CSO DIGILIVE CHAT - MYICON+ (ICHAT)'
             $ichatRes = $this->actingAs($ichatAgent, 'sanctum')
@@ -2579,7 +2576,7 @@ class CutiMonitoringTest extends TestCase
         }
     }
 
-    public function test_agent_only_sees_cumulative_weeks_unlocking_h2_and_month_end_while_ts_and_dc_unaffected(): void
+    public function test_agent_and_all_naker_can_view_full_month_and_preview_uploaded_future_schedule(): void
     {
         $dc = User::factory()->create([
             'name'    => 'DC Scheduler',
@@ -2596,7 +2593,7 @@ class CutiMonitoringTest extends TestCase
         $ts->assignRole('TS');
 
         $agent = User::factory()->create([
-            'name'    => 'AGENT PROGRESSIVE',
+            'name'    => 'AGENT FULL SCHEDULE',
             'email'   => 'agent.wk@example.com',
             'jabatan' => 'CSO INBOUND',
         ]);
@@ -2605,7 +2602,7 @@ class CutiMonitoringTest extends TestCase
         $makeCsv = function (int $daysCount, string $shiftChar): string {
             $headers = array_merge(['NAMA', 'LAYANAN', 'TEAM LEADER'], range(1, $daysCount));
             $rowTs = ['KRISNA YUDHA PRATAMA', 'CSO INBOUND', 'TL SATU'];
-            $rowAgent = ['AGENT PROGRESSIVE', 'CSO INBOUND', 'TL SATU'];
+            $rowAgent = ['AGENT FULL SCHEDULE', 'CSO INBOUND', 'TL SATU'];
             for ($d = 1; $d <= $daysCount; $d++) {
                 $code = ($d % 7 === 0) ? 'L' : $shiftChar;
                 $rowTs[] = $code;
@@ -2632,113 +2629,59 @@ class CutiMonitoringTest extends TestCase
             'bulan' => 1,
         ], ['Accept' => 'application/json'])->assertStatus(201);
 
-        // 1. Kamis 24 Des 2026 (Minggu 4: 21-27 Des, H-3 sebelum habis):
-        // - Role TS & DC TIDAK terpengaruh (melihat seluruh 5 minggu Dec 2026 & penuh Jan 2027)
-        Carbon::setTestNow(Carbon::create(2026, 12, 24, 11, 30, 0, 'Asia/Jakarta'));
-        $this->actingAs($ts, 'sanctum')
+        // Pada 25 Desember 2026 (Desember berjalan): Agent tidak dikunci per minggu dan tetap bisa:
+        // 1) Melihat keseluruhan 5 minggu & 31 hari Desember 2026
+        // 2) Melihat daftar seluruh periode yang sudah diupload DC (termasuk Januari 2027)
+        // 3) Membuka & mem-preview keseluruhan jadwal Januari 2027 penuh (1-31 Jan) dari akun Agent maupun TS
+        Carbon::setTestNow(Carbon::create(2026, 12, 25, 22, 40, 0, 'Asia/Jakarta'));
+
+        $agentDec = $this->actingAs($agent, 'sanctum')
             ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
             ->assertStatus(200)
+            ->assertJsonPath('has_schedule', true)
+            ->assertJsonPath('schedule_locked', false)
             ->assertJsonPath('is_week_locked', false)
-            ->assertJsonCount(5, 'weeks');
+            ->assertJsonPath('is_layanan_locked', true)
+            ->assertJsonCount(5, 'weeks')
+            ->assertJsonCount(31, 'dates');
+
+        $availLabels = collect($agentDec->json('available_periods'))->pluck('label')->all();
+        $this->assertContains('Januari 2027', $availLabels);
+        $this->assertContains('Desember 2026', $availLabels);
+        $this->assertArrayHasKey('1', $agentDec->json('nakers.0.days'));
+        $this->assertArrayHasKey('31', $agentDec->json('nakers.0.days'));
+        $this->assertEquals('P', $agentDec->json('nakers.0.days_by_date.2026-12-25'));
+        $this->assertEquals('P', $agentDec->json('nakers.0.days_by_date.2026-12-31'));
+
+        $agentJan = $this->actingAs($agent, 'sanctum')
+            ->getJson('/api/cuti/final-schedules/matrix?month=1&year=2027')
+            ->assertStatus(200)
+            ->assertJsonPath('has_schedule', true)
+            ->assertJsonPath('schedule_locked', false)
+            ->assertJsonPath('is_week_locked', false)
+            ->assertJsonPath('is_layanan_locked', true)
+            ->assertJsonPath('month', 1)
+            ->assertJsonPath('year', 2027)
+            ->assertJsonCount(5, 'weeks')
+            ->assertJsonCount(31, 'dates');
+        $this->assertArrayHasKey('1', $agentJan->json('nakers.0.days'));
+        $this->assertArrayHasKey('31', $agentJan->json('nakers.0.days'));
+        $this->assertEquals('A', $agentJan->json('nakers.0.days_by_date.2027-01-01'));
+        $this->assertEquals('A', $agentJan->json('nakers.0.days_by_date.2027-01-31'));
+
+        // Role TS & DC juga tetap tidak terpengaruh dan melihat periode penuh
         $this->actingAs($ts, 'sanctum')
             ->getJson('/api/cuti/final-schedules/matrix?month=1&year=2027')
             ->assertStatus(200)
             ->assertJsonPath('is_week_locked', false)
-            ->assertJsonCount(5, 'weeks');
+            ->assertJsonCount(5, 'weeks')
+            ->assertJsonCount(31, 'dates');
+
         $this->actingAs($dc, 'sanctum')
             ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
             ->assertStatus(200)
             ->assertJsonPath('is_week_locked', false)
             ->assertJsonCount(5, 'weeks');
-
-        // - Role Agent: Minggu 1..4 tampil kumulatif, Minggu 5 belum terbuka, Jan 2027 masih terkunci, Nov 2026 tetap tampil penuh
-        $agentDec24 = $this->actingAs($agent, 'sanctum')
-            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
-            ->assertStatus(200)
-            ->assertJsonPath('is_week_locked', true)
-            ->assertJsonPath('is_h2_window', false)
-            ->assertJsonPath('default_week_key', '2026-12-w4')
-            ->assertJsonCount(4, 'weeks')
-            ->assertJsonPath('weeks.0.week_index', 1)
-            ->assertJsonPath('weeks.3.week_index', 4);
-        $this->assertArrayHasKey('1', $agentDec24->json('nakers.0.days'));
-        $this->assertArrayHasKey('24', $agentDec24->json('nakers.0.days'));
-        $this->assertArrayNotHasKey('28', $agentDec24->json('nakers.0.days'));
-
-        $this->actingAs($agent, 'sanctum')
-            ->getJson('/api/cuti/final-schedules/matrix?month=11&year=2026')
-            ->assertStatus(200)
-            ->assertJsonPath('has_schedule', true)
-            ->assertJsonCount(6, 'weeks'); // Nov 2026 (Minggu 1 = 1 Nov .. Minggu 6 = 30 Nov) penuh terlihat
-
-        $this->actingAs($agent, 'sanctum')
-            ->getJson('/api/cuti/final-schedules/matrix?month=1&year=2027')
-            ->assertStatus(200)
-            ->assertJsonPath('schedule_locked', true)
-            ->assertJsonPath('has_schedule', false)
-            ->assertJsonCount(0, 'weeks');
-
-        // 2. Kamis 3 Des (Minggu 1 sebelum H-2): hanya Minggu 1; Jumat 4 Des (H-2): Minggu 1 & 2 terbuka; Kamis 10 Des (Minggu 2): Minggu 1 tetap tampil!
-        Carbon::setTestNow(Carbon::create(2026, 12, 3, 10, 0, 0, 'Asia/Jakarta'));
-        $this->actingAs($agent, 'sanctum')
-            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
-            ->assertStatus(200)
-            ->assertJsonPath('is_h2_window', false)
-            ->assertJsonCount(1, 'weeks');
-
-        Carbon::setTestNow(Carbon::create(2026, 12, 4, 10, 0, 0, 'Asia/Jakarta'));
-        $this->actingAs($agent, 'sanctum')
-            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
-            ->assertStatus(200)
-            ->assertJsonPath('is_h2_window', true)
-            ->assertJsonCount(2, 'weeks');
-
-        Carbon::setTestNow(Carbon::create(2026, 12, 10, 10, 0, 0, 'Asia/Jakarta'));
-        $this->actingAs($agent, 'sanctum')
-            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
-            ->assertStatus(200)
-            ->assertJsonPath('is_h2_window', false)
-            ->assertJsonPath('default_week_key', '2026-12-w2')
-            ->assertJsonCount(2, 'weeks');
-
-        // 3. Jumat 25 Des (Minggu 4 H-2): Minggu 1..5 terbuka kumulatif; Senin 28 Des: tetap Minggu 1..5, Jan belum terbuka
-        Carbon::setTestNow(Carbon::create(2026, 12, 25, 10, 0, 0, 'Asia/Jakarta'));
-        $this->actingAs($agent, 'sanctum')
-            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
-            ->assertStatus(200)
-            ->assertJsonPath('is_h2_window', true)
-            ->assertJsonCount(5, 'weeks');
-
-        Carbon::setTestNow(Carbon::create(2026, 12, 28, 10, 0, 0, 'Asia/Jakarta'));
-        $this->actingAs($agent, 'sanctum')
-            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
-            ->assertStatus(200)
-            ->assertJsonPath('is_h2_window', false)
-            ->assertJsonPath('is_month_end_h2', false)
-            ->assertJsonCount(5, 'weeks');
-
-        // 4. Selasa 29 Des (H-2 AKHIR BULAN): Minggu 1..5 Des + Minggu 1 Jan (1-3 Jan) terbuka!
-        Carbon::setTestNow(Carbon::create(2026, 12, 29, 10, 0, 0, 'Asia/Jakarta'));
-        $agentDec29 = $this->actingAs($agent, 'sanctum')
-            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
-            ->assertStatus(200)
-            ->assertJsonPath('is_h2_window', true)
-            ->assertJsonPath('is_month_end_h2', true)
-            ->assertJsonCount(6, 'weeks')
-            ->assertJsonPath('weeks.4.week_key', '2026-12-w5')
-            ->assertJsonPath('weeks.5.week_key', '2027-1-w1')
-            ->assertJsonPath('weeks.5.is_next_month', true);
-        $this->assertEquals('P', $agentDec29->json('nakers.0.days_by_date.2026-12-29'));
-        $this->assertEquals('A', $agentDec29->json('nakers.0.days_by_date.2027-01-01'));
-        $this->assertArrayNotHasKey('2027-01-04', $agentDec29->json('nakers.0.days_by_date'));
-
-        // Membuka ?month=1&year=2027 saat akhir bulan H-2 hanya menampilkan Minggu 1 Jan
-        $this->actingAs($agent, 'sanctum')
-            ->getJson('/api/cuti/final-schedules/matrix?month=1&year=2027')
-            ->assertStatus(200)
-            ->assertJsonPath('has_schedule', true)
-            ->assertJsonCount(1, 'weeks')
-            ->assertJsonPath('weeks.0.week_index', 1);
     }
 
     public function test_dc_can_configure_daily_cuti_quota_limits_and_block_after_max_per_layanan(): void
