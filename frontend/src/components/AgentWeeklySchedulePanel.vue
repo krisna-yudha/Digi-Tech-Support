@@ -405,7 +405,7 @@ onMounted(() => {
       </div>
 
       <div class="awsp-month-controls">
-        <button type="button" class="awsp-nav-btn" @click="prevFinalMonth" title="Bulan Sebelumnya">&larr;</button>
+        <button type="button" class="awsp-nav-btn is-prev" @click="prevFinalMonth" title="Bulan Sebelumnya">&larr;</button>
         <select v-model="finalMonth" @change="onFinalPeriodChanged" class="awsp-select-sm" title="Pilih Bulan Jadwal">
           <option v-for="m in monthOptions" :key="'awm-' + m.value" :value="m.value">{{ m.label }}</option>
         </select>
@@ -418,7 +418,7 @@ onMounted(() => {
           class="awsp-year-input"
           title="Pilih Tahun Jadwal"
         />
-        <button type="button" class="awsp-nav-btn" @click="nextFinalMonth" title="Bulan Berikutnya">&rarr;</button>
+        <button type="button" class="awsp-nav-btn is-next" @click="nextFinalMonth" title="Bulan Berikutnya">&rarr;</button>
         <button
           type="button"
           class="awsp-quick-btn"
@@ -1459,24 +1459,66 @@ onMounted(() => {
     flex-wrap: wrap;
     gap: 6px;
   }
-  .awsp-month-controls .awsp-select-sm {
+  .awsp-month-controls .awsp-nav-btn.is-prev {
     order: 1;
-    flex: 1 1 calc(100% - 116px);
+    width: 30px;
+    flex: 0 0 30px;
+  }
+  .awsp-month-controls .awsp-select-sm {
+    order: 2;
+    flex: 1 1 0%;
     min-width: 0;
   }
   .awsp-month-controls .awsp-year-input {
-    order: 2;
-    width: 72px;
-    min-width: 72px;
+    order: 3;
+    width: 62px;
+    min-width: 62px;
+  }
+  .awsp-month-controls .awsp-nav-btn.is-next {
+    order: 4;
+    width: 30px;
+    flex: 0 0 30px;
   }
   .awsp-month-controls .awsp-refresh-sq {
-    order: 3;
-    width: 32px;
-    flex: 0 0 32px;
+    order: 5;
+    width: 30px;
+    flex: 0 0 30px;
   }
   .awsp-month-controls .awsp-quick-btn {
-    order: 4;
+    order: 6;
     flex: 1 1 calc(50% - 3px);
+  }
+  .awsp-month-controls .awsp-mode-switch {
+    order: 7;
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .awsp-mode-btn {
+    height: 32px;
+    padding: 0 8px;
+    text-align: center;
+  }
+  .awsp-up-lbl {
+    width: 100%;
+    font-size: 0.7rem;
+  }
+  .awsp-export-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .awsp-export-btn {
+    width: 100%;
+    justify-content: center;
+    height: 34px;
+    padding: 0 6px;
+    font-size: 0.71rem;
+  }
+  .awsp-export-toast {
+    grid-column: 1 / -1;
+    text-align: center;
   }
   .awsp-body {
     padding: 12px 14px;
@@ -1554,20 +1596,28 @@ onMounted(() => {
     padding: 6px 4px;
   }
   .sticky-nama {
-    min-width: 155px;
-    max-width: 175px;
-    padding: 6px 8px !important;
+    min-width: 132px;
+    max-width: 148px;
+    padding: 6px 6px !important;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .awsp-matrix-table thead .sticky-nama,
+  .awsp-wk-foot .sticky-nama {
+    font-size: 0.69rem;
   }
   .mn-name {
-    max-width: 112px;
+    max-width: 96px;
+    font-size: 0.73rem;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .mn-lay {
-    max-width: 155px;
+    max-width: 136px;
+    font-size: 0.62rem;
   }
   .th-week-day {
-    min-width: 48px;
+    min-width: 44px;
   }
 }
 

@@ -1614,8 +1614,8 @@ onMounted(async () => {
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  min-height: 28px;
-  justify-content: center;
+  min-height: 36px;
+  justify-content: flex-start;
 }
 
 .mdc-day {
@@ -1895,6 +1895,19 @@ onMounted(async () => {
   .widget-status-pill {
     font-size: 0.72rem;
     padding: 3px 8px;
+  }
+  .history-section-card {
+    padding: 14px 15px;
+  }
+  .history-header-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .history-header-row .btn-outline-action {
+    width: 100%;
+    justify-content: center;
+    padding: 9px 14px;
   }
   .history-card {
     padding: 12px;
