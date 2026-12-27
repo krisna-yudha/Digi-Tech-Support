@@ -4,6 +4,7 @@ import api from '../services/api';
 import { useAuthStore } from '../stores/auth';
 import NakerHistoryTimeline from '../components/NakerHistoryTimeline.vue';
 import { formatGenderShort } from '../utils/genderHelper';
+import { exportUserAccountsExcel } from '../utils/userAccountExcelExport';
 
 const auth       = useAuthStore();
 const fileInput  = ref(null);
@@ -13,7 +14,9 @@ const progress   = ref(0);
 const toast      = ref(null);
 const users      = ref([]);
 const loadingUsers = ref(false);
+const exportingUsers = ref(false);
 let toastTimer   = null;
+const canExportUsers = computed(() => auth.hasRole('Admin') || auth.hasRole('SPV'));
 
 const MONTH_OPTIONS = [
   { value: 1, label: 'Januari' },
@@ -586,6 +589,35 @@ async function fetchUsers() {
     showToast('error', 'Gagal memuat data user.');
   } finally {
     loadingUsers.value = false;
+  }
+}
+
+async function exportFilteredUsersExcel() {
+  if (exportingUsers.value || !canExportUsers.value) return;
+  if (!filteredUsers.value.length) {
+    showToast('error', 'Tidak ada data akun naker yang cocok dengan filter untuk diekspor.');
+    return;
+  }
+
+  exportingUsers.value = true;
+  try {
+    const scopeLabel = accountScope.value === 'naker'
+      ? 'Naker Site'
+      : (accountScope.value === 'support' ? 'Support / Dummy' : 'Semua Akun');
+    const fileName = await exportUserAccountsExcel({
+      users: filteredUsers.value,
+      scopeLabel,
+      roleFilter: filterRole.value,
+      layananFilter: filterLayanan.value,
+      searchQuery: userSearch.value.trim(),
+      loginUrl: `${window.location.origin}/login`,
+    });
+    showToast('success', `Berhasil mengekspor ${filteredUsers.value.length} akun ke ${fileName}.`);
+  } catch (err) {
+    console.error('Export user accounts failed:', err);
+    showToast('error', 'Gagal mengekspor akun naker ke Excel.');
+  } finally {
+    exportingUsers.value = false;
   }
 }
 
@@ -1672,6 +1704,17 @@ async function deleteUser(user) {
           <span>{{ activeView === 'history' ? 'Daftar User' : 'Riwayat Upload' }}</span>
           <span v-if="importBatches.length" class="um-hist-badge">{{ activeImportBatchesCount }}</span>
         </button>
+        <button
+          v-if="canExportUsers"
+          type="button"
+          class="btn-export-users"
+          :disabled="exportingUsers || filteredUsers.length === 0"
+          @click="exportFilteredUsersExcel"
+          :title="`Export ${filteredUsers.length} akun sesuai filter aktif ke Excel (.xlsx) untuk dibagikan ke naker`"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>{{ exportingUsers ? 'Mengekspor...' : `Export Akun (${filteredUsers.length})` }}</span>
+        </button>
         <button type="button" class="btn-add-user" @click="openCreateUserModal">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           <span>Tambah User</span>
@@ -2247,6 +2290,29 @@ async function deleteUser(user) {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.btn-export-users {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1.5px solid #6ee7b7;
+  border-radius: 10px;
+  padding: 9px 15px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+.btn-export-users:hover:not(:disabled) {
+  background: #d1fae5;
+  border-color: #34d399;
+}
+.btn-export-users:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .btn-add-user {
   background: #ffffff;
@@ -3043,6 +3109,7 @@ async function deleteUser(user) {
     grid-template-columns: 1fr 1fr;
     gap: 8px;
   }
+  .btn-export-users,
   .btn-add-user,
   .btn-import-header {
     width: 100%;

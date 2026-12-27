@@ -45,9 +45,13 @@ class AuthController extends Controller
                 // Exact full email or email with domain
                 $q->whereRaw('LOWER(email) = ?', [$inputLower])
                   ->orWhereRaw('LOWER(email) = ?', [$inputLower . '@ts.internal'])
+                  ->orWhereRaw('LOWER(email) = ?', [$inputLower . '@iconpln.co.id'])
                   ->orWhereRaw('LOWER(email) = ?', [$localPart . '@ts.internal'])
+                  ->orWhereRaw('LOWER(email) = ?', [$localPart . '@iconpln.co.id'])
                   ->orWhereRaw('LOWER(email) = ?', [$withDot . '@ts.internal'])
+                  ->orWhereRaw('LOWER(email) = ?', [$withDot . '@iconpln.co.id'])
                   ->orWhereRaw('LOWER(email) = ?', [$withUnderscore . '@ts.internal'])
+                  ->orWhereRaw('LOWER(email) = ?', [$withUnderscore . '@iconpln.co.id'])
                   ->orWhereRaw('LOWER(name) = ?', [$inputLower])
                   ->orWhereRaw('LOWER(name) = ?', [$withSpace])
                   ->orWhereRaw('LOWER(REPLACE(name, " ", ".")) = ?', [$localPart])
@@ -67,7 +71,8 @@ class AuthController extends Controller
                 // Match stripped alphanumeric if not empty
                 if (!empty($cleanAlphanumeric) && strlen($cleanAlphanumeric) >= 3) {
                     $q->orWhereRaw("LOWER(REPLACE(REPLACE(REPLACE(email, '.', ''), '_', ''), '-', '')) = ?", [$cleanAlphanumeric])
-                      ->orWhereRaw("LOWER(REPLACE(REPLACE(REPLACE(email, '.', ''), '_', ''), '-', '')) = ?", [$cleanAlphanumeric . 'tsinternal']);
+                      ->orWhereRaw("LOWER(REPLACE(REPLACE(REPLACE(email, '.', ''), '_', ''), '-', '')) = ?", [$cleanAlphanumeric . 'tsinternal'])
+                      ->orWhereRaw("LOWER(REPLACE(REPLACE(REPLACE(email, '.', ''), '_', ''), '-', '')) = ?", [$cleanAlphanumeric . 'iconplncoid']);
                 }
             })
             ->first();

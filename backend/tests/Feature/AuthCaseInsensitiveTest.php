@@ -91,6 +91,26 @@ class AuthCaseInsensitiveTest extends TestCase
         $res7->assertStatus(200);
         $this->assertEquals($user->id, $res7->json('user.id'));
 
+        // 7b. Login menggunakan domain share @iconpln.co.id untuk akun internal maupun sebaliknya
+        $resIcon = $this->postJson('/api/login', [
+            'email' => strtolower($accountUpper) . '@iconpln.co.id',
+            'password' => $password,
+        ]);
+        $resIcon->assertStatus(200);
+        $this->assertEquals($user->id, $resIcon->json('user.id'));
+
+        $iconUser = User::create([
+            'name' => 'ICON CORP USER',
+            'email' => 'corp.agent@iconpln.co.id',
+            'password' => Hash::make('12345'),
+        ]);
+        $iconUser->assignRole('Agent');
+
+        $this->postJson('/api/login', [
+            'email' => 'corp.agent',
+            'password' => '12345',
+        ])->assertStatus(200)->assertJsonPath('user.id', $iconUser->id);
+
         // 8. Wrong password fails
         $resFail = $this->postJson('/api/login', [
             'email' => strtolower($accountUpper),

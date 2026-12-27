@@ -1,102 +1,18 @@
 import ExcelJS from 'exceljs';
 import {
+  colLetter,
+  sanitizeFileSlug,
+  sanitizeSheetName,
+  styleCell,
+  triggerDownload,
+} from './excelWorkbookHelpers';
+import {
   computeWeeklyDailySummary,
   computeWeeklyRowCounts,
   getFinalShiftBadgeClass,
   getFinalShiftLabel,
   resolveShiftCodeForDate,
 } from './finalScheduleHelper';
-
-const THIN_BORDER = {
-  top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-  left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-  bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-  right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
-};
-
-function colLetter(colIndex) {
-  let n = colIndex;
-  let str = '';
-  while (n > 0) {
-    const mod = (n - 1) % 26;
-    str = String.fromCharCode(65 + mod) + str;
-    n = Math.floor((n - 1) / 26);
-  }
-  return str;
-}
-
-function sanitizeSheetName(rawName, usedSet) {
-  let base = String(rawName || 'JADWAL')
-    .replace(/[\\/?*[\]:]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (base.length > 31 && base.toUpperCase().startsWith('CSO ')) {
-    base = base.slice(4).trim();
-  }
-  if (base.length > 31 && base.toUpperCase().startsWith('NON CSO - ')) {
-    base = base.slice(10).trim();
-  }
-  base = base.replace(/MIDDLE MANAGEMENT /gi, 'MM ').trim();
-  if (!base) base = 'JADWAL';
-
-  let candidate = base.slice(0, 31).trim();
-  let counter = 2;
-  while (usedSet.has(candidate.toUpperCase())) {
-    const suffix = ` (${counter})`;
-    candidate = base.slice(0, 31 - suffix.length).trim() + suffix;
-    counter++;
-  }
-  usedSet.add(candidate.toUpperCase());
-  return candidate;
-}
-
-function sanitizeFileSlug(text) {
-  return String(text || 'jadwal')
-    .trim()
-    .replace(/[^a-zA-Z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 60) || 'jadwal';
-}
-
-function styleCell(cell, opts = {}) {
-  const {
-    bg = null,
-    fg = '0F172A',
-    bold = false,
-    italic = false,
-    size = 10,
-    align = 'center',
-    vAlign = 'middle',
-    wrapText = false,
-    border = true,
-  } = opts;
-
-  if (bg) {
-    cell.fill = {
-      type: 'pattern',
-      pattern: 'solid',
-      fgColor: { argb: bg.length === 8 ? bg : `FF${bg.replace('#', '')}` },
-    };
-  }
-
-  cell.font = {
-    name: 'Calibri',
-    size,
-    bold: !!bold,
-    italic: !!italic,
-    color: { argb: fg.length === 8 ? fg : `FF${fg.replace('#', '')}` },
-  };
-
-  cell.alignment = {
-    horizontal: align,
-    vertical: vAlign,
-    wrapText: !!wrapText,
-  };
-
-  if (border) {
-    cell.border = THIN_BORDER;
-  }
-}
 
 function getShiftExcelPalette(rawCode, isWeekend = false) {
   const code = String(rawCode || '').trim().toUpperCase();
@@ -117,20 +33,6 @@ function getShiftExcelPalette(rawCode, isWeekend = false) {
     case 'fs-badge-shift': return { bg: 'D1FAE5', fg: '065F46', bold: true };
     default: return { bg: isWeekend ? 'FFF5F5' : 'FFFFFF', fg: '64748B', bold: false };
   }
-}
-
-function triggerDownload(buffer, filename) {
-  const blob = new Blob([buffer], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function filterDatesForWeek(allDates, activeWeek) {
