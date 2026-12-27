@@ -8,6 +8,7 @@ import {
   getFinalShiftBadgeClass,
   getFinalShiftLabel,
 } from '../utils/finalScheduleHelper';
+import { exportFinalScheduleLayananExcel } from '../utils/finalScheduleExcelExport';
 
 const props = defineProps({
   layanans: {
@@ -49,6 +50,7 @@ const uploading = ref(false);
 const loadingList = ref(false);
 const deletingId = ref(null);
 const downloadingId = ref(null);
+const monthlyExporting = ref(false);
 
 const previewLoading = ref(false);
 const previewError = ref('');
@@ -341,6 +343,31 @@ function switchSubTab(tab) {
 
 function onMonthlyLayananChange() {
   monthlyTlFilter.value = '';
+}
+
+async function exportMonthlyScheduleExcel() {
+  if (monthlyExporting.value || !monthlyData.value?.nakers?.length) return;
+  monthlyExporting.value = true;
+  errorMsg.value = '';
+  try {
+    const selectedLay = monthlyLayananFilter.value?.trim() || '';
+    const rows = selectedLay
+      ? monthlyFilteredNakers.value
+      : (monthlyData.value.nakers || []);
+    await exportFinalScheduleLayananExcel({
+      matrixData: monthlyData.value,
+      nakers: rows,
+      layananLabel: selectedLay || 'ALL LAYANAN',
+      activeWeek: monthlyActiveWeek.value,
+      viewMode: monthlyViewMode.value,
+      splitByLayanan: !selectedLay,
+    });
+  } catch (err) {
+    console.error('Export monthly schedule Excel failed:', err);
+    errorMsg.value = 'Gagal mengekspor jadwal final ke Excel (.xlsx).';
+  } finally {
+    monthlyExporting.value = false;
+  }
 }
 
 async function detectAndPreviewFile(file, useFormPeriod = false) {
@@ -1273,6 +1300,15 @@ watch(
               <strong>{{ monthlyLayananCounts.length }}</strong>
               <span>Layanan</span>
             </div>
+            <button
+              type="button"
+              class="uf-btn-sec"
+              :disabled="monthlyExporting || !(monthlyData.nakers || []).length"
+              @click="exportMonthlyScheduleExcel"
+              :title="monthlyLayananFilter ? `Export jadwal ${monthlyLayananFilter} ke Excel (.xlsx)` : 'Export jadwal semua layanan (multi-sheet per layanan) ke Excel (.xlsx)'"
+            >
+              {{ monthlyExporting ? 'Menyiapkan...' : '📥 Export Excel' }}
+            </button>
             <button
               v-if="monthlyData.schedule?.has_file"
               type="button"

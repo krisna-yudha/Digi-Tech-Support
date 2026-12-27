@@ -10,6 +10,10 @@ import {
   getFinalShiftLabel,
   resolveShiftCodeForDate,
 } from '../utils/finalScheduleHelper';
+import {
+  exportAgentPersonalScheduleExcel,
+  exportFinalScheduleLayananExcel,
+} from '../utils/finalScheduleExcelExport';
 
 const props = defineProps({
   embedded: {
@@ -60,6 +64,8 @@ const finalSearch = ref('');
 const finalTlFilter = ref('');
 const finalLoading = ref(false);
 const finalLoadedOnce = ref(false);
+const exportingScope = ref(''); // '' | 'self' | 'layanan'
+const exportNotice = ref('');
 
 const initialFallback = buildMonthWeeksFallback(currentYearDefault, currentMonthDefault, {
   cumulativeUpToCurrent: false,
@@ -297,8 +303,54 @@ function jumpToCurrentWeek() {
   jumpToFinalCurrentMonth();
 }
 
+async function handleExportPersonalSchedule() {
+  if (exportingScope.value || !finalData.value?.my_entry) return;
+  exportingScope.value = 'self';
+  exportNotice.value = '';
+  try {
+    const fileName = await exportAgentPersonalScheduleExcel({
+      matrixData: finalData.value,
+      myEntry: finalData.value.my_entry,
+      activeWeek: activeFinalWeek.value,
+      viewMode: finalViewMode.value,
+    });
+    exportNotice.value = `Berhasil unduh ${fileName}`;
+    setTimeout(() => { exportNotice.value = ''; }, 4000);
+  } catch (err) {
+    console.error('Export personal schedule error:', err);
+    exportNotice.value = 'Gagal mengekspor jadwal pribadi ke Excel.';
+  } finally {
+    exportingScope.value = '';
+  }
+}
+
+async function handleExportLayananSchedule() {
+  if (exportingScope.value || !(finalData.value?.nakers || []).length) return;
+  exportingScope.value = 'layanan';
+  exportNotice.value = '';
+  try {
+    const fileName = await exportFinalScheduleLayananExcel({
+      matrixData: finalData.value,
+      nakers: finalData.value.nakers || [],
+      layananLabel: finalData.value.user_layanan || auth.userLayanan || 'LAYANAN',
+      activeWeek: activeFinalWeek.value,
+      viewMode: finalViewMode.value,
+      splitByLayanan: false,
+    });
+    exportNotice.value = `Berhasil unduh ${fileName}`;
+    setTimeout(() => { exportNotice.value = ''; }, 4000);
+  } catch (err) {
+    console.error('Export layanan schedule error:', err);
+    exportNotice.value = 'Gagal mengekspor jadwal layanan ke Excel.';
+  } finally {
+    exportingScope.value = '';
+  }
+}
+
 defineExpose({
   refresh: () => fetchFinalTeamMatrix({ auto: !finalLoadedOnce.value, weekMode: 'default' }),
+  exportPersonal: handleExportPersonalSchedule,
+  exportLayanan: handleExportLayananSchedule,
 });
 
 watch(
@@ -563,6 +615,29 @@ onMounted(() => {
             <option value="">Semua Team Leader ({{ finalData.total_in_layanan || 0 }})</option>
             <option v-for="tl in finalData.team_leaders" :key="'ftl-' + tl" :value="tl">TL: {{ tl }}</option>
           </select>
+
+          <div class="awsp-export-actions">
+            <button
+              type="button"
+              class="awsp-export-btn is-self"
+              :disabled="Boolean(exportingScope) || !finalData.my_entry"
+              @click="handleExportPersonalSchedule"
+              :title="finalData.my_entry ? 'Export jadwal pribadi Anda ke Excel (.xlsx)' : 'Data jadwal pribadi Anda tidak ditemukan pada jadwal layanan ini'"
+            >
+              {{ exportingScope === 'self' ? 'Menyiapkan...' : '📥 Export Jadwal Saya' }}
+            </button>
+            <button
+              type="button"
+              class="awsp-export-btn is-layanan"
+              :disabled="Boolean(exportingScope) || !(finalData.nakers || []).length"
+              @click="handleExportLayananSchedule"
+              :title="`Export seluruh jadwal rekan layanan ${finalData.user_layanan || ''} ke Excel (.xlsx)`"
+            >
+              {{ exportingScope === 'layanan' ? 'Menyiapkan...' : '📊 Export Per Layanan' }}
+            </button>
+            <span v-if="exportNotice" class="awsp-export-toast">{{ exportNotice }}</span>
+          </div>
+
           <span class="awsp-team-counter">
             Menampilkan <strong>{{ filteredFinalNakers.length }}</strong> dari <strong>{{ finalData.total_in_layanan || filteredFinalNakers.length }}</strong> naker ({{ finalData.user_layanan || '-' }})
           </span>
@@ -1081,6 +1156,55 @@ onMounted(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+}
+.awsp-export-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.awsp-export-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 0.73rem;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  transition: all 0.15s ease;
+}
+.awsp-export-btn.is-self {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+.awsp-export-btn.is-self:hover:not(:disabled) {
+  background: #dbeafe;
+}
+.awsp-export-btn.is-layanan {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+  color: #047857;
+}
+.awsp-export-btn.is-layanan:hover:not(:disabled) {
+  background: #d1fae5;
+}
+.awsp-export-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.awsp-export-toast {
+  font-size: 0.71rem;
+  font-weight: 700;
+  color: #047857;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  padding: 3px 8px;
+  border-radius: 999px;
 }
 .awsp-team-counter {
   margin-left: auto;
