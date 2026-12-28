@@ -176,23 +176,34 @@ function buildPersonalSheet(workbook, sheetName, { myEntry, dates, title, period
   return ws;
 }
 
-function buildLayananMatrixSheet(workbook, sheetName, { nakers, dates, title, periodLabel, layananLabel }) {
+function buildLayananMatrixSheet(workbook, sheetName, {
+  nakers,
+  dates,
+  title,
+  periodLabel,
+  layananLabel,
+  showLayananColumn = false,
+}) {
+  const safeNakers = Array.isArray(nakers) ? nakers : [];
+  const leftHeaders = showLayananColumn
+    ? ['NO', 'NAMA TENAGA KERJA', 'USERNAME SIP', 'LAYANAN', 'TEAM LEADER']
+    : ['NO', 'NAMA TENAGA KERJA', 'USERNAME SIP', 'TEAM LEADER'];
+  const fixedLeftCols = leftHeaders.length;
+
   const ws = workbook.addWorksheet(sheetName, {
     properties: { tabColor: { argb: 'FF0F766E' } },
     views: [
       {
         state: 'frozen',
-        xSplit: 4,
+        xSplit: fixedLeftCols,
         ySplit: 5,
-        topLeftCell: 'E6',
+        topLeftCell: `${colLetter(fixedLeftCols + 1)}6`,
         showGridLines: true,
       },
     ],
     pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
   });
 
-  const safeNakers = Array.isArray(nakers) ? nakers : [];
-  const fixedLeftCols = 4; // NO, NAMA, SIP, TEAM LEADER
   const dateStartCol = fixedLeftCols + 1;
   const dateEndCol = dateStartCol + dates.length - 1;
   const sumShiftCol = dateEndCol + 1;
@@ -211,7 +222,7 @@ function buildLayananMatrixSheet(workbook, sheetName, { nakers, dates, title, pe
 
   ws.getRow(2).height = 18;
   ws.mergeCells(`A2:${lastLetter}2`);
-  ws.getCell('A2').value = `Layanan: ${layananLabel || '-'}  |  Periode: ${periodLabel}  |  Total Naker: ${safeNakers.length} Org`;
+  ws.getCell('A2').value = `Layanan / Tim: ${layananLabel || '-'}  |  Periode: ${periodLabel}  |  Total Naker: ${safeNakers.length} Org`;
   for (let c = 1; c <= maxCol; c++) {
     styleCell(ws.getRow(2).getCell(c), { bg: 'ECFDF5', fg: '065F46', bold: true, size: 10, align: 'left', border: false });
   }
@@ -220,7 +231,6 @@ function buildLayananMatrixSheet(workbook, sheetName, { nakers, dates, title, pe
   ws.getRow(4).height = 20;
   ws.getRow(5).height = 17;
 
-  const leftHeaders = ['NO', 'NAMA TENAGA KERJA', 'USERNAME SIP', 'TEAM LEADER'];
   leftHeaders.forEach((lbl, idx) => {
     const colIdx = idx + 1;
     const cl = colLetter(colIdx);
@@ -233,7 +243,12 @@ function buildLayananMatrixSheet(workbook, sheetName, { nakers, dates, title, pe
   ws.getColumn(1).width = 6;
   ws.getColumn(2).width = 30;
   ws.getColumn(3).width = 20;
-  ws.getColumn(4).width = 24;
+  if (showLayananColumn) {
+    ws.getColumn(4).width = 28;
+    ws.getColumn(5).width = 22;
+  } else {
+    ws.getColumn(4).width = 24;
+  }
 
   dates.forEach((d, idx) => {
     const colIdx = dateStartCol + idx;
@@ -272,12 +287,20 @@ function buildLayananMatrixSheet(workbook, sheetName, { nakers, dates, title, pe
     row.getCell(1).value = rIdx + 1;
     row.getCell(2).value = isMe ? `${nk.nama} (ANDA)` : (nk.nama || '-');
     row.getCell(3).value = nk.username_sip || '-';
-    row.getCell(4).value = nk.team_leader || '-';
+    if (showLayananColumn) {
+      row.getCell(4).value = nk.layanan || '-';
+      row.getCell(5).value = nk.team_leader || '-';
+    } else {
+      row.getCell(4).value = nk.team_leader || '-';
+    }
 
     styleCell(row.getCell(1), { bg: rowBaseBg, fg: rowNameFg, bold: isMe, size: 9.5 });
     styleCell(row.getCell(2), { bg: rowBaseBg, fg: rowNameFg, bold: true, size: 9.5, align: 'left' });
     styleCell(row.getCell(3), { bg: rowBaseBg, fg: '334155', bold: isMe, size: 9, align: 'left' });
     styleCell(row.getCell(4), { bg: rowBaseBg, fg: '334155', bold: isMe, size: 9, align: 'left' });
+    if (showLayananColumn) {
+      styleCell(row.getCell(5), { bg: rowBaseBg, fg: '334155', bold: isMe, size: 9, align: 'left' });
+    }
 
     dates.forEach((d, cIdx) => {
       const colIdx = dateStartCol + cIdx;
@@ -303,9 +326,10 @@ function buildLayananMatrixSheet(workbook, sheetName, { nakers, dates, title, pe
   const footRowNum = 6 + Math.max(safeNakers.length, 1);
   const footRow = ws.getRow(footRowNum);
   footRow.height = 20;
-  ws.mergeCells(`A${footRowNum}:D${footRowNum}`);
+  const lastLeftLetter = colLetter(fixedLeftCols);
+  ws.mergeCells(`A${footRowNum}:${lastLeftLetter}${footRowNum}`);
   footRow.getCell(1).value = 'ON DUTY / OFF (L) / CUTI';
-  for (let c = 1; c <= 4; c++) {
+  for (let c = 1; c <= fixedLeftCols; c++) {
     styleCell(footRow.getCell(c), { bg: 'E2E8F0', fg: '0F172A', bold: true, size: 9.5, align: 'left' });
   }
 
@@ -387,6 +411,8 @@ export async function buildFinalScheduleLayananBuffer({
   activeWeek = null,
   viewMode = 'full',
   splitByLayanan = false,
+  showLayananColumn = false,
+  filenamePrefix = 'Jadwal_Layanan',
 }) {
   if (!matrixData) {
     throw new Error('Data jadwal layanan belum tersedia untuk diexport.');
@@ -409,6 +435,7 @@ export async function buildFinalScheduleLayananBuffer({
     title: `JADWAL KERJA ${effLayanan.toUpperCase()} — ${periodLabel.toUpperCase()}`,
     periodLabel,
     layananLabel: effLayanan,
+    showLayananColumn,
   });
 
   if (splitByLayanan && rows.length > 0) {
@@ -428,6 +455,7 @@ export async function buildFinalScheduleLayananBuffer({
             title: `JADWAL KERJA ${lay.toUpperCase()} — ${periodLabel.toUpperCase()}`,
             periodLabel,
             layananLabel: lay,
+            showLayananColumn,
           });
         });
     }
@@ -440,12 +468,13 @@ export async function buildFinalScheduleLayananBuffer({
         title: `JADWAL ${effLayanan.toUpperCase()} (${activeWeek.label}: ${activeWeek.range_label})`,
         periodLabel,
         layananLabel: effLayanan,
+        showLayananColumn,
       });
     }
   }
 
   const buffer = await workbook.xlsx.writeBuffer();
-  const filename = `Jadwal_Layanan_${sanitizeFileSlug(effLayanan)}_${sanitizeFileSlug(periodLabel)}.xlsx`;
+  const filename = `${filenamePrefix}_${sanitizeFileSlug(effLayanan)}_${sanitizeFileSlug(periodLabel)}.xlsx`;
   return { buffer, filename };
 }
 
@@ -453,4 +482,23 @@ export async function exportFinalScheduleLayananExcel(options) {
   const { buffer, filename } = await buildFinalScheduleLayananBuffer(options);
   triggerDownload(buffer, filename);
   return filename;
+}
+
+export async function exportTeamLeaderUnderTeamExcel({
+  matrixData,
+  underTeamNakers = [],
+  tlName = 'TEAM LEADER',
+  activeWeek = null,
+  viewMode = 'full',
+}) {
+  return exportFinalScheduleLayananExcel({
+    matrixData,
+    nakers: underTeamNakers,
+    layananLabel: `Under Team ${tlName}`,
+    activeWeek,
+    viewMode,
+    splitByLayanan: true,
+    showLayananColumn: true,
+    filenamePrefix: 'Jadwal_Under_Team',
+  });
 }

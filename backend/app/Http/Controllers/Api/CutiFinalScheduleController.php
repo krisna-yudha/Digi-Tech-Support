@@ -341,6 +341,15 @@ class CutiFinalScheduleController extends Controller
     {
         $user = $request->user();
         $isManager = $this->isManager($user);
+        $hasTlJabatan = $user && str_contains(strtoupper((string)$user->jabatan), 'TEAM LEADER');
+        $isPureAgent = $user
+            && $user->hasRole('Agent')
+            && !$isManager
+            && !$user->hasRole('TS')
+            && !$hasTlJabatan;
+        $isTlEligible = $user
+            && !$isPureAgent
+            && ($hasTlJabatan || $user->hasRole('Management'));
 
         $nowWib = Carbon::now('Asia/Jakarta');
         $year = (int)($request->input('year') ?? $request->input('tahun') ?? $nowWib->year);
@@ -417,6 +426,11 @@ class CutiFinalScheduleController extends Controller
                 'user_layanan'       => $fallbackLay,
                 'total_in_layanan'   => 0,
                 'is_layanan_locked'  => !$isManager,
+                'is_pure_agent'      => $isPureAgent,
+                'is_team_leader'     => $hasTlJabatan,
+                'under_team_count'   => 0,
+                'under_team_layanans' => [],
+                'under_team_nakers'  => [],
                 'my_entry'           => null,
                 'layanans'           => [],
                 'team_leaders'       => [],
@@ -431,8 +445,8 @@ class CutiFinalScheduleController extends Controller
         $availableLayanans = $scoped['available_layanans'];
         $activeLayananLabel = $scoped['active_layanan_label'];
 
-        $teamLeaders = $this->extractTeamLeaders($scopedEntries);
-        $filtered = $this->filterEntries($scopedEntries, $request);
+        $teamLeaders = $isPureAgent ? [] : $this->extractTeamLeaders($scopedEntries);
+        $filtered = $this->filterEntries($scopedEntries, $request, $isPureAgent);
 
         $shiftCodesSeen = [];
         $nakersList = [];
@@ -449,6 +463,22 @@ class CutiFinalScheduleController extends Controller
         $myEntryFormatted = $scoped['self_entry']
             ? $this->formatMatrixEntry($scoped['self_entry'], 0, $user, $year, $month, $calendar['dates'])
             : collect($nakersList)->firstWhere('is_me', true);
+
+        $underTeamEntries = $isTlEligible
+            ? $this->resolveUnderTeamEntriesForUser($user, $entries)
+            : collect();
+        $underTeamNakers = [];
+        foreach ($underTeamEntries as $idx => $utEntry) {
+            $underTeamNakers[] = $this->formatMatrixEntry($utEntry, $idx + 1, $user, $year, $month, $calendar['dates']);
+        }
+        $underTeamLayanans = $underTeamEntries->pluck('layanan')
+            ->map(fn($l) => trim((string)$l))
+            ->filter(fn($l) => $l !== '')
+            ->unique()
+            ->sort()
+            ->values()
+            ->all();
+        $isTeamLeader = $isTlEligible && ($hasTlJabatan || !empty($underTeamNakers));
 
         return response()->json([
             'has_schedule'       => true,
@@ -469,6 +499,11 @@ class CutiFinalScheduleController extends Controller
             'user_layanan'       => $activeLayananLabel,
             'total_in_layanan'   => $scopedEntries->count(),
             'is_layanan_locked'  => !$isManager,
+            'is_pure_agent'      => $isPureAgent,
+            'is_team_leader'     => $isTeamLeader,
+            'under_team_count'   => count($underTeamNakers),
+            'under_team_layanans' => $underTeamLayanans,
+            'under_team_nakers'  => $underTeamNakers,
             'my_entry'           => $myEntryFormatted,
             'layanans'           => $availableLayanans,
             'team_leaders'       => $teamLeaders,
@@ -537,9 +572,145 @@ class CutiFinalScheduleController extends Controller
             ->all();
     }
 
-    private function filterEntries($scopedEntries, Request $request)
+    private function resolveUnderTeamEntriesForUser($user, $entries)
     {
-        $tlFilter = strtolower(trim((string)$request->input('team_leader', '')));
+        $userWords = $this->normalizePersonWords((string)$user->name);
+        if (empty($userWords)) {
+            return collect();
+        }
+        $normCaller = $this->ruleService->normalizeName((string)$user->name);
+        $callerEmailLocal = strtolower(trim(explode('@', (string)$user->email)[0] ?? ''));
+
+        // Kumpulkan nama seluruh TL untuk mencegah ambiguitas saat pencocokan nama pendek (mis. "AHMAD" vs "SUPRAPTO")
+        $peerTlWordLists = [];
+        foreach ($entries as $e) {
+            if (str_contains(strtoupper((string)$e->layanan), 'TEAM LEADER')) {
+                $key = $this->ruleService->normalizeName((string)$e->nama);
+                if ($key !== '' && $key !== $normCaller) {
+                    $w = $this->normalizePersonWords((string)$e->nama);
+                    if (!empty($w)) {
+                        $peerTlWordLists[$key] = $w;
+                    }
+                }
+            }
+        }
+        $dbTls = \App\Models\User::query()
+            ->where('jabatan', 'LIKE', '%TEAM LEADER%')
+            ->pluck('name');
+        foreach ($dbTls as $dbTlName) {
+            $key = $this->ruleService->normalizeName((string)$dbTlName);
+            if ($key !== '' && $key !== $normCaller && !isset($peerTlWordLists[$key])) {
+                $w = $this->normalizePersonWords((string)$dbTlName);
+                if (!empty($w)) {
+                    $peerTlWordLists[$key] = $w;
+                }
+            }
+        }
+
+        return $entries->filter(function (CutiFinalScheduleEntry $e) use ($user, $normCaller, $callerEmailLocal, $userWords, $peerTlWordLists) {
+            $isSelf = ($e->user_id && (int)$e->user_id === (int)$user->id)
+                || ($normCaller !== '' && $e->norm_nama === $normCaller)
+                || ($callerEmailLocal !== '' && strtolower(trim((string)$e->username_sip)) === $callerEmailLocal);
+            if ($isSelf) {
+                return false;
+            }
+
+            $tlRaw = trim((string)($e->team_leader ?? ''));
+            if ($tlRaw === '' || $tlRaw === '0' || $tlRaw === '-') {
+                return false;
+            }
+
+            $tlWords = $this->normalizePersonWords($tlRaw);
+            return $this->doesTlTokensMatchUser($tlWords, $userWords, $peerTlWordLists);
+        })->sortBy([
+            ['layanan', 'asc'],
+            ['nama', 'asc'],
+        ])->values();
+    }
+
+    /**
+     * @return string[]
+     */
+    private function normalizePersonWords(string $name): array
+    {
+        $clean = strtoupper((string)preg_replace('/[^a-zA-Z0-9\s]/', ' ', $name));
+        $clean = trim((string)preg_replace('/\s+/', ' ', $clean));
+        if ($clean === '') {
+            return [];
+        }
+        return array_values(array_filter(explode(' ', $clean), fn($w) => $w !== ''));
+    }
+
+    /**
+     * Cocokkan nama TL pada baris jadwal (mis. "SUPRAPTO", "AHMAD Z", "AGUNG FAUZI BACHTIAR") dengan akun TL aktif.
+     *
+     * @param string[] $tlWords
+     * @param string[] $userWords
+     * @param array<string, string[]> $peerTlWordLists
+     */
+    private function doesTlTokensMatchUser(array $tlWords, array $userWords, array $peerTlWordLists): bool
+    {
+        if (empty($tlWords) || empty($userWords)) {
+            return false;
+        }
+        if ($tlWords === $userWords) {
+            return true;
+        }
+
+        // Pola inisial di akhir kata, mis. "AHMAD Z" -> "AHMAD ZAENAL ARIFIN"
+        if (count($tlWords) >= 2 && count($userWords) >= count($tlWords)) {
+            if ($this->wordsMatchWithTrailingInitial($tlWords, $userWords)) {
+                $ambiguous = false;
+                foreach ($peerTlWordLists as $peerWords) {
+                    if ($this->wordsMatchWithTrailingInitial($tlWords, $peerWords)) {
+                        $ambiguous = true;
+                        break;
+                    }
+                }
+                if (!$ambiguous) {
+                    return true;
+                }
+            }
+        }
+
+        // Pola awalan nama unik (mis. "SUPRAPTO" -> "SUPRAPTO LASIMIN", "ANGGI SUHARTINI" -> "ANGGI SUHARTINI SIREGAR")
+        $tlCount = count($tlWords);
+        $userCount = count($userWords);
+        if ($tlCount < $userCount && array_slice($userWords, 0, $tlCount) === $tlWords) {
+            if ($tlCount >= 2 || strlen($tlWords[0]) >= 4) {
+                foreach ($peerTlWordLists as $peerWords) {
+                    if (count($peerWords) >= $tlCount && array_slice($peerWords, 0, $tlCount) === $tlWords) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+
+        if ($userCount < $tlCount && array_slice($tlWords, 0, $userCount) === $userWords) {
+            return $userCount >= 2 || strlen($userWords[0]) >= 4;
+        }
+
+        return false;
+    }
+
+    private function wordsMatchWithTrailingInitial(array $shortWords, array $fullWords): bool
+    {
+        $n = count($shortWords);
+        if (count($fullWords) < $n || $n < 2) {
+            return false;
+        }
+        for ($i = 0; $i < $n - 1; $i++) {
+            if ($shortWords[$i] !== $fullWords[$i]) {
+                return false;
+            }
+        }
+        return str_starts_with($fullWords[$n - 1], $shortWords[$n - 1]);
+    }
+
+    private function filterEntries($scopedEntries, Request $request, bool $ignoreTeamLeaderFilter = false)
+    {
+        $tlFilter = $ignoreTeamLeaderFilter ? '' : strtolower(trim((string)$request->input('team_leader', '')));
         $searchFilter = strtolower(trim((string)$request->input('search', '')));
 
         return $scopedEntries->filter(function (CutiFinalScheduleEntry $e) use ($tlFilter, $searchFilter) {

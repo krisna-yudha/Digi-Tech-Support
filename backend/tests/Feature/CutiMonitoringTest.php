@@ -2684,6 +2684,93 @@ class CutiMonitoringTest extends TestCase
             ->assertJsonCount(5, 'weeks');
     }
 
+    public function test_team_leader_receives_under_team_schedule_and_pure_agent_has_no_tl_filter(): void
+    {
+        Carbon::setTestNow(Carbon::create(2026, 12, 28, 10, 50, 0, 'Asia/Jakarta'));
+
+        $dc = User::factory()->create(['name' => 'DC Scheduler TL', 'jabatan' => 'NON CSO - MIDDLE MANAGEMENT DESK CONTROL']);
+        $dc->assignRole('DC');
+
+        // Team Leader: nama lengkap "SUPRAPTO LASIMIN", namun kolom TEAM LEADER pada bawahan di Excel ditulis pendek "SUPRAPTO"
+        $suprapto = User::factory()->create([
+            'name'    => 'SUPRAPTO LASIMIN',
+            'email'   => 'suprapto.lasimin@ts.internal',
+            'jabatan' => 'NON CSO - MIDDLE MANAGEMENT TEAM LEADER',
+        ]);
+        $suprapto->assignRole('Management');
+
+        // Peer TL berbeda bernama mirip "AHMAD ZAENAL ARIFIN" vs "AHMAD RINALDI"
+        $ahmadZaenal = User::factory()->create([
+            'name'    => 'AHMAD ZAENAL ARIFIN',
+            'email'   => 'ahmad.arifin@ts.internal',
+            'jabatan' => 'NON CSO - MIDDLE MANAGEMENT TEAM LEADER',
+        ]);
+        $ahmadZaenal->assignRole('Management');
+
+        $ahmadRinaldi = User::factory()->create([
+            'name'    => 'AHMAD RINALDI',
+            'email'   => 'ahmad.rinaldi@ts.internal',
+            'jabatan' => 'NON CSO - MIDDLE MANAGEMENT TEAM LEADER',
+        ]);
+        $ahmadRinaldi->assignRole('Management');
+
+        $agent = User::factory()->create([
+            'name'    => 'RIJAL AMIRUDIN',
+            'email'   => 'rijal.amirudin@ts.internal',
+            'jabatan' => 'CSO DIGILIVE CHAT - MYICON+ (ICHAT)',
+        ]);
+        $agent->assignRole('Agent');
+
+        $csv = "NAMA,LAYANAN,TEAM LEADER,1,2,3,4,5,6,7\r\n"
+            . "SUPRAPTO LASIMIN,NON CSO - MIDDLE MANAGEMENT TEAM LEADER,AHMAD ZAENAL ARIFIN,P,P,L,E,E,E,L\r\n"
+            . "AHMAD ZAENAL ARIFIN,NON CSO - MIDDLE MANAGEMENT TEAM LEADER,,L,P,P,L,A,A,A\r\n"
+            . "AHMAD RINALDI,NON CSO - MIDDLE MANAGEMENT TEAM LEADER,,A,L,A,P,L,G,G\r\n"
+            . "RIJAL AMIRUDIN,CSO DIGILIVE CHAT - MYICON+ (ICHAT),SUPRAPTO,A,E,L,E,P,P,L\r\n"
+            . "ACHMAD NUROCHIM,CSO DIGILIVE CHAT - MYICON+ (ICHAT),SUPRAPTO LASIMIN,P,P,P,L,A,A,L\r\n"
+            . "ADELLA DINDA SAVIRA,CSO DIGILIVE CHAT - MYICON+ (ICHAT),AHMAD Z,E,L,A,A,P,L,E\r\n";
+
+        $this->actingAs($dc, 'sanctum')->post('/api/cuti/final-schedules', [
+            'file'  => UploadedFile::fake()->createWithContent('des_tl_test.csv', $csv),
+            'tahun' => 2026,
+            'bulan' => 12,
+        ], ['Accept' => 'application/json'])->assertStatus(201);
+
+        // 1. SUPRAPTO LASIMIN menerima rekan sesama TL (3 orang) DAN bawahan under-team miliknya (RIJAL & ACHMAD, tanpa ADELLA)
+        $tlRes = $this->actingAs($suprapto, 'sanctum')
+            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
+            ->assertStatus(200)
+            ->assertJsonPath('is_pure_agent', false)
+            ->assertJsonPath('is_team_leader', true)
+            ->assertJsonPath('under_team_count', 2)
+            ->assertJsonCount(3, 'nakers');
+        $utNames = collect($tlRes->json('under_team_nakers'))->pluck('nama')->all();
+        $this->assertEqualsCanonicalizing(['RIJAL AMIRUDIN', 'ACHMAD NUROCHIM'], $utNames);
+
+        // 2. AHMAD ZAENAL ARIFIN mencocokkan "AHMAD Z" serta nama lengkapnya, sedangkan AHMAD RINALDI tidak salah menerima bawahan "AHMAD Z"
+        $azRes = $this->actingAs($ahmadZaenal, 'sanctum')
+            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
+            ->assertStatus(200)
+            ->assertJsonPath('is_team_leader', true);
+        $this->assertEqualsCanonicalizing(
+            ['ADELLA DINDA SAVIRA', 'SUPRAPTO LASIMIN'],
+            collect($azRes->json('under_team_nakers'))->pluck('nama')->all()
+        );
+
+        $arRes = $this->actingAs($ahmadRinaldi, 'sanctum')
+            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026')
+            ->assertStatus(200)
+            ->assertJsonPath('under_team_count', 0);
+
+        // 3. Agent murni RIJAL AMIRUDIN tidak menerima daftar filter team_leaders & ditandai is_pure_agent = true
+        $agentRes = $this->actingAs($agent, 'sanctum')
+            ->getJson('/api/cuti/final-schedules/matrix?month=12&year=2026&team_leader=SUPRAPTO')
+            ->assertStatus(200)
+            ->assertJsonPath('is_pure_agent', true)
+            ->assertJsonPath('is_team_leader', false)
+            ->assertJsonCount(0, 'team_leaders')
+            ->assertJsonCount(3, 'nakers');
+    }
+
     public function test_dc_can_configure_daily_cuti_quota_limits_and_block_after_max_per_layanan(): void
     {
         Carbon::setTestNow(Carbon::create(2026, 12, 8, 10, 0, 0, 'Asia/Jakarta'));

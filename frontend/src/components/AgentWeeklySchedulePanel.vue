@@ -13,6 +13,7 @@ import {
 import {
   exportAgentPersonalScheduleExcel,
   exportFinalScheduleLayananExcel,
+  exportTeamLeaderUnderTeamExcel,
 } from '../utils/finalScheduleExcelExport';
 
 const props = defineProps({
@@ -91,12 +92,46 @@ const finalData = ref({
   user_layanan: auth.userLayanan || '',
   total_in_layanan: 0,
   is_layanan_locked: true,
+  is_pure_agent: auth.hasRole('Agent') && !auth.hasRole('TS') && !auth.hasRole('DC') && !auth.hasRole('SPV') && !auth.hasRole('Admin'),
+  is_team_leader: false,
+  under_team_count: 0,
+  under_team_layanans: [],
+  under_team_nakers: [],
   my_entry: null,
   layanans: [],
   team_leaders: [],
   shift_codes: [],
   nakers: [],
 });
+
+const scheduleScope = ref('layanan'); // 'layanan' | 'under_team'
+const underTeamLayananFilter = ref('');
+
+const isPureAgent = computed(() => {
+  if (typeof finalData.value?.is_pure_agent === 'boolean') {
+    return finalData.value.is_pure_agent;
+  }
+  const hasTlJab = String(auth.userLayanan || '').toUpperCase().includes('TEAM LEADER');
+  return auth.hasRole('Agent')
+    && !auth.hasRole('TS')
+    && !auth.hasRole('DC')
+    && !auth.hasRole('SPV')
+    && !auth.hasRole('Admin')
+    && !hasTlJab;
+});
+
+const underTeamNakers = computed(() => finalData.value?.under_team_nakers || []);
+const isTeamLeader = computed(() => Boolean(finalData.value?.is_team_leader) || underTeamNakers.value.length > 0);
+const activeScopeTotalCount = computed(() => (
+  scheduleScope.value === 'under_team' && underTeamNakers.value.length > 0
+    ? underTeamNakers.value.length
+    : (finalData.value?.total_in_layanan || (finalData.value?.nakers || []).length)
+));
+const activeScopeLayananLabel = computed(() => (
+  scheduleScope.value === 'under_team' && underTeamNakers.value.length > 0
+    ? `Under Team ${auth.user?.name || 'Saya'}`
+    : (finalData.value?.user_layanan || '-')
+));
 
 const hasNextMonthUploaded = computed(() => {
   const nY = Number(nextPeriod.value.year);
@@ -153,12 +188,18 @@ const displayedFinalDayNumbers = computed(() => {
 });
 
 const filteredFinalNakers = computed(() => {
-  let list = finalData.value?.nakers || [];
+  const isUnderTeam = scheduleScope.value === 'under_team' && underTeamNakers.value.length > 0;
+  let list = isUnderTeam ? underTeamNakers.value : (finalData.value?.nakers || []);
   const wkKey = finalViewMode.value === 'weekly' ? activeFinalWeek.value?.week_key : null;
   if (wkKey) {
     list = list.filter(nk => !Array.isArray(nk.visible_in_weeks) || nk.visible_in_weeks.includes(wkKey));
   }
-  if (finalTlFilter.value) {
+  if (isUnderTeam) {
+    if (underTeamLayananFilter.value) {
+      const targetLay = underTeamLayananFilter.value.trim().toLowerCase();
+      list = list.filter(nk => (nk.layanan || '').trim().toLowerCase() === targetLay);
+    }
+  } else if (!isPureAgent.value && finalTlFilter.value) {
     const tlTarget = finalTlFilter.value.trim().toLowerCase();
     list = list.filter(nk => (nk.team_leader || '').trim().toLowerCase() === tlTarget);
   }
@@ -167,7 +208,8 @@ const filteredFinalNakers = computed(() => {
     list = list.filter(nk =>
       (nk.nama || '').toLowerCase().includes(q)
       || (nk.username_sip || '').toLowerCase().includes(q)
-      || (nk.team_leader || '').toLowerCase().includes(q)
+      || (isUnderTeam && (nk.layanan || '').toLowerCase().includes(q))
+      || (!isPureAgent.value && (nk.team_leader || '').toLowerCase().includes(q))
     );
   }
   const meRows = [];
@@ -248,6 +290,10 @@ async function fetchFinalTeamMatrix({ auto = false, weekMode = 'default' } = {})
         }
       }
       finalTlFilter.value = '';
+      underTeamLayananFilter.value = '';
+      if (!(data.under_team_nakers || []).length) {
+        scheduleScope.value = 'layanan';
+      }
     }
   } catch (err) {
     console.error('Failed to load weekly final schedule matrix:', err);
@@ -347,10 +393,33 @@ async function handleExportLayananSchedule() {
   }
 }
 
+async function handleExportUnderTeamSchedule() {
+  if (exportingScope.value || !underTeamNakers.value.length) return;
+  exportingScope.value = 'under_team';
+  exportNotice.value = '';
+  try {
+    const fileName = await exportTeamLeaderUnderTeamExcel({
+      matrixData: finalData.value,
+      underTeamNakers: underTeamNakers.value,
+      tlName: auth.user?.name || 'Team Leader',
+      activeWeek: activeFinalWeek.value,
+      viewMode: finalViewMode.value,
+    });
+    exportNotice.value = `Berhasil unduh ${fileName}`;
+    setTimeout(() => { exportNotice.value = ''; }, 4000);
+  } catch (err) {
+    console.error('Export under-team schedule error:', err);
+    exportNotice.value = 'Gagal mengekspor jadwal under team ke Excel.';
+  } finally {
+    exportingScope.value = '';
+  }
+}
+
 defineExpose({
   refresh: () => fetchFinalTeamMatrix({ auto: !finalLoadedOnce.value, weekMode: 'default' }),
   exportPersonal: handleExportPersonalSchedule,
   exportLayanan: handleExportLayananSchedule,
+  exportUnderTeam: handleExportUnderTeamSchedule,
 });
 
 watch(
@@ -498,6 +567,31 @@ onMounted(() => {
       </div>
 
       <template v-else>
+        <!-- Switch Tampilan khusus Team Leader: Rekan TL vs Under Team Saya -->
+        <div v-if="isTeamLeader && underTeamNakers.length > 0" class="awsp-tl-scope-bar">
+          <div class="awsp-tl-scope-tabs" role="tablist" aria-label="Tampilan Tim">
+            <button
+              type="button"
+              class="awsp-tl-tab"
+              :class="{ active: scheduleScope === 'layanan' }"
+              @click="scheduleScope = 'layanan'"
+            >
+              👥 Rekan Layanan ({{ finalData.total_in_layanan || 0 }})
+            </button>
+            <button
+              type="button"
+              class="awsp-tl-tab"
+              :class="{ active: scheduleScope === 'under_team' }"
+              @click="scheduleScope = 'under_team'"
+            >
+              🎯 Under Team Saya ({{ underTeamNakers.length }})
+            </button>
+          </div>
+          <span v-if="finalData.under_team_layanans?.length" class="awsp-tl-meta">
+            Bawahan pada {{ finalData.under_team_layanans.join(', ') }}
+          </span>
+        </div>
+
         <!-- Bar Pilihan Periode Terupload (Jika lebih dari 1 bulan telah diunggah DC) -->
         <div v-if="finalData.available_periods?.length > 1" class="awsp-uploaded-periods-strip">
           <span class="awsp-up-lbl">Arsip Jadwal Terunggah:</span>
@@ -599,16 +693,24 @@ onMounted(() => {
         </div>
 
         <template v-else>
-          <!-- Filter Pencarian & Team Leader -->
+          <!-- Filter Pencarian, TL (disembunyikan untuk Agent), & Tombol Export -->
         <div class="awsp-matrix-filters">
           <input
             v-model="finalSearch"
             type="text"
-            placeholder="Cari nama rekan satu layanan / TL..."
+            :placeholder="isPureAgent ? 'Cari nama rekan satu layanan...' : (scheduleScope === 'under_team' ? 'Cari nama anggota tim / layanan...' : 'Cari nama rekan satu layanan / TL...')"
             class="awsp-search-input"
           />
           <select
-            v-if="finalData.team_leaders && finalData.team_leaders.length > 1"
+            v-if="scheduleScope === 'under_team' && (finalData.under_team_layanans || []).length > 1"
+            v-model="underTeamLayananFilter"
+            class="awsp-select-sm awsp-select-layanan"
+          >
+            <option value="">Semua Layanan Tim ({{ underTeamNakers.length }})</option>
+            <option v-for="lay in finalData.under_team_layanans" :key="'utl-' + lay" :value="lay">{{ lay }}</option>
+          </select>
+          <select
+            v-else-if="!isPureAgent && finalData.team_leaders && finalData.team_leaders.length > 1"
             v-model="finalTlFilter"
             class="awsp-select-sm awsp-select-layanan"
           >
@@ -635,11 +737,21 @@ onMounted(() => {
             >
               {{ exportingScope === 'layanan' ? 'Menyiapkan...' : '📊 Export Per Layanan' }}
             </button>
+            <button
+              v-if="isTeamLeader"
+              type="button"
+              class="awsp-export-btn is-under-team"
+              :disabled="Boolean(exportingScope) || !underTeamNakers.length"
+              @click="handleExportUnderTeamSchedule"
+              :title="underTeamNakers.length ? `Download jadwal ${underTeamNakers.length} naker di bawah tim Anda ke Excel (.xlsx)` : 'Belum ada anggota under team yang terpetakan di jadwal ini'"
+            >
+              {{ exportingScope === 'under_team' ? 'Menyiapkan...' : `🎯 Export Under Team (${underTeamNakers.length})` }}
+            </button>
             <span v-if="exportNotice" class="awsp-export-toast">{{ exportNotice }}</span>
           </div>
 
           <span class="awsp-team-counter">
-            Menampilkan <strong>{{ filteredFinalNakers.length }}</strong> dari <strong>{{ finalData.total_in_layanan || filteredFinalNakers.length }}</strong> naker ({{ finalData.user_layanan || '-' }})
+            Menampilkan <strong>{{ filteredFinalNakers.length }}</strong> dari <strong>{{ activeScopeTotalCount }}</strong> naker ({{ activeScopeLayananLabel }})
           </span>
         </div>
 
@@ -1193,6 +1305,51 @@ onMounted(() => {
 .awsp-export-btn.is-layanan:hover:not(:disabled) {
   background: #d1fae5;
 }
+.awsp-export-btn.is-under-team {
+  background: #eef2ff;
+  border-color: #a5b4fc;
+  color: #4338ca;
+}
+.awsp-export-btn.is-under-team:hover:not(:disabled) {
+  background: #e0e7ff;
+}
+.awsp-tl-scope-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+}
+.awsp-tl-scope-tabs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.awsp-tl-tab {
+  border: 1px solid #c7d2fe;
+  background: #ffffff;
+  color: #3730a3;
+  border-radius: 7px;
+  padding: 4px 10px;
+  font-size: 0.73rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.awsp-tl-tab.active {
+  background: #4338ca;
+  border-color: #4338ca;
+  color: #ffffff;
+}
+.awsp-tl-meta {
+  font-size: 0.71rem;
+  font-weight: 600;
+  color: #3730a3;
+}
 .awsp-export-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -1508,6 +1665,18 @@ onMounted(() => {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 6px;
+  }
+  .awsp-export-btn.is-under-team {
+    grid-column: 1 / -1;
+  }
+  .awsp-tl-scope-tabs {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .awsp-tl-tab {
+    width: 100%;
+    text-align: center;
   }
   .awsp-export-btn {
     width: 100%;
