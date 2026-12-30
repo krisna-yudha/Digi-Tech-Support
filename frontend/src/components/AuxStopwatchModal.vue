@@ -115,6 +115,9 @@ watch(
     if (typeof document !== 'undefined') {
       document.body.style.overflow = opened ? 'hidden' : '';
     }
+    if (opened) {
+      timer.refreshPushStatus();
+    }
   }
 );
 </script>
@@ -154,6 +157,24 @@ watch(
             </div>
 
             <div class="aux-head-actions">
+              <button
+                type="button"
+                class="aux-icon-btn aux-push-bell-btn"
+                :class="{
+                  'is-push-on': timer.pushSubscribed.value,
+                  'is-muted': !timer.pushSubscribed.value,
+                }"
+                :disabled="timer.pushBusy.value || !timer.pushSupported.value"
+                @click="timer.pushSubscribed.value ? timer.disablePhonePush() : timer.enablePhonePush()"
+                :title="timer.pushSubscribed.value ? 'Notif HP & Layar Kunci Aktif (klik untuk nonaktifkan)' : 'Aktifkan Notif Layar Kunci HP (Alert 3 mnt)'"
+                aria-label="Toggle Notifikasi HP AUX"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+                  <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+                </svg>
+                <span v-if="timer.pushSubscribed.value" class="aux-bell-dot" aria-hidden="true"></span>
+              </button>
               <button
                 type="button"
                 class="aux-icon-btn"
@@ -200,7 +221,7 @@ watch(
                 class="aux-bal-card is-rem"
                 :class="{
                   'is-overtime': timer.totalSetupRemainingSeconds.value < 0,
-                  'is-warning': timer.totalSetupRemainingSeconds.value >= 0 && timer.totalSetupRemainingSeconds.value <= 300,
+                  'is-warning': timer.totalSetupRemainingSeconds.value >= 0 && timer.totalSetupRemainingSeconds.value <= 180,
                 }"
               >
                 <span class="bal-lbl">Sisa AUX</span>
@@ -248,6 +269,89 @@ watch(
           <div class="aux-modal-scroll-area">
             <!-- ─── TAB 1: MULTI TIMER AUX ─── -->
             <div v-if="timer.activeModalTab.value === 'timers'" class="aux-tab-pane">
+              <!-- Panel Status Notifikasi HP & Layar Kunci -->
+              <div
+                class="aux-push-strip"
+                :class="{
+                  'is-active': timer.pushSubscribed.value,
+                  'is-blocked': timer.pushPermission.value === 'denied' || timer.pushNeedsHttps.value || timer.pushNeedsIosInstall.value,
+                }"
+              >
+                <div class="aps-info">
+                  <span
+                    class="aps-dot"
+                    :class="timer.pushSubscribed.value ? 'dot-on' : 'dot-off'"
+                    aria-hidden="true"
+                  ></span>
+                  <div class="aps-text-col">
+                    <strong class="aps-title">
+                      <template v-if="timer.pushSubscribed.value">
+                        Notif HP &amp; Layar Kunci Aktif
+                      </template>
+                      <template v-else-if="timer.pushNeedsIosInstall.value">
+                        iPhone: Tambah ke Layar Utama dulu
+                      </template>
+                      <template v-else-if="timer.pushNeedsHttps.value">
+                        Butuh HTTPS untuk Notif HP
+                      </template>
+                      <template v-else-if="timer.pushPermission.value === 'denied'">
+                        Izin Notifikasi Browser Diblokir
+                      </template>
+                      <template v-else>
+                        Notif Layar HP Nonaktif
+                      </template>
+                    </strong>
+                    <span class="aps-sub">
+                      <template v-if="timer.pushMessage.value">
+                        {{ timer.pushMessage.value }}
+                      </template>
+                      <template v-else-if="timer.pushSubscribed.value">
+                        Alert push otomatis saat AUX sisa 3 menit &amp; habis
+                      </template>
+                      <template v-else-if="timer.pushNeedsIosInstall.value">
+                        Tap Share lalu Add to Home Screen di Safari agar notifikasi masuk iOS
+                      </template>
+                      <template v-else-if="timer.pushPermission.value === 'denied'">
+                        Buka Site Settings di ikon gembok address bar lalu pilih Allow Notifications
+                      </template>
+                      <template v-else>
+                        Aktifkan agar alarm sisa 3 mnt muncul di notifikasi HP saat layar mati
+                      </template>
+                    </span>
+                  </div>
+                </div>
+
+                <div v-if="timer.pushSupported.value" class="aps-actions">
+                  <template v-if="timer.pushSubscribed.value">
+                    <button
+                      type="button"
+                      class="aps-btn aps-btn-test"
+                      :disabled="timer.pushBusy.value"
+                      @click="timer.testPhonePush()"
+                    >
+                      {{ timer.pushBusy.value ? '...' : 'Tes' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="aps-btn aps-btn-off"
+                      :disabled="timer.pushBusy.value"
+                      @click="timer.disablePhonePush()"
+                    >
+                      Off
+                    </button>
+                  </template>
+                  <button
+                    v-else-if="timer.pushPermission.value !== 'denied'"
+                    type="button"
+                    class="aps-btn aps-btn-on"
+                    :disabled="timer.pushBusy.value"
+                    @click="timer.enablePhonePush()"
+                  >
+                    {{ timer.pushBusy.value ? 'Mengaktifkan...' : 'Aktifkan Notif HP' }}
+                  </button>
+                </div>
+              </div>
+
               <div v-if="timer.enabledBuckets.value.length === 0" class="aux-empty-setup">
                 <p>Belum ada template AUX yang diaktifkan.</p>
                 <button type="button" class="aux-primary-sm" @click="timer.setModalTab('setup')">
@@ -686,6 +790,148 @@ watch(
 .aux-icon-btn.is-muted {
   color: #94a3b8;
   background: #f8fafc;
+}
+
+.aux-push-bell-btn {
+  position: relative;
+}
+
+.aux-push-bell-btn.is-push-on {
+  color: #047857;
+  border-color: #6ee7b7;
+  background: #ecfdf5;
+}
+
+.aux-bell-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #10b981;
+  box-shadow: 0 0 0 1.5px #ffffff;
+}
+
+/* Strip Notifikasi HP (Push Alert 3 mnt & Habis) */
+.aux-push-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid #dbeafe;
+  background: #eff6ff;
+  margin-bottom: 10px;
+}
+
+.aux-push-strip.is-active {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+}
+
+.aux-push-strip.is-blocked {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+
+.aps-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.aps-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  margin-top: 4px;
+  flex-shrink: 0;
+}
+
+.aps-dot.dot-on {
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.2);
+}
+
+.aps-dot.dot-off {
+  background: #94a3b8;
+}
+
+.aps-text-col {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.aps-title {
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: #0f172a;
+  line-height: 1.25;
+}
+
+.aps-sub {
+  font-size: 0.67rem;
+  color: #475569;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.aps-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.aps-btn {
+  border-radius: 7px;
+  font-size: 0.71rem;
+  font-weight: 700;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.aps-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.aps-btn-on {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.aps-btn-on:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+
+.aps-btn-test {
+  background: #ffffff;
+  color: #047857;
+  border-color: #6ee7b7;
+}
+
+.aps-btn-test:hover:not(:disabled) {
+  background: #d1fae5;
+}
+
+.aps-btn-off {
+  background: #ffffff;
+  color: #64748b;
+  border-color: #cbd5e1;
+}
+
+.aps-btn-off:hover:not(:disabled) {
+  background: #f1f5f9;
+  color: #0f172a;
 }
 
 .aux-close-btn {
@@ -1479,6 +1725,19 @@ watch(
   }
   .aux-modal-scroll-area {
     padding: 10px 12px 20px;
+  }
+  .aux-push-strip {
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    gap: 7px;
+  }
+  .aps-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .aps-btn-on {
+    flex: 1;
+    min-height: 32px;
   }
   .atc-digits {
     font-size: 1.5rem;

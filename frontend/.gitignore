@@ -90,7 +90,9 @@ dist
 
 # Gatsby files
 .cache/
-public
+# Keep Vite static public/ folder tracked for favicon & PWA Service Worker
+!/public/
+!/public/*
 
 # vuepress build output
 .vuepress/dist

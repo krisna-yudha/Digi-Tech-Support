@@ -1,5 +1,13 @@
 import { ref, computed } from 'vue';
 import api from '../services/api';
+import {
+  getPushEnvironment,
+  syncExistingSubscriptionIfGranted,
+  enableWebPush,
+  disableWebPush,
+  sendTestPush,
+  showLocalAuxNotification,
+} from '../utils/auxWebPush';
 
 export const AUX_TEMPLATES = [
   { key: 'makan_1', label: 'Makan Section 1', shortLabel: 'Makan S1', minutes: 45, desc: 'Istirahat makan sesi 1' },
@@ -23,6 +31,7 @@ function createDefaultBuckets() {
     startTimestamp: null,
     pausedElapsedMs: 0,
     loggedUsedSeconds: 0,
+    hasWarned3m: false,
     hasChimed: false,
   }));
 }
@@ -100,7 +109,43 @@ const soundEnabled = ref(
   typeof localStorage !== 'undefined' ? localStorage.getItem('agent_break_sound') !== 'false' : true
 );
 
+const pushSupported = ref(false);
+const pushPermission = ref('default');
+const pushSubscribed = ref(false);
+const pushBusy = ref(false);
+const pushMessage = ref('');
+const pushNeedsIosInstall = ref(false);
+const pushNeedsHttps = ref(false);
+
 let tickerId = null;
+
+function playWarningChime() {
+  if (!soundEnabled.value || typeof window === 'undefined') return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const notes = [
+      { freq: 659.25, start: 0, dur: 0.28 },
+      { freq: 659.25, start: 0.22, dur: 0.35 },
+    ];
+    notes.forEach((n) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(n.freq, ctx.currentTime + n.start);
+      gain.gain.setValueAtTime(0, ctx.currentTime + n.start);
+      gain.gain.linearRampToValueAtTime(0.16, ctx.currentTime + n.start + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + n.start + n.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + n.start);
+      osc.stop(ctx.currentTime + n.start + n.dur + 0.08);
+    });
+  } catch {
+    // Web Audio tidak didukung / diblokir
+  }
+}
 
 function playGentleChime() {
   if (!soundEnabled.value || typeof window === 'undefined') return;
@@ -152,6 +197,7 @@ function normalizeBucketsList(rawList) {
       startTimestamp: typeof b.startTimestamp === 'number' ? b.startTimestamp : null,
       pausedElapsedMs: Math.max(0, Number(b.pausedElapsedMs) || 0),
       loggedUsedSeconds: Math.max(0, Number(b.loggedUsedSeconds) || 0),
+      hasWarned3m: Boolean(b.hasWarned3m),
       hasChimed: Boolean(b.hasChimed),
     });
   });
@@ -172,7 +218,7 @@ function computeBucketMetrics(b, now = nowTick.value) {
   const totalUsedSeconds = loggedUsedSeconds + activeElapsedSeconds;
   const remainingSeconds = quotaSec - totalUsedSeconds;
   const isOvertime = remainingSeconds < 0;
-  const isWarning = !isOvertime && b.status !== 'idle' && remainingSeconds <= 120;
+  const isWarning = !isOvertime && b.status !== 'idle' && remainingSeconds <= 180;
   const countdownFormatted = isOvertime
     ? `+${formatTimeClock(Math.abs(remainingSeconds))}`
     : formatTimeClock(remainingSeconds);
@@ -215,18 +261,58 @@ function computeBucketMetrics(b, now = nowTick.value) {
   };
 }
 
+function triggerLocalAuxAlert(milestone, metric) {
+  const safeTag = `aux-status-${String(metric.key || 'aux').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const remText = formatAuxDurationText(Math.max(0, metric.remainingSeconds));
+  const endPart = metric.targetEndClockString ? ` (selesai ${metric.targetEndClockString} WIB)` : '';
+
+  if (milestone === 'overtime') {
+    showLocalAuxNotification({
+      title: `Waktu AUX Habis: ${metric.label}`,
+      body: `Kuota ${metric.quotaMinutes} menit telah selesai${endPart}. Segera klik Selesai & Catat AUX.`,
+      tag: safeTag,
+      renotify: true,
+      requireInteraction: true,
+      type: 'aux-overtime',
+      url: '/agent-dashboard?aux=open',
+    });
+    return;
+  }
+
+  if (milestone === 'warn3m') {
+    showLocalAuxNotification({
+      title: `Sisa ${remText} AUX: ${metric.label}`,
+      body: `Waktu AUX mendekati batas 3 menit terakhir${endPart}. Bersiap kembali bertugas.`,
+      tag: safeTag,
+      renotify: true,
+      requireInteraction: true,
+      type: 'aux-warning-3m',
+      url: '/agent-dashboard?aux=open',
+    });
+  }
+}
+
 function checkChimesAndTick() {
   const now = Date.now();
   nowTick.value = now;
   let stateChanged = false;
   buckets.value.forEach((b) => {
-    if (b.status === 'running' && !b.hasChimed) {
-      const m = computeBucketMetrics(b, now);
-      if (m.remainingSeconds <= 0) {
-        b.hasChimed = true;
-        playGentleChime();
-        stateChanged = true;
-      }
+    if (b.status !== 'running') return;
+    const m = computeBucketMetrics(b, now);
+
+    if (!b.hasWarned3m && m.remainingSeconds > 0 && m.remainingSeconds <= 180) {
+      b.hasWarned3m = true;
+      playWarningChime();
+      triggerLocalAuxAlert('warn3m', m);
+      stateChanged = true;
+    }
+
+    if (!b.hasChimed && m.remainingSeconds <= 0) {
+      b.hasChimed = true;
+      b.hasWarned3m = true;
+      playGentleChime();
+      triggerLocalAuxAlert('overtime', m);
+      stateChanged = true;
     }
   });
   if (stateChanged) {
@@ -382,6 +468,74 @@ async function fetchServerAuxState(targetDate = null) {
   }
 }
 
+async function refreshPushStatus() {
+  const env = getPushEnvironment();
+  pushSupported.value = env.supported;
+  pushPermission.value = env.permission;
+  pushNeedsIosInstall.value = env.needsIosInstall;
+  pushNeedsHttps.value = env.needsHttps;
+
+  const { hasToken } = readCookieAuth();
+  if (!hasToken || !env.supported) {
+    pushSubscribed.value = false;
+    return;
+  }
+  const syncRes = await syncExistingSubscriptionIfGranted(api);
+  pushSubscribed.value = Boolean(syncRes.isSubscribed);
+  pushPermission.value = getPushEnvironment().permission;
+}
+
+async function enablePhonePush() {
+  pushBusy.value = true;
+  pushMessage.value = '';
+  try {
+    const res = await enableWebPush(api);
+    const env = getPushEnvironment();
+    pushPermission.value = env.permission;
+    pushSupported.value = env.supported;
+    pushSubscribed.value = Boolean(res.ok);
+    pushMessage.value = res.ok
+      ? 'Notifikasi HP & layar kunci berhasil diaktifkan!'
+      : (res.message || 'Gagal mengaktifkan notifikasi.');
+  } finally {
+    pushBusy.value = false;
+    if (pushMessage.value) {
+      setTimeout(() => { pushMessage.value = ''; }, 4500);
+    }
+  }
+}
+
+async function disablePhonePush() {
+  pushBusy.value = true;
+  pushMessage.value = '';
+  try {
+    const res = await disableWebPush(api);
+    pushSubscribed.value = false;
+    pushMessage.value = res.ok ? 'Notifikasi HP dinonaktifkan.' : 'Gagal menonaktifkan notifikasi.';
+  } finally {
+    pushBusy.value = false;
+    if (pushMessage.value) {
+      setTimeout(() => { pushMessage.value = ''; }, 3500);
+    }
+  }
+}
+
+async function testPhonePush() {
+  pushBusy.value = true;
+  pushMessage.value = '';
+  try {
+    const res = await sendTestPush(api);
+    pushMessage.value = res.ok
+      ? `Notif tes terkirim (${res.delivered} perangkat)! Cek bar notifikasi HP/PC Anda.`
+      : (res.message || 'Gagal mengirim notifikasi tes.');
+  } finally {
+    pushBusy.value = false;
+    if (pushMessage.value) {
+      setTimeout(() => { pushMessage.value = ''; }, 4500);
+    }
+  }
+}
+
 function syncUserScope(userId) {
   const nextScope = userId ? `u_${userId}` : 'guest';
   if (nextScope !== activeUserScope.value) {
@@ -390,6 +544,9 @@ function syncUserScope(userId) {
   }
   if (userId) {
     fetchServerAuxState();
+    refreshPushStatus();
+  } else {
+    pushSubscribed.value = false;
   }
 }
 
@@ -444,6 +601,7 @@ function startBucket(bucketKey) {
   b.status = 'running';
   b.enabled = true;
   const m = computeBucketMetrics(b, now);
+  b.hasWarned3m = m.remainingSeconds <= 180;
   b.hasChimed = m.remainingSeconds <= 0;
 
   ensureTicker();
@@ -523,6 +681,7 @@ async function finishBucket(bucketKey) {
   b.status = 'idle';
   b.startTimestamp = null;
   b.pausedElapsedMs = 0;
+  b.hasWarned3m = remainingSecAfter <= 180;
   b.hasChimed = remainingSecAfter <= 0;
 
   auxLogs.value = [record, ...pruneTodayLogs(auxLogs.value)];
@@ -576,6 +735,7 @@ function resetBucketQuota(bucketKey) {
   b.startTimestamp = null;
   b.pausedElapsedMs = 0;
   b.loggedUsedSeconds = 0;
+  b.hasWarned3m = false;
   b.hasChimed = false;
   ensureTicker();
   persistLocalState();
@@ -601,6 +761,7 @@ function updateBucketQuota(bucketKey, minutes) {
   const parsed = Math.max(1, Math.min(360, Math.round(Number(minutes) || 1)));
   b.quotaMinutes = parsed;
   const m = computeBucketMetrics(b);
+  b.hasWarned3m = m.remainingSeconds <= 180;
   b.hasChimed = m.remainingSeconds <= 0;
   persistLocalState();
   pushStateToServer();
@@ -624,6 +785,7 @@ function addCustomBucket(label, minutes = 15) {
     startTimestamp: null,
     pausedElapsedMs: 0,
     loggedUsedSeconds: 0,
+    hasWarned3m: false,
     hasChimed: false,
   };
   buckets.value = [...buckets.value, newBucket];
@@ -661,7 +823,9 @@ async function removeAuxLog(logId) {
     const b = findBucket(target.bucketKey || target.type);
     if (b) {
       b.loggedUsedSeconds = Math.max(0, (Number(b.loggedUsedSeconds) || 0) - (Number(target.actualSeconds) || 0));
-      b.hasChimed = computeBucketMetrics(b).remainingSeconds <= 0;
+      const m = computeBucketMetrics(b);
+      b.hasWarned3m = m.remainingSeconds <= 180;
+      b.hasChimed = m.remainingSeconds <= 0;
     }
     auxLogs.value = auxLogs.value.filter((e) => e.id !== logId);
   }
@@ -691,6 +855,7 @@ async function clearTodayAuxLogs() {
     b.status = 'idle';
     b.startTimestamp = null;
     b.pausedElapsedMs = 0;
+    b.hasWarned3m = false;
     b.hasChimed = false;
   });
   if (selectedLogDate.value === todayKey) {
@@ -822,6 +987,13 @@ export function useAgentBreakTimer() {
     titleSnippet,
 
     soundEnabled,
+    pushSupported,
+    pushPermission,
+    pushSubscribed,
+    pushBusy,
+    pushMessage,
+    pushNeedsIosInstall,
+    pushNeedsHttps,
     syncingServer,
     lastSyncNote,
     auxLogs: todayAuxLogs,
@@ -857,6 +1029,10 @@ export function useAgentBreakTimer() {
     removeAuxLog,
     clearTodayAuxLogs,
     toggleSound,
+    refreshPushStatus,
+    enablePhonePush,
+    disablePhonePush,
+    testPhonePush,
     formatTime: formatTimeClock,
     formatAuxDurationText,
   };

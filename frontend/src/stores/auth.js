@@ -145,7 +145,30 @@ export const useAuthStore = defineStore('auth', {
         // ignore
       }
     },
-    logout() {
+    async logout() {
+      const activeToken = this.token;
+      try {
+        if (activeToken && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+          const reg = await Promise.race([
+            navigator.serviceWorker.getRegistration('/'),
+            new Promise((resolve) => setTimeout(() => resolve(null), 200)),
+          ]);
+          const sub = reg?.pushManager ? await reg.pushManager.getSubscription() : null;
+          if (sub?.endpoint) {
+            fetch(`${API_BASE_URL}/push/unsubscribe`, {
+              method: 'POST',
+              keepalive: true,
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${activeToken}`,
+              },
+              body: JSON.stringify({ endpoint: sub.endpoint }),
+            }).catch(() => {});
+          }
+        }
+      } catch {
+        // abaiakan error unsubscribe saat logout
+      }
       this.token = '';
       this.user  = null;
       deleteCookie(TOKEN_KEY);

@@ -34,6 +34,12 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/aux-timer/logs/{logKey}', [\App\Http\Controllers\Api\AuxTimerController::class, 'destroyLog']);
     Route::post('/aux-timer/logs/clear', [\App\Http\Controllers\Api\AuxTimerController::class, 'clearDay']);
 
+    // Web Push Notifications (HP / Desktop Lockscreen Alert AUX)
+    Route::get('/push/vapid-public-key', [\App\Http\Controllers\Api\PushSubscriptionController::class, 'publicKey']);
+    Route::post('/push/subscribe', [\App\Http\Controllers\Api\PushSubscriptionController::class, 'subscribe']);
+    Route::post('/push/unsubscribe', [\App\Http\Controllers\Api\PushSubscriptionController::class, 'unsubscribe']);
+    Route::post('/push/test', [\App\Http\Controllers\Api\PushSubscriptionController::class, 'sendTest']);
+
     Route::middleware('role:Agent,sanctum')->group(function () {
         Route::get('/agent/laporan/{gangguan}', [GangguanController::class, 'showForAgent']);
     });

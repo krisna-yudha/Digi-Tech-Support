@@ -12,3 +12,4 @@ Artisan::command('inspire', function () {
 
 Schedule::job(new WeeklyBackupJob())->weeklyOn(0, '23:55');
 Schedule::job(new RetentionCleanupJob())->dailyAt('01:00');
+Schedule::command('aux:dispatch-alerts')->everyThirtySeconds()->withoutOverlapping();

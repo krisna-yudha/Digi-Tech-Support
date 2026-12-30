@@ -5,12 +5,17 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\AgentAuxLog;
 use App\Models\AgentAuxState;
+use App\Services\AuxPushAlertService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class AuxTimerController extends Controller
 {
+    public function __construct(
+        private readonly AuxPushAlertService $auxPushAlerts
+    ) {
+    }
     public const DEFAULT_BUCKETS = [
         [
             'key' => 'makan_1',
@@ -231,6 +236,41 @@ class AuxTimerController extends Controller
             $buckets = self::DEFAULT_BUCKETS;
         }
 
+        $existingState = AgentAuxState::query()
+            ->where('user_id', $user->id)
+            ->where('date_key', $dateKey)
+            ->first();
+
+        $oldBuckets = is_array($existingState?->buckets_json) ? $existingState->buckets_json : [];
+
+        // Bersihkan dedupe flag untuk bucket yang kembali idle (misal dibatalkan / selesai), agar siklus baru bisa mengirim alert lagi.
+        $pushSent = is_array($existingState?->push_sent_json) ? $existingState->push_sent_json : [];
+        if (!empty($pushSent)) {
+            $idleKeys = [];
+            foreach ($buckets as $b) {
+                if (($b['status'] ?? 'idle') === 'idle' && !empty($b['key'])) {
+                    $idleKeys[] = $b['key'];
+                }
+            }
+            if (!empty($idleKeys)) {
+                $pushSent = array_filter(
+                    $pushSent,
+                    function ($_, $sentKey) use ($idleKeys) {
+                        foreach ($idleKeys as $ik) {
+                            if (
+                                str_starts_with((string)$sentKey, "warn3m:{$ik}:")
+                                || str_starts_with((string)$sentKey, "overtime:{$ik}:")
+                            ) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    },
+                    ARRAY_FILTER_USE_BOTH
+                );
+            }
+        }
+
         $state = AgentAuxState::updateOrCreate(
             [
                 'user_id' => $user->id,
@@ -241,7 +281,15 @@ class AuxTimerController extends Controller
                 'sound_enabled' => array_key_exists('sound_enabled', $validated)
                     ? (bool)$validated['sound_enabled']
                     : true,
+                'push_sent_json' => $pushSent,
             ]
+        );
+
+        $this->auxPushAlerts->scheduleAlertsForState(
+            $user->id,
+            $dateKey,
+            $oldBuckets,
+            $state->buckets_json ?? []
         );
 
         return response()->json([
@@ -387,7 +435,10 @@ class AuxTimerController extends Controller
                 ]);
             }, $this->sanitizeBuckets($stateRow->buckets_json));
 
-            $stateRow->update(['buckets_json' => $resetBuckets]);
+            $stateRow->update([
+                'buckets_json' => $resetBuckets,
+                'push_sent_json' => [],
+            ]);
         }
 
         return response()->json(['success' => true, 'date_key' => $dateKey]);

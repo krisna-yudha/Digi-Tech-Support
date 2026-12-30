@@ -12,11 +12,13 @@ class AgentAuxState extends Model
         'date_key',
         'buckets_json',
         'sound_enabled',
+        'push_sent_json',
     ];
 
     protected $casts = [
         'buckets_json' => 'array',
         'sound_enabled' => 'boolean',
+        'push_sent_json' => 'array',
     ];
 
     public function user(): BelongsTo

@@ -1,0 +1,25 @@
+{
+  "name": "WORKHUB - ICONNET Contact Center",
+  "short_name": "WORKHUB",
+  "description": "Portal operasional agent & Desk Control ICONNET Contact Center",
+  "start_url": "/agent-dashboard",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#2563eb",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/favicon.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

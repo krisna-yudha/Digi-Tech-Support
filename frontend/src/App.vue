@@ -86,7 +86,16 @@ onMounted(() => {
     auth.fetchMe();
   }
   window.addEventListener('focus', handleWindowFocusAuxSync);
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', handleServiceWorkerAuxMessage);
+  }
 });
+
+function handleServiceWorkerAuxMessage(event) {
+  if (event?.data?.type === 'AUX_PUSH_RECEIVED' && auth.isAuthenticated && auth.user?.id) {
+    breakTimer.fetchServerAuxState();
+  }
+}
 
 function handleWindowFocusAuxSync() {
   if (auth.isAuthenticated && auth.user?.id) {
@@ -96,6 +105,9 @@ function handleWindowFocusAuxSync() {
 
 onBeforeUnmount(() => {
   window.removeEventListener('focus', handleWindowFocusAuxSync);
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.removeEventListener('message', handleServiceWorkerAuxMessage);
+  }
 });
 
 watch(
@@ -140,6 +152,9 @@ watch(
       if (activeGroup) {
         openDcGroups.value[activeGroup.key] = true;
       }
+    }
+    if (route.query?.aux === 'open' && auth.isAuthenticated) {
+      breakTimer.openModal('timers');
     }
   },
   { immediate: true }
