@@ -415,6 +415,27 @@ async function handleExportUnderTeamSchedule() {
   }
 }
 
+function getBreakOverrideForDate(nk, d) {
+  if (!nk || !d?.date) return null;
+  return nk.break_daily_by_date?.[d.date] || null;
+}
+
+function formatMatrixCellTooltip(nk, d) {
+  const code = resolveShiftCodeForDate(nk, d);
+  const ov = getBreakOverrideForDate(nk, d);
+  let base = `${nk.nama} • ${d.date} • ${getFinalShiftLabel(code)}`;
+  if (!ov) return base;
+  const parts = [base];
+  if (ov.is_shift_swapped) {
+    const origTxt = ov.original_shift_code ? ` (Awal: ${ov.original_shift_code} -> ${ov.shift_code || code})` : '';
+    parts.push(`🔄 Tukar Shift${ov.swapped_with ? ' dengan ' + ov.swapped_with : ''}${origTxt}`);
+  }
+  if (ov.cubicle) parts.push(`Cubicle: ${ov.cubicle}`);
+  if (ov.break1_start) parts.push(`Break 1: ${ov.break1_start}-${ov.break1_end || ''}`);
+  if (ov.break2_start) parts.push(`Break 2: ${ov.break2_start}-${ov.break2_end || ''}`);
+  return parts.join(' • ');
+}
+
 defineExpose({
   refresh: () => fetchFinalTeamMatrix({ auto: !finalLoadedOnce.value, weekMode: 'default' }),
   exportPersonal: handleExportPersonalSchedule,
@@ -442,6 +463,7 @@ watch(
       activeWeekDates: activeFinalWeekDates.value || [],
       myEntryDays: finalData.value?.my_entry?.days || null,
       myEntryDaysByDate: finalData.value?.my_entry?.days_by_date || null,
+      myEntryBreakDailyByDate: finalData.value?.my_entry?.break_daily_by_date || null,
       myWeekSummary: myFinalWeekSummary.value,
     });
   },
@@ -808,8 +830,12 @@ onMounted(() => {
                   v-for="d in displayedFinalDates"
                   :key="'mc-' + (nk.id || nk.nama) + '-' + d.date"
                   class="td-day td-week-day"
-                  :class="{ 'is-wknd': d.is_weekend, 'is-today-col': d.is_today }"
-                  :title="`${nk.nama} • ${d.date} • ${getFinalShiftLabel(resolveShiftCodeForDate(nk, d))}`"
+                  :class="{
+                    'is-wknd': d.is_weekend,
+                    'is-today-col': d.is_today,
+                    'is-break-swapped-col': getBreakOverrideForDate(nk, d)?.is_shift_swapped,
+                  }"
+                  :title="formatMatrixCellTooltip(nk, d)"
                 >
                   <span
                     v-if="resolveShiftCodeForDate(nk, d)"
@@ -817,6 +843,7 @@ onMounted(() => {
                     :class="getFinalShiftBadgeClass(resolveShiftCodeForDate(nk, d))"
                   >
                     {{ resolveShiftCodeForDate(nk, d) }}
+                    <span v-if="getBreakOverrideForDate(nk, d)?.is_shift_swapped" class="fs-swap-dot" aria-hidden="true">⇄</span>
                   </span>
                   <span v-else class="td-dash">-</span>
                 </td>
@@ -1543,6 +1570,7 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 3px;
   text-align: center;
   min-width: 31px;
   padding: 3px 8px;
@@ -1550,6 +1578,14 @@ onMounted(() => {
   font-size: 0.72rem;
   font-weight: 800;
   line-height: 1.25;
+}
+.td-day.is-break-swapped-col {
+  box-shadow: inset 0 0 0 1px #f59e0b;
+}
+.fs-swap-dot {
+  font-size: 0.65rem;
+  font-weight: 900;
+  opacity: 0.9;
 }
 .fs-badge-shift {
   background: #ecfdf5;

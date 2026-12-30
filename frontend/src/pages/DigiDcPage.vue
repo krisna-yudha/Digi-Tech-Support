@@ -7,6 +7,7 @@ import { useBmkgTime } from '../composables/useBmkgTime';
 import CutiSettingsRulesPanel from '../components/CutiSettingsRulesPanel.vue';
 import UploadJadwalFinalPanel from '../components/UploadJadwalFinalPanel.vue';
 import UploadLabulPanel from '../components/UploadLabulPanel.vue';
+import UploadJadwalBreakPanel from '../components/UploadJadwalBreakPanel.vue';
 import SearchableCombobox from '../components/SearchableCombobox.vue';
 import ActionDialogModal from '../components/ActionDialogModal.vue';
 import NakerHistoryTimeline from '../components/NakerHistoryTimeline.vue';
@@ -31,7 +32,7 @@ const isDcOrAdmin = computed(() => {
 // b. Approval & Validasi DC: approval_dc | jadwal_matriks | input_ctd | upload_final | upload_labul
 // c. History Naker: history_mutasi | history_resign | history_jadwal
 const MONITORING_TABS = ['sisa_cuti', 'rekap_bulan', 'input_request', 'pengajuan_ctd', 'cuti_settings'];
-const APPROVAL_TABS = ['approval_dc', 'jadwal_matriks', 'input_ctd', 'upload_final', 'upload_labul'];
+const APPROVAL_TABS = ['approval_dc', 'jadwal_matriks', 'input_ctd', 'upload_final', 'jadwal_break', 'upload_labul'];
 const HISTORY_TABS = ['history_mutasi', 'history_resign', 'history_jadwal'];
 const NAKER_TABS = ['input_request', 'input_ctd'];
 const ALL_DC_TABS = [...MONITORING_TABS, ...APPROVAL_TABS, ...HISTORY_TABS];
@@ -3525,6 +3526,16 @@ onUnmounted(() => {
             <span>Jadwal Final</span>
           </button>
 
+          <!-- b4b: Jadwal Break Harian (Upload, Monitoring Tukar & OFF, Preview) -->
+          <button
+            type="button"
+            class="seg-tab-btn"
+            :class="{ active: activeTab === 'jadwal_break' }"
+            @click="handleTabChange('jadwal_break')"
+          >
+            <span>Jadwal Break Harian</span>
+          </button>
+
           <!-- b5: Upload & Preview Labul (Kehadiran & Ketepatan Hadir DC) -->
           <button
             type="button"
@@ -6422,6 +6433,16 @@ onUnmounted(() => {
         :submission-period="submissionPeriod"
         :refresh-key="finalScheduleRefreshKey"
         @uploaded="onFinalScheduleUploaded"
+      />
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════
+         TAB 8B: JADWAL BREAK HARIAN (KHUSUS DC / SPV / ADMIN)
+    ════════════════════════════════════════════════════ -->
+    <section v-if="isDcOrAdmin && activeTab === 'jadwal_break'" class="dc-tab-body">
+      <UploadJadwalBreakPanel
+        :refresh-key="finalScheduleRefreshKey"
+        @updated="refreshAfterMutation"
       />
     </section>
 

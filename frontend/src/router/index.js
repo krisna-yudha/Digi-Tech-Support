@@ -16,6 +16,7 @@ import SettingsPage from '../pages/SettingsPage.vue';
 import CubiclesPage from '../pages/CubiclesPage.vue';
 import TsProfilePage from '../pages/TsProfilePage.vue';
 import DigiDcPage from '../pages/DigiDcPage.vue';
+import NakerBreakSchedulePage from '../pages/NakerBreakSchedulePage.vue';
 import AgentTemplatesPage from '../pages/AgentTemplatesPage.vue';
 import AgentShortcutsPage from '../pages/AgentShortcutsPage.vue';
 
@@ -25,6 +26,7 @@ const routes = [
   { path: '/login', name: 'login', component: LoginPage, meta: { guestOnly: true } },
   { path: '/dashboard', name: 'dashboard', component: DashboardPage, meta: { roles: ['Admin', 'SPV', 'TS', 'DC'] } },
   { path: '/digi-dc', name: 'digi-dc', component: DigiDcPage, meta: { roles: ['Admin', 'SPV', 'DC', 'TS', 'Agent', 'Management', 'Non-CSO'] } },
+  { path: '/jadwal-break', name: 'jadwal-break', component: NakerBreakSchedulePage, meta: { roles: ['Admin', 'SPV', 'DC', 'TS', 'Agent', 'Management', 'Non-CSO'] } },
   { path: '/profil-ts', name: 'profil-ts', component: TsProfilePage, meta: { roles: ['TS', 'Admin', 'SPV'] } },
   { path: '/agent-dashboard', name: 'agent-dashboard', component: AgentDashboardPage, meta: { roles: ['Agent', 'Management', 'Non-CSO'] } },
   { path: '/agent/templates', alias: '/templates', name: 'agent-templates', component: AgentTemplatesPage, meta: { roles: ['Agent', 'Management', 'Non-CSO'] } },

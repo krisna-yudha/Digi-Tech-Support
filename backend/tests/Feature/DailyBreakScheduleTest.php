@@ -1,0 +1,437 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\CutiFinalSchedule;
+use App\Models\CutiFinalScheduleEntry;
+use App\Models\DailyBreakSchedule;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
+use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
+use Spatie\Permission\Models\Role;
+use Tests\TestCase;
+
+class DailyBreakScheduleTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        Role::firstOrCreate(['name' => 'Admin', 'guard_name' => 'sanctum']);
+        Role::firstOrCreate(['name' => 'SPV', 'guard_name' => 'sanctum']);
+        Role::firstOrCreate(['name' => 'DC', 'guard_name' => 'sanctum']);
+        Role::firstOrCreate(['name' => 'TS', 'guard_name' => 'sanctum']);
+        Role::firstOrCreate(['name' => 'Agent', 'guard_name' => 'sanctum']);
+        Role::firstOrCreate(['name' => 'Management', 'guard_name' => 'sanctum']);
+        Role::firstOrCreate(['name' => 'Non-CSO', 'guard_name' => 'sanctum']);
+    }
+
+    private function createSampleBreakWorkbookPath(): string
+    {
+        $ss = new Spreadsheet();
+
+        // Sheet 1: "31" (Forecast harian)
+        $s1 = $ss->getActiveSheet();
+        $s1->setTitle('31');
+        $s1->setCellValue('A2', 'DAFTAR HADIR PESERTA CODE OF CONDUCT (COC) CONTACT CENTER ICONNET');
+        $s1->setCellValue('A3', 'HARI & TANGGAL : KAMIS, 31 DESEMBER 2026');
+
+        $s1->fromArray(['No', 'NAMA', 'NO FINGER', 'NIP', 'CHANNEL', 'SHIFT', 'CUBICLE', 'Break 1', '', '', 'Break 2', '', ''], null, 'A4');
+        $s1->fromArray(['', '', '', '', '', '', '', 'Start', 'End', 'Duration', 'Start', 'End', 'Duration'], null, 'A5');
+        $s1->mergeCells('H4:J4');
+        $s1->mergeCells('K4:M4');
+
+        // Row 6: normal agent (no swap)
+        $s1->fromArray([1, 'AJENG DIAN SEPTIYANA', '1276', '95221830ICN', 'CSO INBOUND', 'X', 'A-01', 8.25 / 24, 8.5 / 24, 0.25 / 24, 10.75 / 24, 11.5 / 24, 0.75 / 24], null, 'A6');
+        // Row 7: ARIFAH FAJRIN originally on X (will swap with SRI LESTARI)
+        $s1->fromArray([2, 'ARIFAH FAJRIN', '1232', '99221851ICN', 'CSO DIGILIVE CHAT - DM', 'X', 'F-2', 8.5 / 24, 8.75 / 24, 0.25 / 24, 11.5 / 24, 12.25 / 24, 0.75 / 24], null, 'A7');
+        // Row 8: SRI LESTARI originally on A (will swap with ARIFAH FAJRIN)
+        $s1->fromArray([3, 'SRI LESTARI', '1164', '9800001ICN', 'CSO DIGILIVE CHAT - DM', 'A', 'F-14', 9.75 / 24, 10.0 / 24, 0.25 / 24, 12.5 / 24, 13.25 / 24, 0.75 / 24], null, 'A8');
+        // Row 9: CUTI
+        $s1->fromArray([4, 'DENI NOVIANTO', '1277', '95221831ICN', 'CSO INBOUND', 'CUTI', '', '', '', '', '', '', ''], null, 'A9');
+        // Row 10: Break swap candidate (same shift, break changed)
+        $s1->fromArray([5, 'ANIK JIHAN FURAEDA', '1284', '00230129ICN', 'CSO DIGILIVE CHAT - DM', 'X', 'F-1', 8.25 / 24, 8.5 / 24, 0.25 / 24, 10.75 / 24, 11.5 / 24, 0.75 / 24], null, 'A10');
+
+        foreach (['H', 'I', 'J', 'K', 'L', 'M'] as $col) {
+            for ($r = 6; $r <= 10; $r++) {
+                $s1->getStyle($col . $r)->getNumberFormat()->setFormatCode('H:MM');
+            }
+        }
+
+        // Sheet 2: "ACTUAL" (swaps SRI LESTARI <-> ARIFAH FAJRIN & ANIK JIHAN break swap)
+        $s2 = $ss->createSheet();
+        $s2->setTitle('ACTUAL');
+        $s2->setCellValue('A2', "='31'!A3");
+        $s2->setCellValue('A3', 'DAFTAR HADIR PESERTA CODE OF CONDUCT (COC) CONTACT CENTER ICONNET');
+
+        $s2->fromArray(['NO', 'NAMA', 'USER NAME SIP', 'USER NAME BOTIKA', 'NO FINGER', 'NIP', 'CHANNEL', 'SHIFT', 'FORECAST BREAK 1', '', '', 'FORECAST BREAK 2', '', '', 'ACTUAL BREAK 1', '', '', '', '', '', 'ACTUAL BREAK 2', '', '', '', '', '', 'READY', 'CLOCK', '', 'DURASI', 'LOGIN', 'STATUS', 'KETERANGAN'], null, 'A4');
+        $s2->fromArray(['', '', '', '', '', '', '', '', 'START', 'END', 'DURATION', 'START', 'END', 'DURATION', 'START', 'END', 'DURATION', 'DEVIASI', 'KETEPATAN AUX', 'REASON', 'START', 'END', 'DURATION', 'DEVIASI (detik)', 'KETEPATAN AUX', 'REASON', '', 'IN', 'OUT', '', '', '', ''], null, 'A5');
+
+        $s2->fromArray([1, 'AJENG DIAN SEPTIYANA', 'ajeng.septiyana', '0', '1276', '95221830ICN', 'CSO INBOUND', 'X', 8.25 / 24, 8.5 / 24, 0.25 / 24, 10.75 / 24, 11.5 / 24, 0.75 / 24], null, 'A6');
+        // Row 7 swapped: SRI LESTARI takes X + F-2 + 8:30-8:45 / 11:30-12:15
+        $s2->fromArray([2, 'SRI LESTARI', 'sri.lestari', 'SMG SRI LESTARI', '1164', '9800001ICN', 'CSO DIGILIVE CHAT - DM', 'X', 8.5 / 24, 8.75 / 24, 0.25 / 24, 11.5 / 24, 12.25 / 24, 0.75 / 24], null, 'A7');
+        $s2->setCellValue('AG7', 'TUKAR SHIFT DENGAN ARIFAH FAJRIN');
+        // Row 8 swapped: ARIFAH FAJRIN takes A + F-14 + 9:45-10:00 / 12:30-13:15
+        $s2->fromArray([3, 'ARIFAH FAJRIN', 'arifah.fajrin', 'SMG ARIFAH FAJRIN', '1232', '99221851ICN', 'CSO DIGILIVE CHAT - DM', 'A', 9.75 / 24, 10.0 / 24, 0.25 / 24, 12.5 / 24, 13.25 / 24, 0.75 / 24], null, 'A8');
+        $s2->setCellValue('AG8', 'TUKAR SHIFT DENGAN SRI LESTARI');
+        // Row 9: CUTI
+        $s2->fromArray([4, 'DENI NOVIANTO', 'deni.novianto', '0', '1277', '95221831ICN', 'CSO INBOUND', 'CUTI'], null, 'A9');
+        // Row 10: Break changed (08:45-09:00 instead of 08:15-08:30)
+        $s2->fromArray([5, 'ANIK JIHAN FURAEDA', 'anik.furaeda', 'SMG ANIK JIHAN FURAEDA', '1284', '00230129ICN', 'CSO DIGILIVE CHAT - DM', 'X', 8.75 / 24, 9.0 / 24, 0.25 / 24, 10.75 / 24, 11.5 / 24, 0.75 / 24], null, 'A10');
+        $s2->setCellValue('AG10', 'TUKAR BREAK DENGAN AJENG');
+
+        foreach (['I', 'J', 'K', 'L', 'M', 'N'] as $col) {
+            for ($r = 6; $r <= 10; $r++) {
+                $s2->getStyle($col . $r)->getNumberFormat()->setFormatCode('H:MM');
+            }
+        }
+
+        // Sheet 3 & 4: auxiliary sheets (harus diabaikan karena hanya butuh sheet tanggal & ACTUAL)
+        $s3 = $ss->createSheet();
+        $s3->setTitle('DATA BASE ALL NAKER');
+        $s3->fromArray(['NO', 'NAMA', 'LAYANAN', 'NO AKUN FINGER', 'JENIS KELAMIN', 'LEVEL', 'LEADER', 'USERNAME SIP', 'USER SYSCAA', 'USER OMNIE', 'NIP'], null, 'A1');
+        $s3->fromArray([1, 'AJENG DIAN SEPTIYANA', 'CSO INBOUND', '1276', 'WANITA', 'AGENT', 'TL A', 'ajeng.septiyana', 'ajeng.septiyana', '', '95221830ICN'], null, 'A4');
+        $s3->fromArray([2, 'ARIFAH FAJRIN', 'CSO DIGILIVE CHAT - DM', '1232', 'WANITA', 'AGENT', 'TL A', 'arifah.fajrin', 'arifah.fajrin', '', '99221851ICN'], null, 'A5');
+        $s3->fromArray([3, 'SRI LESTARI', 'CSO DIGILIVE CHAT - DM', '1164', 'WANITA', 'AGENT', 'TL A', 'sri.lestari', 'sri.lestari', '', '9800001ICN'], null, 'A6');
+        $s3->fromArray([4, 'DENI NOVIANTO', 'CSO INBOUND', '1277', 'PRIA', 'AGENT', 'TL A', 'deni.novianto', 'deni.novianto', '', '95221831ICN'], null, 'A7');
+        $s3->fromArray([5, 'ANIK JIHAN FURAEDA', 'CSO DIGILIVE CHAT - DM', '1284', 'WANITA', 'AGENT', 'TL A', 'anik.furaeda', 'anik.furaeda', '', '00230129ICN'], null, 'A8');
+        $s3->fromArray([6, 'ANNISA SEKAR DANI', 'CSO INBOUND', '1301', 'WANITA', 'AGENT', 'TL A', 'annisa.dani', 'annisa.dani', '', '99220001ICN'], null, 'A9');
+
+        $s4 = $ss->createSheet();
+        $s4->setTitle('GRANDQUIZ');
+        $s4->fromArray(['NO', 'NAMA', 'NILAI'], null, 'A1');
+        $s4->fromArray([1, 'AJENG DIAN SEPTIYANA', 100], null, 'A2');
+
+        $s5 = $ss->createSheet();
+        $s5->setTitle('CLOCK IN');
+        $s5->fromArray(['NO', 'NIP', 'CLOCK IN'], null, 'A1');
+        $s5->fromArray([1, '95221830ICN', '07:55'], null, 'A2');
+
+        $tmpPath = sys_get_temp_dir() . '/test_break_' . uniqid() . '.xlsx';
+        $writer = new Xlsx($ss);
+        $writer->save($tmpPath);
+
+        return $tmpPath;
+    }
+
+    public function test_dc_can_preview_upload_download_delete_and_naker_sees_break_and_shift_swap_overlay(): void
+    {
+        Storage::fake('local');
+
+        $dc = User::factory()->create(['name' => 'DC Petugas', 'jabatan' => null]);
+        $dc->assignRole('DC');
+
+        $annisa = User::factory()->create([
+            'name'      => 'ANNISA SEKAR DANI',
+            'email'     => 'annisa.dani@ts.internal',
+            'jabatan'   => 'CSO INBOUND',
+            'finger_id' => '1301',
+        ]);
+        $annisa->assignRole('Agent');
+
+        $sri = User::factory()->create([
+            'name'      => 'SRI LESTARI',
+            'email'     => 'sri.lestari@ts.internal',
+            'jabatan'   => 'CSO DIGILIVE CHAT - DM',
+            'finger_id' => '1164',
+        ]);
+        $sri->assignRole('Agent');
+
+        $arifah = User::factory()->create([
+            'name'      => 'ARIFAH FAJRIN',
+            'email'     => 'arifah.fajrin@ts.internal',
+            'jabatan'   => 'CSO DIGILIVE CHAT - DM',
+            'finger_id' => '1232',
+        ]);
+        $arifah->assignRole('Agent');
+
+        // Buat Jadwal Final Desember 2026: tanggal 31 SRI LESTARI = A, ARIFAH FAJRIN = X
+        $finalSchedule = CutiFinalSchedule::create([
+            'title'                  => 'Jadwal Final Desember 2026',
+            'tahun'                  => 2026,
+            'bulan'                  => 12,
+            'layanan'                => 'ALL LAYANAN',
+            'original_filename'      => 'jadwal-des-2026.xlsx',
+            'file_path'              => 'cuti_final_schedules/dummy.xlsx',
+            'imported_nakers_count'  => 2,
+            'imported_entries_count' => 2,
+            'imported_layanans'      => ['CSO DIGILIVE CHAT - DM'],
+            'uploaded_by'            => $dc->id,
+        ]);
+
+        CutiFinalScheduleEntry::create([
+            'final_schedule_id' => $finalSchedule->id,
+            'user_id'           => $sri->id,
+            'tahun'             => 2026,
+            'bulan'             => 12,
+            'nama'              => 'SRI LESTARI',
+            'norm_nama'         => 'sri lestari',
+            'username_sip'      => 'sri.lestari',
+            'layanan'           => 'CSO DIGILIVE CHAT - DM',
+            'norm_layanan'      => 'cso digilive chat - dm',
+            'days'              => ['30' => 'A', '31' => 'A'],
+            'total_hari_kerja'  => 2,
+            'total_hari'        => 2,
+        ]);
+
+        CutiFinalScheduleEntry::create([
+            'final_schedule_id' => $finalSchedule->id,
+            'user_id'           => $arifah->id,
+            'tahun'             => 2026,
+            'bulan'             => 12,
+            'nama'              => 'ARIFAH FAJRIN',
+            'norm_nama'         => 'arifah fajrin',
+            'username_sip'      => 'arifah.fajrin',
+            'layanan'           => 'CSO DIGILIVE CHAT - DM',
+            'norm_layanan'      => 'cso digilive chat - dm',
+            'days'              => ['30' => 'X', '31' => 'X'],
+            'total_hari_kerja'  => 2,
+            'total_hari'        => 2,
+        ]);
+
+        $xlsxPath = $this->createSampleBreakWorkbookPath();
+        try {
+            $uploadFile = new UploadedFile(
+                $xlsxPath,
+                'BREAK SMG 31 DESEMBER 2026.xlsx',
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                null,
+                true
+            );
+
+            // 1. Agent tidak boleh upload atau preview DC break schedule
+            $this->actingAs($sri, 'sanctum')
+                ->post('/api/cuti/break-schedules/preview', ['file' => $uploadFile])
+                ->assertStatus(403);
+
+            // 2. DC melakukan preview sebelum upload (hanya membaca sheet tanggal 31 & ACTUAL)
+            $prevRes = $this->actingAs($dc, 'sanctum')
+                ->post('/api/cuti/break-schedules/preview', ['file' => $uploadFile]);
+            $prevRes->assertStatus(200)
+                ->assertJsonPath('preview.detected_date', '2026-12-31')
+                ->assertJsonPath('preview.site', 'SMG')
+                ->assertJsonPath('preview.source_sheet', '31, ACTUAL')
+                ->assertJsonCount(2, 'preview.sheets')
+                ->assertJsonPath('preview.tukar_shift_count', 2)
+                ->assertJsonPath('preview.tukar_break_count', 1)
+                ->assertJsonPath('preview.off_leave_count', 2); // DENI (CUTI) + ANNISA SEKAR DANI (OFF_ROSTER dari DB/Jadwal Final)
+            $this->assertSame(['31', 'ACTUAL'], collect($prevRes->json('preview.sheets'))->pluck('name')->all());
+
+            // 3. DC upload dan simpan file break
+            $storeFile = new UploadedFile(
+                $xlsxPath,
+                'BREAK SMG 31 DESEMBER 2026.xlsx',
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                null,
+                true
+            );
+            $storeRes = $this->actingAs($dc, 'sanctum')
+                ->post('/api/cuti/break-schedules', ['file' => $storeFile]);
+            $storeRes->assertStatus(201)
+                ->assertJsonPath('data.schedule_date', '2026-12-31')
+                ->assertJsonPath('data.tukar_shift_count', 2)
+                ->assertJsonPath('data.tukar_break_count', 1)
+                ->assertJsonPath('data.has_file', true);
+
+            $schedId = $storeRes->json('data.id');
+            $saved = DailyBreakSchedule::find($schedId);
+            $this->assertNotNull($saved);
+            Storage::disk('local')->assertExists($saved->file_path);
+
+            // 4. DC dapat melihat daftar, detail preview hanya sheet tanggal & ACTUAL (2 sheet), dan unduh file asli
+            $this->actingAs($dc, 'sanctum')
+                ->getJson('/api/cuti/break-schedules')
+                ->assertStatus(200)
+                ->assertJsonCount(1, 'data');
+
+            $showRes = $this->actingAs($dc, 'sanctum')
+                ->getJson("/api/cuti/break-schedules/{$schedId}");
+            $showRes->assertStatus(200)
+                ->assertJsonPath('schedule.id', $schedId)
+                ->assertJsonCount(2, 'sheets');
+            $this->assertSame(['31', 'ACTUAL'], collect($showRes->json('sheets'))->pluck('name')->all());
+
+            $dlRes = $this->actingAs($dc, 'sanctum')
+                ->get("/api/cuti/break-schedules/{$schedId}/file");
+            $dlRes->assertStatus(200);
+            $this->assertStringContainsString('BREAK SMG 31 DESEMBER 2026.xlsx', (string)$dlRes->headers->get('content-disposition'));
+
+            // 5. Naker (SRI LESTARI) melihat jadwal break pribadinya -> dapat shift X, cubicle F-2, break 08:30-08:45 & 11:30-12:15
+            // sekaligus melihat rekan satu layanan (CSO DIGILIVE CHAT - DM) tanpa naker layanan lain
+            $myRes = $this->actingAs($sri, 'sanctum')
+                ->getJson('/api/cuti/break-schedules/my?date=2026-12-31');
+            $myRes->assertStatus(200)
+                ->assertJsonPath('has_schedule', true)
+                ->assertJsonPath('my_entry.nama', 'SRI LESTARI')
+                ->assertJsonPath('my_entry.shift_code', 'X')
+                ->assertJsonPath('my_entry.original_shift_code', 'A')
+                ->assertJsonPath('my_entry.cubicle', 'F-2')
+                ->assertJsonPath('my_entry.break1_start', '08:30')
+                ->assertJsonPath('my_entry.break1_end', '08:45')
+                ->assertJsonPath('my_entry.break2_start', '11:30')
+                ->assertJsonPath('my_entry.break2_end', '12:15')
+                ->assertJsonPath('my_entry.is_shift_swapped', true)
+                ->assertJsonPath('my_entry.swapped_with', 'ARIFAH FAJRIN')
+                ->assertJsonPath('team_layanan', 'CSO DIGILIVE CHAT - DM')
+                ->assertJsonPath('team_summary.total', 3)
+                ->assertJsonPath('team_summary.on_duty', 3)
+                ->assertJsonPath('team_summary.tukar_shift', 2)
+                ->assertJsonPath('team_summary.tukar_break', 1)
+                ->assertJsonPath('team_summary.off_leave', 0)
+                ->assertJsonPath('team_entries.0.nama', 'SRI LESTARI')
+                ->assertJsonPath('team_entries.0.is_me', true);
+
+            $sriPeerNames = collect($myRes->json('team_entries'))->pluck('nama')->sort()->values()->all();
+            $this->assertSame(['ANIK JIHAN FURAEDA', 'ARIFAH FAJRIN', 'SRI LESTARI'], $sriPeerNames);
+
+            // 5b. Naker yang sedang OFF (L) (ANNISA SEKAR DANI - CSO INBOUND) tetap melihat rekan satu layanannya
+            $offMyRes = $this->actingAs($annisa, 'sanctum')
+                ->getJson('/api/cuti/break-schedules/my?date=2026-12-31');
+            $offMyRes->assertStatus(200)
+                ->assertJsonPath('my_entry.status_category', 'OFF')
+                ->assertJsonPath('team_summary.total', 3)
+                ->assertJsonPath('team_summary.on_duty', 1)
+                ->assertJsonPath('team_summary.off_leave', 2)
+                ->assertJsonPath('team_entries.0.nama', 'ANNISA SEKAR DANI')
+                ->assertJsonPath('team_entries.0.is_me', true);
+
+            $annisaPeerNames = collect($offMyRes->json('team_entries'))->pluck('nama')->sort()->values()->all();
+            $this->assertSame(['AJENG DIAN SEPTIYANA', 'ANNISA SEKAR DANI', 'DENI NOVIANTO'], $annisaPeerNames);
+
+            // 6. Jadwal harian Naker pada matrix Jadwal Final otomatis berubah mengikuti tukar shift dari jadwal break DC!
+            $matrixSri = $this->actingAs($sri, 'sanctum')
+                ->getJson('/api/cuti/final-schedules/matrix?year=2026&month=12');
+            $matrixSri->assertStatus(200)
+                ->assertJsonPath('my_entry.days_by_date.2026-12-30', 'A')
+                ->assertJsonPath('my_entry.days_by_date.2026-12-31', 'X')
+                ->assertJsonPath('my_entry.break_daily_by_date.2026-12-31.is_shift_swapped', true)
+                ->assertJsonPath('my_entry.break_daily_by_date.2026-12-31.original_shift_code', 'A')
+                ->assertJsonPath('my_entry.break_daily_by_date.2026-12-31.swapped_with', 'ARIFAH FAJRIN');
+
+            $matrixArifah = $this->actingAs($arifah, 'sanctum')
+                ->getJson('/api/cuti/final-schedules/matrix?year=2026&month=12');
+            $matrixArifah->assertStatus(200)
+                ->assertJsonPath('my_entry.days_by_date.2026-12-30', 'X')
+                ->assertJsonPath('my_entry.days_by_date.2026-12-31', 'A')
+                ->assertJsonPath('my_entry.break_daily_by_date.2026-12-31.is_shift_swapped', true)
+                ->assertJsonPath('my_entry.break_daily_by_date.2026-12-31.original_shift_code', 'X');
+
+            // 7. Jika DC menghapus arsip jadwal break, matrix kembali ke Jadwal Final semula
+            $this->actingAs($dc, 'sanctum')
+                ->deleteJson("/api/cuti/break-schedules/{$schedId}")
+                ->assertStatus(200);
+
+            $this->assertDatabaseMissing('daily_break_schedules', ['id' => $schedId]);
+            $this->actingAs($sri, 'sanctum')
+                ->getJson('/api/cuti/final-schedules/matrix?year=2026&month=12')
+                ->assertStatus(200)
+                ->assertJsonPath('my_entry.days_by_date.2026-12-31', 'A');
+        } finally {
+            @unlink($xlsxPath);
+        }
+    }
+
+    public function test_parses_real_provided_break_excel_when_present(): void
+    {
+        $realPath = 'c:/Users/yudak/Downloads/digidc/BREAK SMG 31 DESEMBER 2026.xlsx';
+        if (!file_exists($realPath)) {
+            $this->markTestSkipped('Sample file not present.');
+        }
+
+        Storage::fake('local');
+        $dc = User::factory()->create(['name' => 'DC Real', 'jabatan' => null]);
+        $dc->assignRole('DC');
+
+        // Naker OFF (L) aktif terdaftar di database (tidak tercantum di sheet 31/ACTUAL) tetap termonitor
+        $annisaOff = User::factory()->create([
+            'name'      => 'ANNISA SEKAR DANI',
+            'email'     => 'annisa.dani@ts.internal',
+            'jabatan'   => 'CSO INBOUND',
+            'finger_id' => '1301',
+        ]);
+        $annisaOff->assignRole('Agent');
+
+        $upload = new UploadedFile(
+            $realPath,
+            'BREAK SMG 31 DESEMBER 2026.xlsx',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            null,
+            true
+        );
+
+        $res = $this->actingAs($dc, 'sanctum')
+            ->post('/api/cuti/break-schedules/preview', ['file' => $upload]);
+        $res->assertStatus(200)
+            ->assertJsonPath('preview.detected_date', '2026-12-31')
+            ->assertJsonPath('preview.site', 'SMG')
+            ->assertJsonPath('preview.source_sheet', '31, ACTUAL')
+            ->assertJsonCount(2, 'preview.sheets')
+            ->assertJsonPath('preview.on_duty_count', 130)
+            ->assertJsonPath('preview.tukar_shift_count', 18)
+            ->assertJsonPath('preview.off_leave_count', 21)
+            ->assertJsonPath('preview.total_nakers_count', 151);
+
+        $this->assertSame(['31', 'ACTUAL'], collect($res->json('preview.sheets'))->pluck('name')->all());
+
+        $entries = collect($res->json('preview.entries'));
+        $ajengRow = $entries->firstWhere('nama', 'AJENG DIAN SEPTIYANA');
+        $this->assertNotNull($ajengRow);
+        $this->assertSame('1276', $ajengRow['finger_id']);
+        $this->assertSame('95221830ICN', $ajengRow['nip']);
+        $this->assertSame('CSO INBOUND', $ajengRow['channel']);
+        $this->assertSame('ajeng.septiyana', $ajengRow['username_sip']);
+
+        $sriRow = $entries->firstWhere('nama', 'SRI LESTARI');
+        $this->assertNotNull($sriRow);
+        $this->assertSame('X', $sriRow['shift_code']);
+        $this->assertSame('A', $sriRow['original_shift_code']);
+        $this->assertSame('F-2', $sriRow['cubicle']);
+        $this->assertSame('08:30', $sriRow['break1_start']);
+        $this->assertSame('08:45', $sriRow['break1_end']);
+        $this->assertSame('11:30', $sriRow['break2_start']);
+        $this->assertSame('12:15', $sriRow['break2_end']);
+        $this->assertTrue($sriRow['is_shift_swapped']);
+        $this->assertSame('ARIFAH FAJRIN', $sriRow['swapped_with']);
+
+        $offRow = $entries->firstWhere('nama', 'ANNISA SEKAR DANI');
+        $this->assertNotNull($offRow);
+        $this->assertSame('OFF', $offRow['status_category']);
+        $this->assertSame('L', $offRow['shift_code']);
+
+        // Verifikasi alias layanan MYICON+ (tanpa spasi) vs MY ICON+ (pakai spasi) cocok untuk rekan satu layanan
+        $rijal = User::factory()->create([
+            'name'      => 'RIJAL AMIRUDIN',
+            'email'     => 'rijal.amirudin@ts.internal',
+            'jabatan'   => 'CSO DIGILIVE CHAT - MYICON+ (ICHAT)',
+            'finger_id' => '1269',
+        ]);
+        $rijal->assignRole('Agent');
+
+        $storeReal = new UploadedFile(
+            $realPath,
+            'BREAK SMG 31 DESEMBER 2026.xlsx',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            null,
+            true
+        );
+        $this->actingAs($dc, 'sanctum')
+            ->post('/api/cuti/break-schedules', ['file' => $storeReal])
+            ->assertStatus(201);
+
+        $rijalRes = $this->actingAs($rijal, 'sanctum')
+            ->getJson('/api/cuti/break-schedules/my?date=2026-12-31');
+        $rijalRes->assertStatus(200)
+            ->assertJsonPath('my_entry.nama', 'RIJAL AMIRUDIN')
+            ->assertJsonPath('my_entry.status_category', 'OFF')
+            ->assertJsonPath('team_entries.0.is_me', true);
+
+        $rijalPeers = collect($rijalRes->json('team_entries'));
+        $this->assertGreaterThan(5, $rijalPeers->count());
+        $this->assertNotNull($rijalPeers->firstWhere('nama', 'ANNISA HANIFARISQI RAHMANIA'));
+        $this->assertNull($rijalPeers->firstWhere('nama', 'AJENG DIAN SEPTIYANA'));
+    }
+}

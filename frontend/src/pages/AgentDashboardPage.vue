@@ -35,11 +35,62 @@ const weeklyState = ref({
   activeWeekDates: [],
   myEntryDays: null,
   myEntryDaysByDate: null,
+  myEntryBreakDailyByDate: null,
   myWeekSummary: null,
+});
+const myBreakScheduleData = ref({
+  has_schedule: false,
+  today_date: '',
+  selected_date: '',
+  my_entry: null,
+  my_history: [],
+});
+
+const myBreakHistoryByDate = computed(() => {
+  const map = {};
+  for (const row of (myBreakScheduleData.value?.my_history || [])) {
+    if (row?.schedule_date) {
+      map[row.schedule_date] = row;
+    }
+  }
+  const cur = myBreakScheduleData.value?.my_entry;
+  if (cur?.schedule_date) {
+    map[cur.schedule_date] = cur;
+  }
+  return map;
+});
+
+const activeTodayBreakSummary = computed(() => {
+  const todayKey = myBreakScheduleData.value?.today_date;
+  const fromWeekly = todayKey ? weeklyState.value?.myEntryBreakDailyByDate?.[todayKey] : null;
+  if (fromWeekly) return fromWeekly;
+  if (todayKey && myBreakHistoryByDate.value[todayKey]) return myBreakHistoryByDate.value[todayKey];
+  return myBreakScheduleData.value?.my_entry || null;
 });
 
 function onWeeklyPanelState(state) {
   if (state) weeklyState.value = state;
+}
+
+function getMyBreakDayInfo(dayOrObj) {
+  if (!dayOrObj || typeof dayOrObj !== 'object' || !dayOrObj.date) return null;
+  return weeklyState.value?.myEntryBreakDailyByDate?.[dayOrObj.date]
+    || myBreakHistoryByDate.value[dayOrObj.date]
+    || null;
+}
+
+function formatMyDayTooltip(dayOrObj) {
+  const code = getMyDayCode(dayOrObj);
+  const info = getMyBreakDayInfo(dayOrObj);
+  if (!info) return code ? `${dayOrObj.day_name} ${dayOrObj.day}: ${getCompactShiftText(code)}` : '';
+  const parts = [`${dayOrObj.date} • ${getCompactShiftText(code)}`];
+  if (info.is_shift_swapped) {
+    parts.push(`Tukar Shift${info.swapped_with ? ' dgn ' + info.swapped_with : ''}${info.original_shift_code ? ' (Awal: ' + info.original_shift_code + ')' : ''}`);
+  }
+  if (info.cubicle) parts.push(`Cubicle: ${info.cubicle}`);
+  if (info.break1_start) parts.push(`Break 1: ${info.break1_start}-${info.break1_end || ''}`);
+  if (info.break2_start) parts.push(`Break 2: ${info.break2_start}-${info.break2_end || ''}`);
+  return parts.join(' • ');
 }
 
 function getMyDayCode(dayOrObj) {
@@ -47,6 +98,10 @@ function getMyDayCode(dayOrObj) {
     const byDate = weeklyState.value?.myEntryDaysByDate;
     if (byDate && dayOrObj.date && byDate[dayOrObj.date] !== undefined) {
       return String(byDate[dayOrObj.date] || '').trim().toUpperCase();
+    }
+    const brkInfo = myBreakHistoryByDate.value[dayOrObj.date];
+    if (brkInfo?.shift_code) {
+      return String(brkInfo.shift_code).trim().toUpperCase();
     }
     const days = weeklyState.value?.myEntryDays;
     if (!days) return '';
@@ -72,8 +127,26 @@ function getCompactShiftText(rawCode) {
   }
 }
 
+async function fetchMyBreakOverlay() {
+  try {
+    const { data } = await api.get('/cuti/break-schedules/my');
+    if (data) {
+      myBreakScheduleData.value = {
+        has_schedule: Boolean(data.has_schedule),
+        today_date: data.today_date || '',
+        selected_date: data.selected_date || '',
+        my_entry: data.my_entry || null,
+        my_history: Array.isArray(data.my_history) ? data.my_history : [],
+      };
+    }
+  } catch {
+    // Abaikan jika belum tersedia
+  }
+}
+
 function handleChildRefreshed() {
   weeklyScheduleRef.value?.refresh?.();
+  fetchMyBreakOverlay();
 }
 
 const successMessage = computed(() => {
@@ -115,6 +188,7 @@ onMounted(async () => {
     const [dashRes, histRes] = await Promise.allSettled([
       canReportGangguan.value ? api.get('/agent/dashboard') : Promise.resolve({ data: { total_reports: 0, latest_status: null, latest_reports: [] } }),
       api.get('/cuti/naker-history'),
+      fetchMyBreakOverlay(),
     ]);
     if (dashRes.status === 'fulfilled') {
       dashboard.value = dashRes.value.data;
@@ -354,11 +428,17 @@ onMounted(async () => {
               v-for="d in weeklyState.activeWeekDates"
               :key="'myw-' + d.date"
               class="my-day-card"
-              :class="{ 'is-today': d.is_today, 'is-wknd': d.is_weekend }"
+              :class="{
+                'is-today': d.is_today,
+                'is-wknd': d.is_weekend,
+                'is-swapped': getMyBreakDayInfo(d)?.is_shift_swapped,
+              }"
+              :title="formatMyDayTooltip(d)"
             >
               <div class="mdc-top">
                 <span class="mdc-day">{{ d.day_name }} {{ d.day }}</span>
                 <span v-if="d.is_today" class="mdc-today-tag">HARI INI</span>
+                <span v-else-if="getMyBreakDayInfo(d)?.is_shift_swapped" class="mdc-swap-tag">⇄ TUKAR</span>
               </div>
               <span
                 v-if="getMyDayCode(d)"
@@ -373,6 +453,20 @@ onMounted(async () => {
 
           <div v-else class="ops-week-placeholder">
             Jadwal pribadi periode {{ weeklyState.monthName || 'ini' }} belum tersedia atau nama belum terpetakan di matriks.
+          </div>
+
+          <!-- Strip Ringkas Jadwal Break Aktif -->
+          <div v-if="activeTodayBreakSummary" class="my-break-strip">
+            <div class="mbs-left">
+              <span class="mbs-title">☕ Break {{ activeTodayBreakSummary.schedule_date || activeTodayBreakSummary.date || '' }}</span>
+              <span v-if="activeTodayBreakSummary.cubicle" class="mbs-chip is-cub">Cubicle {{ activeTodayBreakSummary.cubicle }}</span>
+              <span v-if="activeTodayBreakSummary.break1_start" class="mbs-chip">B1: <strong>{{ activeTodayBreakSummary.break1_start }}–{{ activeTodayBreakSummary.break1_end }}</strong></span>
+              <span v-if="activeTodayBreakSummary.break2_start" class="mbs-chip">B2: <strong>{{ activeTodayBreakSummary.break2_start }}–{{ activeTodayBreakSummary.break2_end }}</strong></span>
+              <span v-if="activeTodayBreakSummary.is_shift_swapped" class="mbs-chip is-swap">
+                🔄 Tukar Shift{{ activeTodayBreakSummary.swapped_with ? ` dgn ${activeTodayBreakSummary.swapped_with}` : '' }}
+              </span>
+            </div>
+            <RouterLink to="/jadwal-break" class="mbs-link">Detail Break &rsaquo;</RouterLink>
           </div>
         </div>
       </section>
@@ -1860,6 +1954,83 @@ onMounted(async () => {
   background: #eff6ff;
   border: 2px solid #2563eb;
   box-shadow: 0 2px 8px rgba(37, 99, 235, 0.12);
+}
+
+.my-day-card.is-swapped {
+  border-color: #f59e0b;
+  background: #fffdf5;
+}
+
+.mdc-swap-tag {
+  font-size: 0.54rem;
+  font-weight: 900;
+  color: #92400e;
+  background: #fef3c7;
+  padding: 1px 5px;
+  border-radius: 999px;
+  line-height: 1.3;
+}
+
+.my-break-strip {
+  margin-top: 10px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: #f0fdfa;
+  border: 1px solid #99f6e4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mbs-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mbs-title {
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #0f766e;
+}
+
+.mbs-chip {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: #0f172a;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 2px 7px;
+}
+
+.mbs-chip.is-cub {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1e40af;
+  font-weight: 800;
+}
+
+.mbs-chip.is-swap {
+  background: #fef3c7;
+  border-color: #fcd34d;
+  color: #92400e;
+  font-weight: 800;
+}
+
+.mbs-link {
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #0f766e;
+  text-decoration: none;
+  margin-left: auto;
+}
+
+.mbs-link:hover {
+  text-decoration: underline;
 }
 
 .mdc-top {

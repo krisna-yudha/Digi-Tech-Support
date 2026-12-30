@@ -42,11 +42,15 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  sheetsOnly: {
+    type: Boolean,
+    default: false,
+  },
 });
 
 const emit = defineEmits(['download-file']);
 
-const viewMode = ref(props.initialViewMode || 'summary');
+const viewMode = ref(props.sheetsOnly ? 'sheets' : (props.initialViewMode || 'summary'));
 const activeSheetIdx = ref(0);
 const searchNaker = ref('');
 const filterLayanan = ref('');
@@ -151,6 +155,7 @@ const activeSheetMergeLookup = computed(() => {
 });
 
 const activeSheetIsMainMatrix = computed(() => {
+  if (props.sheetsOnly) return false;
   const sheet = activeSheet.value;
   return Boolean(sheet && sheet.row_count > 60 && sheet.col_count >= 25);
 });
@@ -321,7 +326,7 @@ const hasMatrixMetrics = computed(() => {
       </div>
 
       <div class="lwp-head-actions">
-        <div class="lwp-mode-switch" role="tablist">
+        <div v-if="!sheetsOnly" class="lwp-mode-switch" role="tablist">
           <button
             type="button"
             class="lwp-mode-btn"

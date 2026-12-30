@@ -402,6 +402,9 @@ class CutiFinalScheduleController extends Controller
         $entries = $resolved['entries'];
         $schedule = $resolved['schedule'];
         if ($schedule && $entries->isNotEmpty()) {
+            if ($specificScheduleId === null) {
+                $this->importService->overlayActiveDailyBreaksOntoEntries($entries, $year, $month);
+            }
             $this->importService->overlayActiveCtdOntoEntries($entries, $year, $month);
         }
 
@@ -757,27 +760,40 @@ class CutiFinalScheduleController extends Controller
             }
         }
 
+        $rawBreakOverrides = $e->getAttribute('break_daily_by_date');
+        $breakDailyByDate = [];
+        if (is_array($rawBreakOverrides)) {
+            foreach ($allowedDates as $dInfo) {
+                $dayNum = (int)$dInfo['day'];
+                $dateStr = $dInfo['date'] ?? sprintf('%04d-%02d-%02d', $year, $month, $dayNum);
+                if (isset($rawBreakOverrides[$dateStr])) {
+                    $breakDailyByDate[$dateStr] = $rawBreakOverrides[$dateStr];
+                }
+            }
+        }
+
         return [
-            'no'               => $no,
-            'id'               => $e->id,
-            'user_id'          => $e->user_id,
-            'is_me'            => $isMe,
-            'nama'             => $e->nama,
-            'username_sip'     => $e->username_sip,
-            'finger_id'        => $e->finger_id,
-            'gender'           => $e->gender,
-            'level'            => $e->level,
-            'layanan'          => $e->layanan,
-            'team_leader'      => $e->team_leader,
-            'days'             => $filteredDays,
-            'days_by_date'     => $daysByDate,
-            'shift_summary'    => $e->shift_summary ?? [],
-            'total_hari_kerja' => $e->total_hari_kerja,
-            'total_hari'       => $e->total_hari,
-            'is_resigned'      => (bool)$e->is_resigned,
-            'prev_layanan'     => $e->prev_layanan,
-            'change_status'    => $e->change_status,
-            'change_notes'     => $e->change_notes,
+            'no'                  => $no,
+            'id'                  => $e->id,
+            'user_id'             => $e->user_id,
+            'is_me'               => $isMe,
+            'nama'                => $e->nama,
+            'username_sip'        => $e->username_sip,
+            'finger_id'           => $e->finger_id,
+            'gender'              => $e->gender,
+            'level'               => $e->level,
+            'layanan'             => $e->layanan,
+            'team_leader'         => $e->team_leader,
+            'days'                => $filteredDays,
+            'days_by_date'        => $daysByDate,
+            'break_daily_by_date' => $breakDailyByDate,
+            'shift_summary'       => $e->shift_summary ?? [],
+            'total_hari_kerja'    => $e->total_hari_kerja,
+            'total_hari'          => $e->total_hari,
+            'is_resigned'         => (bool)$e->is_resigned,
+            'prev_layanan'        => $e->prev_layanan,
+            'change_status'       => $e->change_status,
+            'change_notes'        => $e->change_notes,
         ];
     }
 

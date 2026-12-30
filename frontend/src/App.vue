@@ -45,6 +45,7 @@ const APPROVAL_TABS = [
   { tab: 'jadwal_matriks', label: 'Jadwal Matriks & Request' },
   { tab: 'input_ctd', label: 'Validasi & Approval CTD' },
   { tab: 'upload_final', label: 'Jadwal Final' },
+  { tab: 'jadwal_break', label: 'Jadwal Break Harian' },
   { tab: 'upload_labul', label: 'Labul & Preview' },
 ];
 
@@ -176,7 +177,8 @@ const navItems = computed(() => {
   ];
   if (auth.hasRole('TS')) return [
     { key: 'dashboard', to: '/dashboard', label: 'Dashboard Analitik', mobileLabel: 'Dashboard', icon: 'dashboard', sectionLabel: 'DASHBOARD' },
-    { key: 'cuti-off',  to: '/digi-dc', tab: 'input_request', label: 'Cuti & OFF', mobileLabel: 'Cuti', icon: 'calendar', sectionLabel: 'CUTI & JADWAL' },
+    { key: 'jadwal-break', to: '/jadwal-break', label: 'Jadwal Break', mobileLabel: 'Break', icon: 'break', sectionLabel: 'CUTI & JADWAL' },
+    { key: 'cuti-off',  to: '/digi-dc', tab: 'input_request', label: 'Cuti & OFF', mobileLabel: 'Cuti', icon: 'calendar' },
     { key: 'cuti-ctd',  to: { path: '/digi-dc', query: { tab: 'input_ctd' } }, tab: 'input_ctd', label: 'Pengajuan CTD', icon: 'ctd', desktopOnly: true },
     { key: 'gangguan',  to: '/gangguan',  label: 'Gangguan',           mobileLabel: 'Gangguan',  icon: 'gangguan', sectionLabel: 'OPERASIONAL'  },
     { key: 'create',    to: '/gangguan/create', label: 'Input Gangguan', mobileLabel: 'Tambah', icon: 'create', isPrimary: true },
@@ -186,7 +188,8 @@ const navItems = computed(() => {
     const isAgent = auth.hasRole('Agent');
     const items = [
       { key: 'agent-dash', to: '/agent-dashboard', label: isAgent ? 'Dashboard Agent' : 'Dashboard', mobileLabel: 'Dashboard', icon: 'dashboard', sectionLabel: 'DASHBOARD' },
-      { key: 'cuti-off',   to: '/digi-dc', tab: 'input_request', label: 'Cuti & OFF', mobileLabel: 'Cuti', icon: 'calendar', sectionLabel: 'LAYANAN & CUTI' },
+      { key: 'jadwal-break', to: '/jadwal-break', label: 'Jadwal Break', mobileLabel: 'Break', icon: 'break', sectionLabel: 'LAYANAN & CUTI' },
+      { key: 'cuti-off',   to: '/digi-dc', tab: 'input_request', label: 'Cuti & OFF', mobileLabel: 'Cuti', icon: 'calendar' },
       { key: 'cuti-ctd',   to: { path: '/digi-dc', query: { tab: 'input_ctd' } }, tab: 'input_ctd', label: 'Pengajuan CTD', icon: 'ctd', desktopOnly: true },
     ];
     if (isAgent) {
@@ -227,6 +230,7 @@ const pageBreadcrumb = computed(() => {
     return 'Digi DC';
   }
   if (route.path === '/dashboard' || route.path === '/agent-dashboard') return 'Dashboard';
+  if (route.path === '/jadwal-break') return 'Jadwal Break Harian';
   if (route.path === '/gangguan') return 'Data Gangguan';
   if (route.path === '/gangguan/create') return 'Input Gangguan';
   if (route.path === '/profil-ts') return 'Digi TS';
@@ -441,6 +445,9 @@ function handleDigiDcParentClick() {
               <svg v-else-if="item.icon === 'calendar'" class="sb-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line>
               </svg>
+              <svg v-else-if="item.icon === 'break'" class="sb-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 8h1a4 4 0 0 1 0 8h-1"></path><path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"></path><line x1="6" y1="1" x2="6" y2="4"></line><line x1="10" y1="1" x2="10" y2="4"></line><line x1="14" y1="1" x2="14" y2="4"></line>
+              </svg>
               <svg v-else-if="item.icon === 'gangguan' || item.icon === 'template'" class="sb-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line>
               </svg>
@@ -578,6 +585,14 @@ function handleDigiDcParentClick() {
           <line x1="16" y1="2" x2="16" y2="6"></line>
           <line x1="8" y1="2" x2="8" y2="6"></line>
           <line x1="3" y1="10" x2="21" y2="10"></line>
+        </svg>
+
+        <svg v-else-if="item.icon === 'break'" class="nav-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 8h1a4 4 0 0 1 0 8h-1"></path>
+          <path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"></path>
+          <line x1="6" y1="1" x2="6" y2="4"></line>
+          <line x1="10" y1="1" x2="10" y2="4"></line>
+          <line x1="14" y1="1" x2="14" y2="4"></line>
         </svg>
 
         <svg v-else-if="item.icon === 'gangguan'" class="nav-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">

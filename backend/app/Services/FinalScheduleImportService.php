@@ -6,6 +6,8 @@ use App\Models\CutiFinalSchedule;
 use App\Models\CutiFinalScheduleEntry;
 use App\Models\CutiKuota;
 use App\Models\CutiRequest;
+use App\Models\DailyBreakEntry;
+use App\Models\DailyBreakSchedule;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
@@ -1194,6 +1196,117 @@ class FinalScheduleImportService
         }
 
         return $revertedAny;
+    }
+
+    /**
+     * Terapkan jadwal harian (termasuk tukar shift) dari upload Jadwal Break Harian DC terbaru per tanggal
+     * ke entri Jadwal Final Bulanan agar tampilan harian Naker otomatis mengikuti jadwal break terbaru.
+     */
+    public function overlayActiveDailyBreaksOntoEntries(Collection $entries, int $year, int $month): void
+    {
+        if ($entries->isEmpty()) {
+            return;
+        }
+
+        $latestIdsByDate = DailyBreakSchedule::query()
+            ->where('tahun', $year)
+            ->where('bulan', $month)
+            ->orderByDesc('id')
+            ->get(['id', 'schedule_date'])
+            ->unique(fn(DailyBreakSchedule $s) => $s->schedule_date instanceof Carbon
+                ? $s->schedule_date->format('Y-m-d')
+                : (string)$s->schedule_date)
+            ->pluck('id')
+            ->values();
+
+        if ($latestIdsByDate->isEmpty()) {
+            return;
+        }
+
+        $breakEntries = DailyBreakEntry::whereIn('daily_break_schedule_id', $latestIdsByDate)
+            ->where('section', '!=', 'OFF_ROSTER')
+            ->get();
+
+        if ($breakEntries->isEmpty()) {
+            return;
+        }
+
+        foreach ($breakEntries as $be) {
+            $dateStr = $be->schedule_date instanceof Carbon
+                ? $be->schedule_date->format('Y-m-d')
+                : (string)$be->schedule_date;
+            if (!$dateStr) {
+                continue;
+            }
+            $dt = Carbon::parse($dateStr);
+            if ((int)$dt->year !== $year || (int)$dt->month !== $month) {
+                continue;
+            }
+
+            $matched = $this->findMatchingScheduleEntriesForNaker($entries, (string)$be->nama, $be->user_id);
+            if ($matched->isEmpty() && !empty($be->username_sip)) {
+                $sipLower = strtolower(trim((string)$be->username_sip));
+                $matched = $entries->filter(
+                    fn(CutiFinalScheduleEntry $e) => strtolower(trim((string)$e->username_sip)) === $sipLower
+                )->values();
+            }
+            if ($matched->isEmpty() && !empty($be->finger_id)) {
+                $fingerClean = trim((string)$be->finger_id);
+                $matched = $entries->filter(
+                    fn(CutiFinalScheduleEntry $e) => trim((string)$e->finger_id) === $fingerClean
+                )->values();
+            }
+            if ($matched->isEmpty()) {
+                continue;
+            }
+
+            $dayKey = (string)((int)$dt->day);
+            $newCode = strtoupper(trim((string)($be->shift_code ?? '')));
+
+            foreach ($matched as $entry) {
+                $days = is_array($entry->days) ? $entry->days : [];
+                $prevFinalCode = strtoupper(trim((string)($days[$dayKey] ?? ($days[(int)$dayKey] ?? ''))));
+
+                if ($newCode !== '') {
+                    unset($days[(int)$dayKey]);
+                    $days[$dayKey] = $newCode;
+                    $stats = $this->recomputeRowShiftStats($days);
+                    $entry->days = $stats['days'];
+                    $entry->shift_summary = $stats['shift_summary'];
+                    $entry->total_hari_kerja = $stats['total_hari_kerja'];
+                    $entry->total_hari = $stats['total_hari'];
+                }
+
+                $overrides = $entry->getAttribute('break_daily_by_date');
+                if (!is_array($overrides)) {
+                    $overrides = [];
+                }
+
+                $effectiveOrigShift = $be->original_shift_code
+                    ? strtoupper(trim((string)$be->original_shift_code))
+                    : ($prevFinalCode !== '' ? $prevFinalCode : null);
+
+                $changedFromFinal = ($prevFinalCode !== '' && $newCode !== '' && $prevFinalCode !== $newCode);
+                $overrides[$dateStr] = [
+                    'date'                => $dateStr,
+                    'shift_code'          => $newCode !== '' ? $newCode : ($prevFinalCode !== '' ? $prevFinalCode : null),
+                    'original_shift_code' => $effectiveOrigShift,
+                    'is_shift_swapped'    => (bool)$be->is_shift_swapped || $changedFromFinal,
+                    'is_break_swapped'    => (bool)$be->is_break_swapped,
+                    'swapped_with'        => $be->swapped_with,
+                    'cubicle'             => $be->cubicle,
+                    'break1_start'        => $be->break1_start,
+                    'break1_end'          => $be->break1_end,
+                    'break1_duration'     => $be->break1_duration,
+                    'break2_start'        => $be->break2_start,
+                    'break2_end'          => $be->break2_end,
+                    'break2_duration'     => $be->break2_duration,
+                    'status_category'     => $be->status_category,
+                    'keterangan'          => $be->keterangan,
+                ];
+                $entry->setAttribute('break_daily_by_date', $overrides);
+            }
+        }
     }
 
     /**
