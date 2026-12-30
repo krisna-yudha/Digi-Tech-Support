@@ -3,11 +3,13 @@ import { ref, onMounted, onUnmounted, computed, watch } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
 import { useBmkgTime } from '../composables/useBmkgTime';
+import { useAgentBreakTimer } from '../composables/useAgentBreakTimer';
 
 const router = useRouter();
 const route = useRoute();
 const auth = useAuthStore();
 const bmkgTime = useBmkgTime();
+const breakTimer = useAgentBreakTimer();
 
 const isFullscreen = ref(false);
 const currentTheme = ref(localStorage.getItem('clock_theme') || 'light');
@@ -106,6 +108,24 @@ const pcDateString = computed(() => {
 
       <!-- Action Buttons (Kanan Atas) -->
       <div class="clock-top-actions">
+        <button
+          v-if="auth.isAuthenticated && !isClockOnly"
+          type="button"
+          class="btn-icon-top"
+          @click="breakTimer.openModal()"
+          title="Buka Stopwatch AUX (Hitung Mundur)"
+          aria-label="Buka Stopwatch AUX"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="13" r="8"></circle>
+            <path d="M12 9v4l2 2"></path>
+            <path d="M5 3L2 6"></path>
+            <path d="M22 6l-3-3"></path>
+            <line x1="10" y1="2" x2="14" y2="2"></line>
+          </svg>
+          <span v-if="breakTimer.isRunning.value" class="btn-top-text">{{ breakTimer.displayCountdown.value }}</span>
+        </button>
+
         <!-- Toggle Tema (Terang / Gelap) -->
         <button
           type="button"

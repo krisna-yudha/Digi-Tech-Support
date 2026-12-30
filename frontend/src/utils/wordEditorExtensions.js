@@ -280,23 +280,122 @@ export const WordParagraphAttrs = Extension.create({
   },
 });
 
-function findTableAncestor(state) {
-  const { $from } = state.selection;
+function findTableAncestorAt($pos) {
   let tableInfo = null;
   let rowInfo = null;
   let cellInfo = null;
-  for (let d = $from.depth; d > 0; d--) {
-    const node = $from.node(d);
+  for (let d = $pos.depth; d > 0; d--) {
+    const node = $pos.node(d);
     if (!cellInfo && (node.type.name === 'wordTableCell' || node.type.name === 'wordTableHeader')) {
-      cellInfo = { node, depth: d, pos: $from.before(d), index: $from.index(d - 1) };
+      cellInfo = { node, depth: d, pos: $pos.before(d), index: $pos.index(d - 1) };
     } else if (!rowInfo && node.type.name === 'wordTableRow') {
-      rowInfo = { node, depth: d, pos: $from.before(d), index: $from.index(d - 1) };
+      rowInfo = { node, depth: d, pos: $pos.before(d), index: $pos.index(d - 1) };
     } else if (!tableInfo && node.type.name === 'wordTable') {
-      tableInfo = { node, depth: d, pos: $from.before(d) };
+      tableInfo = { node, depth: d, pos: $pos.before(d) };
       break;
     }
   }
   return { tableInfo, rowInfo, cellInfo };
+}
+
+function findTableAncestor(state) {
+  return findTableAncestorAt(state.selection.$from);
+}
+
+function collectTablesInSelection(state) {
+  const { $from, $to, from, to } = state.selection;
+  const byPos = new Map();
+
+  const fromAnc = findTableAncestorAt($from);
+  if (fromAnc.tableInfo) {
+    byPos.set(fromAnc.tableInfo.pos, fromAnc.tableInfo);
+  }
+  const toAnc = findTableAncestorAt($to);
+  if (toAnc.tableInfo) {
+    byPos.set(toAnc.tableInfo.pos, toAnc.tableInfo);
+  }
+  if (from < to) {
+    state.doc.nodesBetween(from, to, (node, pos) => {
+      if (node.type.name === 'wordTable') {
+        byPos.set(pos, { node, pos });
+        return false;
+      }
+      return true;
+    });
+  }
+
+  return Array.from(byPos.values()).sort((a, b) => b.pos - a.pos);
+}
+
+function isTableTextEmpty(tableNode) {
+  return String(tableNode?.textContent || '').replace(/[\s\u00A0]+/g, '') === '';
+}
+
+function doesSelectionCoverAllTableText(selection, tableInfo) {
+  if (!selection || selection.empty || !tableInfo?.node) return false;
+  const tableStart = tableInfo.pos + 1;
+  const innerSize = Math.max(0, tableInfo.node.nodeSize - 2);
+  const relFrom = Math.max(0, Math.min(innerSize, selection.from - tableStart));
+  const relTo = Math.max(0, Math.min(innerSize, selection.to - tableStart));
+  const before = tableInfo.node.textBetween(0, relFrom, '').replace(/[\s\u00A0]+/g, '');
+  const after = tableInfo.node.textBetween(relTo, innerSize, '').replace(/[\s\u00A0]+/g, '');
+  return before === '' && after === '';
+}
+
+function deleteTableNodesWithTransaction(state, tables) {
+  if (!tables || tables.length === 0) return null;
+  const { schema } = state;
+  let tr = state.tr;
+  const sortedDesc = [...tables].sort((a, b) => b.pos - a.pos);
+  const earliestPos = sortedDesc[sortedDesc.length - 1].pos;
+
+  for (const tbl of sortedDesc) {
+    const start = tbl.pos;
+    const end = tbl.pos + tbl.node.nodeSize;
+    if (start === 0 && end === tr.doc.content.size) {
+      tr = tr.replaceWith(start, end, schema.nodes.paragraph.create());
+    } else {
+      tr = tr.delete(start, end);
+    }
+  }
+
+  if (tr.doc.childCount === 0) {
+    tr = tr.replaceWith(0, tr.doc.content.size, schema.nodes.paragraph.create());
+  }
+
+  const targetPos = Math.max(0, Math.min(earliestPos, tr.doc.content.size));
+  const SelectionClass = state.selection.constructor;
+  if (typeof SelectionClass?.near === 'function') {
+    tr = tr.setSelection(SelectionClass.near(tr.doc.resolve(targetPos)));
+  }
+  return tr.scrollIntoView();
+}
+
+function extractTableParagraphNodes(schema, tableNode) {
+  const paragraphs = [];
+  for (let r = 0; r < tableNode.childCount; r++) {
+    const row = tableNode.child(r);
+    const cellTexts = [];
+    for (let c = 0; c < row.childCount; c++) {
+      const cell = row.child(c);
+      const val = String(cell.textContent || '')
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/[\s\u00A0]+$/g, '')
+        .trim();
+      cellTexts.push(val);
+    }
+    while (cellTexts.length > 0 && cellTexts[cellTexts.length - 1] === '') {
+      cellTexts.pop();
+    }
+    const lineText = cellTexts.join('\t').trim();
+    if (lineText !== '') {
+      paragraphs.push(schema.nodes.paragraph.create(null, schema.text(lineText)));
+    }
+  }
+  if (paragraphs.length === 0) {
+    paragraphs.push(schema.nodes.paragraph.create());
+  }
+  return paragraphs;
 }
 
 /**
@@ -438,13 +537,97 @@ export const WordTable = Node.create({
       },
 
       deleteWordTable: () => ({ state, dispatch }) => {
-        const { tableInfo } = findTableAncestor(state);
-        if (!tableInfo) return false;
-        if (dispatch) {
-          dispatch(state.tr.delete(tableInfo.pos, tableInfo.pos + tableInfo.node.nodeSize));
+        const tables = collectTablesInSelection(state);
+        if (!tables.length) return false;
+        const tr = deleteTableNodesWithTransaction(state, tables);
+        if (tr && dispatch) {
+          dispatch(tr);
         }
         return true;
       },
+
+      convertWordTableToText: () => ({ state, dispatch }) => {
+        const tables = collectTablesInSelection(state);
+        if (!tables.length) return false;
+        const { schema } = state;
+        let tr = state.tr;
+        const earliestPos = tables[tables.length - 1].pos;
+        for (const tbl of tables) {
+          const pNodes = extractTableParagraphNodes(schema, tbl.node);
+          tr = tr.replaceWith(tbl.pos, tbl.pos + tbl.node.nodeSize, pNodes);
+        }
+        const safePos = Math.max(0, Math.min(earliestPos + 1, tr.doc.content.size));
+        const SelectionClass = state.selection.constructor;
+        if (typeof SelectionClass?.near === 'function') {
+          tr = tr.setSelection(SelectionClass.near(tr.doc.resolve(safePos)));
+        }
+        if (dispatch) {
+          dispatch(tr.scrollIntoView());
+        }
+        return true;
+      },
+    };
+  },
+
+  addKeyboardShortcuts() {
+    const handleTableEdgeDelete = (direction) => ({ editor }) => {
+      const { state, view } = editor;
+      const { selection } = state;
+      const { $from, empty } = selection;
+
+      if (!empty) {
+        const tables = collectTablesInSelection(state);
+        if (tables.length === 1 && doesSelectionCoverAllTableText(selection, tables[0])) {
+          const tr = deleteTableNodesWithTransaction(state, tables);
+          if (tr) {
+            view.dispatch(tr);
+            return true;
+          }
+        }
+        return false;
+      }
+
+      const anc = findTableAncestorAt($from);
+      if (anc.tableInfo && isTableTextEmpty(anc.tableInfo.node)) {
+        const tr = deleteTableNodesWithTransaction(state, [anc.tableInfo]);
+        if (tr) {
+          view.dispatch(tr);
+          return true;
+        }
+      }
+
+      if (!anc.tableInfo && $from.depth >= 1) {
+        const docIdx = $from.index(0);
+        if (direction === 'backward' && $from.parentOffset === 0 && docIdx > 0) {
+          const prevNode = state.doc.child(docIdx - 1);
+          if (prevNode?.type.name === 'wordTable' && isTableTextEmpty(prevNode)) {
+            const prevPos = $from.before(1) - prevNode.nodeSize;
+            const tr = deleteTableNodesWithTransaction(state, [{ node: prevNode, pos: prevPos }]);
+            if (tr) {
+              view.dispatch(tr);
+              return true;
+            }
+          }
+        }
+        if (direction === 'forward' && $from.parentOffset === $from.parent.content.size && docIdx + 1 < state.doc.childCount) {
+          const nextNode = state.doc.child(docIdx + 1);
+          if (nextNode?.type.name === 'wordTable' && isTableTextEmpty(nextNode)) {
+            const nextPos = $from.after(1);
+            const tr = deleteTableNodesWithTransaction(state, [{ node: nextNode, pos: nextPos }]);
+            if (tr) {
+              view.dispatch(tr);
+              return true;
+            }
+          }
+        }
+      }
+
+      return false;
+    };
+
+    return {
+      Backspace: handleTableEdgeDelete('backward'),
+      Delete: handleTableEdgeDelete('forward'),
     };
   },
 });

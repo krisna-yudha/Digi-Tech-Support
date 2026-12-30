@@ -107,12 +107,21 @@ async function extractWordHeaders(arrayBuffer) {
   }
 }
 
-// Konversi teks polos / Markdown sederhana ke HTML kaya
+function escapeHtmlPlain(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// Konversi teks polos / Markdown sederhana ke HTML kaya dengan aman
 function parsePlainTextWithHeadings(rawText) {
-  const lines = rawText.split(/\r?\n/);
+  const lines = String(rawText ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   const result = [];
   let inUl = false;
   let inOl = false;
+  let lastWasBlank = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -120,38 +129,48 @@ function parsePlainTextWithHeadings(rawText) {
     if (!trimmed) {
       if (inUl) { result.push('</ul>'); inUl = false; }
       if (inOl) { result.push('</ol>'); inOl = false; }
+      if (result.length > 0 && !lastWasBlank) {
+        result.push('<p></p>');
+        lastWasBlank = true;
+      }
       continue;
     }
+
+    lastWasBlank = false;
 
     if (trimmed.startsWith('# ')) {
       if (inUl) { result.push('</ul>'); inUl = false; }
       if (inOl) { result.push('</ol>'); inOl = false; }
-      result.push(`<h1>${trimmed.substring(2)}</h1>`);
+      result.push(`<h1>${escapeHtmlPlain(trimmed.substring(2))}</h1>`);
     } else if (trimmed.startsWith('## ')) {
       if (inUl) { result.push('</ul>'); inUl = false; }
       if (inOl) { result.push('</ol>'); inOl = false; }
-      result.push(`<h2>${trimmed.substring(3)}</h2>`);
+      result.push(`<h2>${escapeHtmlPlain(trimmed.substring(3))}</h2>`);
     } else if (trimmed.startsWith('### ')) {
       if (inUl) { result.push('</ul>'); inUl = false; }
       if (inOl) { result.push('</ol>'); inOl = false; }
-      result.push(`<h3>${trimmed.substring(4)}</h3>`);
+      result.push(`<h3>${escapeHtmlPlain(trimmed.substring(4))}</h3>`);
     } else if (/^[-*]\s+/.test(trimmed)) {
       if (inOl) { result.push('</ol>'); inOl = false; }
       if (!inUl) { result.push('<ul>'); inUl = true; }
-      result.push(`<li>${trimmed.replace(/^[-*]\s+/, '')}</li>`);
+      result.push(`<li>${escapeHtmlPlain(trimmed.replace(/^[-*]\s+/, ''))}</li>`);
     } else if (/^\d+\.\s+/.test(trimmed)) {
       if (inUl) { result.push('</ul>'); inUl = false; }
       if (!inOl) { result.push('<ol>'); inOl = true; }
-      result.push(`<li>${trimmed.replace(/^\d+\.\s+/, '')}</li>`);
+      result.push(`<li>${escapeHtmlPlain(trimmed.replace(/^\d+\.\s+/, ''))}</li>`);
     } else {
       if (inUl) { result.push('</ul>'); inUl = false; }
       if (inOl) { result.push('</ol>'); inOl = false; }
-      result.push(`<p>${trimmed}</p>`);
+      result.push(`<p>${escapeHtmlPlain(trimmed)}</p>`);
     }
   }
 
   if (inUl) result.push('</ul>');
   if (inOl) result.push('</ol>');
+
+  while (result.length > 0 && result[result.length - 1] === '<p></p>') {
+    result.pop();
+  }
 
   return result.join('');
 }
@@ -464,6 +483,11 @@ const isDocumentExcel = computed(() => {
 const isDocumentDocx = computed(() => {
   const fn = form.value.original_filename?.toLowerCase() || '';
   return fn.endsWith('.docx') || fn.endsWith('.doc');
+});
+
+const isDocumentTxt = computed(() => {
+  const fn = form.value.original_filename?.toLowerCase() || '';
+  return fn.endsWith('.txt') || fn.endsWith('.md');
 });
 
 // Fitur & Palet ala Microsoft Word
@@ -794,28 +818,245 @@ function cleanTemplateSpacing(text) {
   return resultLines.join('\n');
 }
 
-// Helper untuk menyalin isi teks murni template ke clipboard dengan spacing bersih
-function extractPlainText(html) {
+function serializeHtmlToPlainText(html, { tightFieldSpacing = false } = {}) {
   if (!html) return '';
 
   const temp = document.createElement('div');
   temp.innerHTML = html;
 
-  // Ganti <br> dengan newline
-  temp.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+  const lines = [];
+  let prevEmpty = false;
 
-  // Beri newline pada elemen blok
-  const blockSelectors = 'p, h1, h2, h3, h4, h5, h6, li, tr, blockquote';
-  temp.querySelectorAll(blockSelectors).forEach(el => {
-    if (!el.textContent.trim()) {
-      el.replaceWith('\n');
-    } else {
-      el.append('\n');
+  const pushLine = (line) => {
+    const cleaned = String(line ?? '').replace(/\u00A0/g, ' ').replace(/[ \t]+$/g, '');
+    if (cleaned === '') {
+      if (!prevEmpty && lines.length > 0) {
+        lines.push('');
+        prevEmpty = true;
+      }
+      return;
     }
-  });
+    lines.push(cleaned);
+    prevEmpty = false;
+  };
 
-  const rawText = temp.textContent || '';
-  return cleanTemplateSpacing(rawText);
+  const collectInline = (node) => {
+    if (!node) return '';
+    if (node.nodeType === 3) {
+      return (node.nodeValue || '').replace(/[\r\n]+/g, ' ');
+    }
+    if (node.nodeType !== 1) return '';
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'br') return '\n';
+    let out = '';
+    node.childNodes.forEach((ch) => {
+      out += collectInline(ch);
+    });
+    return out;
+  };
+
+  const extractListItemText = (li) => {
+    const parts = [];
+    li.childNodes.forEach((ch) => {
+      if (ch.nodeType === 1) {
+        const tag = ch.tagName.toLowerCase();
+        if (['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote'].includes(tag)) {
+          const val = collectInline(ch).trim();
+          if (val) parts.push(val);
+          return;
+        }
+      }
+      const val = collectInline(ch).trim();
+      if (val) parts.push(val);
+    });
+    return parts.join(' ');
+  };
+
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      const t = (node.nodeValue || '').trim();
+      if (t) pushLine(t);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'hr') {
+      pushLine('---');
+      return;
+    }
+
+    if (tag === 'table') {
+      node.querySelectorAll('tr').forEach((tr) => {
+        const cells = [];
+        Array.from(tr.children).forEach((cell) => {
+          const ct = cell.tagName?.toLowerCase();
+          if (ct === 'td' || ct === 'th') {
+            cells.push(collectInline(cell).replace(/\s+/g, ' ').trim());
+          }
+        });
+        while (cells.length > 0 && cells[cells.length - 1] === '') {
+          cells.pop();
+        }
+        if (cells.length > 0) {
+          pushLine(cells.join('\t'));
+        }
+      });
+      return;
+    }
+
+    if (tag === 'ul' || tag === 'ol') {
+      const startAttr = Number(node.getAttribute('start'));
+      let counter = tag === 'ol' && Number.isFinite(startAttr) && startAttr > 0 ? startAttr : 1;
+      Array.from(node.children).forEach((ch) => {
+        if (ch.tagName?.toLowerCase() === 'li') {
+          const prefix = tag === 'ol' ? `${counter++}. ` : '- ';
+          pushLine(`${prefix}${extractListItemText(ch)}`);
+        }
+      });
+      return;
+    }
+
+    if (['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre'].includes(tag)) {
+      if (tag === 'div') {
+        const hasBlockChild = Array.from(node.children).some((ch) =>
+          ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'table', 'blockquote', 'pre', 'hr'].includes(
+            ch.tagName?.toLowerCase() || ''
+          )
+        );
+        if (hasBlockChild) {
+          node.childNodes.forEach(walk);
+          return;
+        }
+      }
+
+      const rawBlock = tag === 'pre'
+        ? (node.textContent || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+        : collectInline(node);
+      const subLines = rawBlock.split('\n');
+      if (subLines.length === 1 && subLines[0].trim() === '') {
+        pushLine('');
+        return;
+      }
+      subLines.forEach(pushLine);
+      return;
+    }
+
+    node.childNodes.forEach(walk);
+  };
+
+  temp.childNodes.forEach(walk);
+
+  while (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+
+  const serialized = lines.join('\n');
+  return tightFieldSpacing ? cleanTemplateSpacing(serialized) : serialized;
+}
+
+// Helper untuk menyalin isi teks murni template ke clipboard dengan spacing bersih
+function extractPlainText(html) {
+  return serializeHtmlToPlainText(html, { tightFieldSpacing: true });
+}
+
+function hasHtmlTableMarkup(html) {
+  return /<(table|thead|tbody|tfoot|tr|td|th)[\s>]/i.test(String(html || ''));
+}
+
+// Ekstrak nilai sel tabel dari HTML clipboard menjadi plain text tanpa elemen <table> (khusus untuk .txt)
+function extractPlainValuesFromTableHtml(html, fallbackPlain = '') {
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(String(html || ''), 'text/html');
+    const outLines = [];
+
+    const collectTableRows = (tableEl) => {
+      tableEl.querySelectorAll('tr').forEach((tr) => {
+        const cells = [];
+        Array.from(tr.children).forEach((cell) => {
+          const ct = cell.tagName?.toLowerCase();
+          if (ct === 'td' || ct === 'th') {
+            const val = (cell.textContent || '').replace(/\u00A0/g, ' ').replace(/[\r\n\s]+/g, ' ').trim();
+            cells.push(val);
+          }
+        });
+        while (cells.length > 0 && cells[cells.length - 1] === '') {
+          cells.pop();
+        }
+        if (cells.length > 0) {
+          outLines.push(cells.join('\t'));
+        }
+      });
+    };
+
+    const walkPasteNode = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const t = (node.nodeValue || '').replace(/[\r\n]+/g, ' ').trim();
+        if (t) outLines.push(t);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const tag = node.tagName.toLowerCase();
+      if (['style', 'meta', 'script', 'link', 'colgroup', 'col'].includes(tag)) return;
+      if (tag === 'table') {
+        collectTableRows(node);
+        return;
+      }
+      if (['p', 'div', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote'].includes(tag)) {
+        if (node.querySelector('table')) {
+          node.childNodes.forEach(walkPasteNode);
+          return;
+        }
+        const t = (node.textContent || '').replace(/\u00A0/g, ' ').replace(/[\r\n]+/g, ' ').trim();
+        if (t) outLines.push(t);
+        return;
+      }
+      node.childNodes.forEach(walkPasteNode);
+    };
+
+    doc.body?.childNodes.forEach(walkPasteNode);
+    const extracted = outLines.join('\n').trim();
+    if (extracted !== '') {
+      return extracted;
+    }
+  } catch (err) {
+    console.warn('Fallback parse table clipboard:', err);
+  }
+  return String(fallbackPlain || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+}
+
+function flattenTablesInHtmlForTxt(html) {
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(String(html || ''), 'text/html');
+    doc.querySelectorAll('table').forEach((tbl) => {
+      const frag = doc.createDocumentFragment();
+      tbl.querySelectorAll('tr').forEach((tr) => {
+        const cells = [];
+        Array.from(tr.children).forEach((cell) => {
+          const ct = cell.tagName?.toLowerCase();
+          if (ct === 'td' || ct === 'th') {
+            cells.push((cell.textContent || '').replace(/\u00A0/g, ' ').replace(/[\r\n\s]+/g, ' ').trim());
+          }
+        });
+        while (cells.length > 0 && cells[cells.length - 1] === '') {
+          cells.pop();
+        }
+        if (cells.length > 0) {
+          const p = doc.createElement('p');
+          p.textContent = cells.join('\t');
+          frag.appendChild(p);
+        }
+      });
+      tbl.replaceWith(frag);
+    });
+    return doc.body?.innerHTML || html;
+  } catch {
+    return html;
+  }
 }
 
 // Inisialisasi Tiptap Editor langsung di halaman dengan ekstensi Microsoft Word lengkap
@@ -838,6 +1079,39 @@ const editor = useEditor({
   editorProps: {
     attributes: {
       class: 'tiptap-editor-body'
+    },
+    transformPastedHTML: (html) => {
+      if (isDocumentTxt.value && hasHtmlTableMarkup(html)) {
+        return flattenTablesInHtmlForTxt(html);
+      }
+      return html;
+    },
+    handlePaste: (view, event) => {
+      if (!isDocumentTxt.value) return false;
+      const clipboardData = event.clipboardData;
+      if (!clipboardData) return false;
+      const html = clipboardData.getData('text/html') || '';
+      const plain = clipboardData.getData('text/plain') || '';
+      if (!hasHtmlTableMarkup(html)) {
+        return false;
+      }
+
+      const valueText = extractPlainValuesFromTableHtml(html, plain);
+      event.preventDefault();
+      if (!valueText) return true;
+
+      const normalizedLines = valueText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+      if (normalizedLines.length === 1) {
+        view.dispatch(view.state.tr.insertText(normalizedLines[0]).scrollIntoView());
+      } else if (editor.value) {
+        editor.value.chain().focus().insertContent(
+          normalizedLines.map((line) => ({
+            type: 'paragraph',
+            content: line ? [{ type: 'text', text: line }] : [],
+          }))
+        ).run();
+      }
+      return true;
     },
     // Pastikan saat agent copy text (Ctrl+C) dari dalam editor, spacing naskah rapat & rapi
     clipboardTextSerializer: (slice) => {
@@ -1035,6 +1309,22 @@ function onQuickJumpSelect(headingId) {
 const autoSaveStatus = ref(''); // '' | 'unsaved' | 'saving' | 'saved' | 'error'
 const lastSavedTime = ref(null);
 let autoSaveTimeout = null;
+let autoSaveTargetTabId = null;
+
+function syncTemplateCatalogRecord(record) {
+  if (!record?.id) return;
+  const idx = templates.value.findIndex(t => t.id === record.id);
+  if (idx !== -1) {
+    templates.value[idx] = {
+      ...templates.value[idx],
+      title: record.title ?? templates.value[idx].title,
+      category: record.category ?? templates.value[idx].category,
+      content: record.content ?? templates.value[idx].content,
+      original_filename: record.original_filename ?? templates.value[idx].original_filename,
+      updated_at: record.updated_at ?? new Date().toISOString(),
+    };
+  }
+}
 
 // Picu penyimpanan otomatis setelah jeda mengetik 1.8 detik
 function triggerAutoSave() {
@@ -1045,6 +1335,17 @@ function triggerAutoSave() {
     currentTab.isDirty = true;
     currentTab.form.title = form.value.title;
     currentTab.title = form.value.title || (currentTab.type === 'draft' ? 'Draft Baru' : 'Template');
+    if (editor.value) {
+      currentTab.form.content = editor.value.getHTML();
+    }
+    if (currentTab.form.id) {
+      syncTemplateCatalogRecord({
+        id: currentTab.form.id,
+        title: currentTab.form.title,
+        category: form.value.category,
+        content: currentTab.form.content,
+      });
+    }
   }
 
   // Jangan auto-save jika judul belum diisi sama sekali
@@ -1052,10 +1353,15 @@ function triggerAutoSave() {
 
   autoSaveStatus.value = 'unsaved';
   if (currentTab) currentTab.autoSaveStatus = 'unsaved';
+  autoSaveTargetTabId = activeTabId.value;
 
   if (autoSaveTimeout) clearTimeout(autoSaveTimeout);
   autoSaveTimeout = setTimeout(() => {
-    handleSave(true); // silent auto-save
+    const scheduledTabId = autoSaveTargetTabId;
+    autoSaveTargetTabId = null;
+    if (scheduledTabId && scheduledTabId === activeTabId.value) {
+      handleSave(true); // silent auto-save
+    }
   }, 1800);
 }
 
@@ -1376,11 +1682,11 @@ async function switchTab(targetId) {
   if (isDraggingTab) return;
   if (activeTabId.value === targetId) return;
 
-  // 1. Sinkronisasi tab lama sebelum ditinggalkan
+  // 1. Sinkronisasi tab lama sebelum ditinggalkan & flush simpan bila ada perubahan
   if (activeTabId.value !== 'catalog') {
     const currentTab = openTabs.value.find(t => t.id === activeTabId.value);
     if (currentTab) {
-      if (currentTab.type !== 'pdf') {
+      if (currentTab.type !== 'pdf' && currentTab.type !== 'xlsx') {
         currentTab.form.content = editor.value ? editor.value.getHTML() : currentTab.form.content;
       }
       currentTab.form.title = form.value.title;
@@ -1390,6 +1696,25 @@ async function switchTab(targetId) {
       currentTab.lastSavedTime = lastSavedTime.value;
       currentTab.activeHeadingId = activeHeadingId.value;
       currentTab.scrollPosition = window.scrollY;
+
+      if (currentTab.form.id) {
+        syncTemplateCatalogRecord({
+          id: currentTab.form.id,
+          title: currentTab.form.title,
+          category: currentTab.form.category,
+          content: currentTab.form.content,
+        });
+      }
+
+      const hasPendingSave = Boolean(autoSaveTimeout) || currentTab.isDirty || currentTab.autoSaveStatus === 'unsaved';
+      if (autoSaveTimeout) {
+        clearTimeout(autoSaveTimeout);
+        autoSaveTimeout = null;
+        autoSaveTargetTabId = null;
+      }
+      if (hasPendingSave && currentTab.type !== 'pdf' && currentTab.type !== 'xlsx' && currentTab.form.title?.trim()) {
+        await handleSave(true);
+      }
     }
   }
 
@@ -1483,9 +1808,17 @@ async function switchTab(targetId) {
     // Non-PDF / Non-Excel (Word / TXT): Isi editor TipTap dan muat navigasi heading
     nextTick(() => {
       if (editor.value) {
-        editor.value.setEditable(true);
-        editor.value.commands.setContent(targetTab.form.content || '<p></p>', false);
-        refreshHeadings();
+        editor.value.setEditable(true, false);
+        const nextHtml = targetTab.form.content || '<p></p>';
+        editor.value.commands.setContent(nextHtml, { emitUpdate: false });
+        nextTick(() => {
+          if (editor.value && activeTabId.value === targetId) {
+            if (editor.value.getHTML() === '<p></p>' && nextHtml && nextHtml !== '<p></p>') {
+              editor.value.commands.setContent(nextHtml, { emitUpdate: false });
+            }
+            refreshHeadings();
+          }
+        });
         if (targetTab.activeHeadingId) {
           activeHeadingId.value = targetTab.activeHeadingId;
         }
@@ -2073,27 +2406,43 @@ async function downloadActiveDocx() {
   }
 }
 
-// Download TXT dari dokumen aktif
-function downloadActiveTxt() {
+// Download TXT dari dokumen aktif (selalu merefleksikan aktivitas editing terkini)
+async function downloadActiveTxt() {
   const title = form.value.title || 'Template';
-  const text = editor.value ? editor.value.getText() : '';
+  const html = editor.value ? editor.value.getHTML() : (form.value.content || '');
+  const text = serializeHtmlToPlainText(html, { preserveBlankLines: true });
+  const baseName = title.replace(/\.txt$/i, '').trim() || 'Template';
+
+  const currentTab = openTabs.value.find(t => t.id === activeTabId.value);
+  if (currentTab && (currentTab.isDirty || autoSaveTimeout) && form.value.title.trim() && !isDocumentPdf.value && !isDocumentExcel.value) {
+    handleSave(true);
+  }
+
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${baseName}.txt`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// Download TXT dari kartu (jika tab sedang terbuka dengan editan terbaru, gunakan konten terbaru)
+function downloadAsTxt(template) {
+  let htmlSource = template.content || '';
+  const openTab = openTabs.value.find(t => t.templateId === template.id || t.form?.id === template.id);
+  if (openTab) {
+    htmlSource = (activeTabId.value === openTab.id && editor.value)
+      ? editor.value.getHTML()
+      : (openTab.form?.content || htmlSource);
+  }
+  const text = serializeHtmlToPlainText(htmlSource, { preserveBlankLines: true });
+  const title = (openTab?.form?.title || template.title || 'template').replace(/\.txt$/i, '').trim() || 'template';
   const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = `${title}.txt`;
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
-// Download TXT dari kartu
-function downloadAsTxt(template) {
-  const text = extractPlainText(template.content);
-  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${template.title || 'template'}.txt`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -3340,6 +3689,7 @@ function formatDate(val) {
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="12" x2="21" y2="12"/></svg>
             </button>
             <button
+              v-if="!isDocumentTxt"
               type="button"
               class="tb-btn tb-btn-labeled"
               :class="{ active: editor.isActive('wordTable') }"
@@ -3407,37 +3757,57 @@ function formatDate(val) {
           </div>
         </div>
 
-        <!-- Baris Kontekstual Tabel (Muncul Saat Kursor Di Dalam Tabel) -->
+        <!-- Baris Kontekstual Tabel (Muncul Saat Kursor Di Dalam / Menyeleksi Tabel) -->
         <div v-if="editor.isActive('wordTable')" class="word-context-table-bar">
-          <span class="wctb-label">Alat Tabel:</span>
-          <button type="button" class="wctb-btn" @click="editor.commands.addWordRowAfter()">+ Baris</button>
-          <button type="button" class="wctb-btn" @click="editor.commands.deleteWordRow()">- Baris</button>
-          <button type="button" class="wctb-btn" @click="editor.commands.addWordColAfter()">+ Kolom</button>
-          <button type="button" class="wctb-btn" @click="editor.commands.deleteWordCol()">- Kolom</button>
-          <div class="word-split-tool" @click.stop>
-            <button type="button" class="wctb-btn" @click="toggleWordMenu('cellbg')">Warna Sel &#9662;</button>
-            <div v-if="activeWordMenu === 'cellbg'" class="word-color-popover">
-              <div class="wcp-head">Warna Latar Sel Tabel</div>
-              <div class="wcp-grid">
-                <button
-                  v-for="c in WORD_SHADING_COLORS"
-                  :key="'cbg-' + c"
-                  type="button"
-                  class="wcp-swatch"
-                  :style="{ backgroundColor: c }"
-                  @click="applyTableCellBg(c)"
-                ></button>
-              </div>
-              <div class="wcp-footer">
-                <label class="wcp-custom-lbl">
-                  <span>Kustom</span>
-                  <input type="color" value="#eff6ff" @input="applyTableCellBg($event.target.value)" />
-                </label>
-                <button type="button" class="wcp-reset-btn" @click="applyTableCellBg(null)">Reset</button>
+          <span class="wctb-label">{{ isDocumentTxt ? 'Tabel pada TXT:' : 'Alat Tabel:' }}</span>
+          <template v-if="!isDocumentTxt">
+            <button type="button" class="wctb-btn" @mousedown.prevent @click="editor.chain().focus().addWordRowAfter().run()">+ Baris</button>
+            <button type="button" class="wctb-btn" @mousedown.prevent @click="editor.chain().focus().deleteWordRow().run()">- Baris</button>
+            <button type="button" class="wctb-btn" @mousedown.prevent @click="editor.chain().focus().addWordColAfter().run()">+ Kolom</button>
+            <button type="button" class="wctb-btn" @mousedown.prevent @click="editor.chain().focus().deleteWordCol().run()">- Kolom</button>
+            <div class="word-split-tool" @click.stop>
+              <button type="button" class="wctb-btn" @mousedown.prevent @click="toggleWordMenu('cellbg')">Warna Sel &#9662;</button>
+              <div v-if="activeWordMenu === 'cellbg'" class="word-color-popover">
+                <div class="wcp-head">Warna Latar Sel Tabel</div>
+                <div class="wcp-grid">
+                  <button
+                    v-for="c in WORD_SHADING_COLORS"
+                    :key="'cbg-' + c"
+                    type="button"
+                    class="wcp-swatch"
+                    :style="{ backgroundColor: c }"
+                    @mousedown.prevent
+                    @click="applyTableCellBg(c)"
+                  ></button>
+                </div>
+                <div class="wcp-footer">
+                  <label class="wcp-custom-lbl">
+                    <span>Kustom</span>
+                    <input type="color" value="#eff6ff" @input="applyTableCellBg($event.target.value)" />
+                  </label>
+                  <button type="button" class="wcp-reset-btn" @mousedown.prevent @click="applyTableCellBg(null)">Reset</button>
+                </div>
               </div>
             </div>
-          </div>
-          <button type="button" class="wctb-btn is-danger" @click="editor.commands.deleteWordTable()">Hapus Tabel</button>
+          </template>
+          <button
+            type="button"
+            class="wctb-btn"
+            @mousedown.prevent
+            @click="editor.chain().focus().convertWordTableToText().run()"
+            title="Ubah isi sel tabel menjadi baris teks biasa (value saja)"
+          >
+            Ubah ke Teks
+          </button>
+          <button
+            type="button"
+            class="wctb-btn is-danger"
+            @mousedown.prevent
+            @click="editor.chain().focus().deleteWordTable().run()"
+            title="Hapus seluruh tabel ini"
+          >
+            Hapus Tabel
+          </button>
         </div>
 
         <!-- Baris Cari & Ganti Teks ala MS Word -->

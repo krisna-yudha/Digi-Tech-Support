@@ -18,6 +18,220 @@ class OperationalTemplateController extends Controller
         return $user !== null && $user->hasAnyRole(['Agent', 'Management', 'Non-CSO']);
     }
 
+    private function getTemplateExtension(OperationalTemplate $template): string
+    {
+        $origExt = strtolower(pathinfo((string)($template->original_filename ?? ''), PATHINFO_EXTENSION));
+        if ($origExt !== '') {
+            return $origExt;
+        }
+        return strtolower(pathinfo((string)($template->file_path ?? ''), PATHINFO_EXTENSION));
+    }
+
+    private function isPlainTextTemplate(OperationalTemplate $template): bool
+    {
+        return in_array($this->getTemplateExtension($template), ['txt', 'md'], true);
+    }
+
+    private function resolvePlainTextDownloadFilename(OperationalTemplate $template): string
+    {
+        $ext = $this->getTemplateExtension($template);
+        if (!in_array($ext, ['txt', 'md'], true)) {
+            $ext = 'txt';
+        }
+        $title = trim((string)($template->title ?? ''));
+        $rawName = $title !== ''
+            ? preg_replace('/\.(txt|md)$/i', '', $title) . '.' . $ext
+            : ($template->original_filename ?: 'template.' . $ext);
+        return str_replace(['"', "\r", "\n", '/', '\\'], '', basename($rawName)) ?: ('template.' . $ext);
+    }
+
+    private function htmlToPlainText(?string $html): string
+    {
+        $raw = (string)($html ?? '');
+        if ($raw === '') {
+            return '';
+        }
+
+        if ($raw === strip_tags($raw)) {
+            return trim(str_replace(["\r\n", "\r"], "\n", $raw));
+        }
+
+        $lines = [];
+        $prevEmpty = false;
+        $pushLine = function (string $line) use (&$lines, &$prevEmpty): void {
+            $cleaned = preg_replace('/[ \t]+$/u', '', str_replace("\u{00A0}", ' ', $line));
+            if ($cleaned === '') {
+                if (!$prevEmpty && !empty($lines)) {
+                    $lines[] = '';
+                    $prevEmpty = true;
+                }
+                return;
+            }
+            $lines[] = $cleaned;
+            $prevEmpty = false;
+        };
+
+        $collectInline = null;
+        $collectInline = function (\DOMNode $node) use (&$collectInline): string {
+            if ($node->nodeType === XML_TEXT_NODE || $node->nodeType === XML_CDATA_SECTION_NODE) {
+                return str_replace(["\r\n", "\r", "\n"], ' ', $node->nodeValue ?? '');
+            }
+            if ($node->nodeType !== XML_ELEMENT_NODE) {
+                return '';
+            }
+            $tag = strtolower($node->nodeName);
+            if ($tag === 'br') {
+                return "\n";
+            }
+            $buf = '';
+            foreach ($node->childNodes as $child) {
+                $buf .= $collectInline($child);
+            }
+            return $buf;
+        };
+
+        $extractListItem = null;
+        $extractListItem = function (\DOMElement $li) use (&$collectInline): string {
+            $parts = [];
+            foreach ($li->childNodes as $child) {
+                if ($child->nodeType === XML_ELEMENT_NODE) {
+                    $tag = strtolower($child->nodeName);
+                    if (in_array($tag, ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote'], true)) {
+                        $txt = trim($collectInline($child));
+                        if ($txt !== '') {
+                            $parts[] = $txt;
+                        }
+                        continue;
+                    }
+                }
+                $txt = trim($collectInline($child));
+                if ($txt !== '') {
+                    $parts[] = $txt;
+                }
+            }
+            return implode(' ', $parts);
+        };
+
+        $walk = null;
+        $walk = function (\DOMNode $node) use (&$walk, &$pushLine, &$collectInline, &$extractListItem): void {
+            if ($node->nodeType !== XML_ELEMENT_NODE) {
+                if ($node->nodeType === XML_TEXT_NODE) {
+                    $t = trim($node->nodeValue ?? '');
+                    if ($t !== '') {
+                        $pushLine($t);
+                    }
+                }
+                return;
+            }
+
+            $tag = strtolower($node->nodeName);
+            if ($tag === 'hr') {
+                $pushLine('---');
+                return;
+            }
+
+            if ($tag === 'table') {
+                /** @var \DOMElement $node */
+                foreach ($node->getElementsByTagName('tr') as $tr) {
+                    $cells = [];
+                    foreach ($tr->childNodes as $cell) {
+                        if ($cell->nodeType === XML_ELEMENT_NODE && in_array(strtolower($cell->nodeName), ['td', 'th'], true)) {
+                            $val = trim(preg_replace('/\s+/u', ' ', $collectInline($cell)));
+                            $cells[] = $val;
+                        }
+                    }
+                    while (!empty($cells) && end($cells) === '') {
+                        array_pop($cells);
+                    }
+                    if (!empty($cells)) {
+                        $pushLine(implode("\t", $cells));
+                    }
+                }
+                return;
+            }
+
+            if ($tag === 'ul' || $tag === 'ol') {
+                /** @var \DOMElement $node */
+                $startAttr = $node->getAttribute('start');
+                $counter = ($tag === 'ol' && $startAttr !== '' && is_numeric($startAttr)) ? (int)$startAttr : 1;
+                foreach ($node->childNodes as $child) {
+                    if ($child->nodeType === XML_ELEMENT_NODE && strtolower($child->nodeName) === 'li') {
+                        /** @var \DOMElement $child */
+                        $prefix = $tag === 'ol' ? ($counter . '. ') : '- ';
+                        $counter++;
+                        $itemText = $extractListItem($child);
+                        $pushLine($prefix . $itemText);
+                    }
+                }
+                return;
+            }
+
+            if (in_array($tag, ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre'], true)) {
+                // Jika div pembungkus mengandung blok lain, telusuri anaknya langsung
+                if ($tag === 'div') {
+                    $hasBlockChild = false;
+                    foreach ($node->childNodes as $child) {
+                        if ($child->nodeType === XML_ELEMENT_NODE && in_array(strtolower($child->nodeName), ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'table', 'blockquote', 'pre', 'hr'], true)) {
+                            $hasBlockChild = true;
+                            break;
+                        }
+                    }
+                    if ($hasBlockChild) {
+                        foreach ($node->childNodes as $child) {
+                            $walk($child);
+                        }
+                        return;
+                    }
+                }
+
+                $rawBlock = $tag === 'pre'
+                    ? str_replace(["\r\n", "\r"], "\n", $node->textContent ?? '')
+                    : $collectInline($node);
+                $subLines = explode("\n", $rawBlock);
+                if (count($subLines) === 1 && trim($subLines[0]) === '') {
+                    $pushLine('');
+                    return;
+                }
+                foreach ($subLines as $sub) {
+                    $pushLine($sub);
+                }
+                return;
+            }
+
+            foreach ($node->childNodes as $child) {
+                $walk($child);
+            }
+        };
+
+        $dom = new \DOMDocument('1.0', 'UTF-8');
+        $prevLibxml = libxml_use_internal_errors(true);
+        $dom->loadHTML('<?xml encoding="utf-8" ?><div>' . $raw . '</div>', LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+        libxml_clear_errors();
+        libxml_use_internal_errors($prevLibxml);
+
+        $root = $dom->documentElement;
+        if ($root) {
+            foreach ($root->childNodes as $child) {
+                $walk($child);
+            }
+        }
+
+        while (!empty($lines) && end($lines) === '') {
+            array_pop($lines);
+        }
+
+        return implode("\n", $lines);
+    }
+
+    private function syncPlainTextStorageFile(OperationalTemplate $template): void
+    {
+        if (!$template->file_path || !$this->isPlainTextTemplate($template)) {
+            return;
+        }
+        $plainText = $this->htmlToPlainText($template->content);
+        Storage::disk('public')->put($template->file_path, $plainText);
+    }
+
     /**
      * Display a listing of operational templates.
      */
@@ -199,6 +413,22 @@ class OperationalTemplateController extends Controller
             ], 403);
         }
 
+        if ($this->isPlainTextTemplate($operationalTemplate)) {
+            $plainText = $this->htmlToPlainText($operationalTemplate->content);
+            if ($operationalTemplate->file_path && Storage::disk('public')->exists($operationalTemplate->file_path)) {
+                Storage::disk('public')->put($operationalTemplate->file_path, $plainText);
+            }
+            $downloadFilename = $this->resolvePlainTextDownloadFilename($operationalTemplate);
+            $ext = $this->getTemplateExtension($operationalTemplate);
+            $mimeType = $ext === 'md' ? 'text/markdown; charset=UTF-8' : 'text/plain; charset=UTF-8';
+            $disposition = $request->boolean('download', false) ? 'attachment' : 'inline';
+
+            return response($plainText, 200, [
+                'Content-Type' => $mimeType,
+                'Content-Disposition' => $disposition . '; filename="' . $downloadFilename . '"',
+            ]);
+        }
+
         if (!$operationalTemplate->file_path || !Storage::disk('public')->exists($operationalTemplate->file_path)) {
             return response()->json([
                 'success' => false,
@@ -275,6 +505,8 @@ class OperationalTemplateController extends Controller
             'original_filename' => $validated['original_filename'] ?? $operationalTemplate->original_filename,
             'is_shared' => false,
         ]);
+
+        $this->syncPlainTextStorageFile($operationalTemplate);
 
         $operationalTemplate->load('user:id,name,email');
 

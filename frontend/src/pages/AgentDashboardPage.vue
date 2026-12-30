@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import api from '../services/api';
 import { useAuthStore } from '../stores/auth';
 import { useBmkgTime } from '../composables/useBmkgTime';
+import { useAgentBreakTimer } from '../composables/useAgentBreakTimer';
 import NakerCutiDashboardSection from '../components/NakerCutiDashboardSection.vue';
 import AgentWeeklySchedulePanel from '../components/AgentWeeklySchedulePanel.vue';
 import NakerHistoryTimeline from '../components/NakerHistoryTimeline.vue';
@@ -13,6 +14,7 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const bmkgTime = useBmkgTime();
+const breakTimer = useAgentBreakTimer();
 
 const weeklyScheduleRef = ref(null);
 const dashboard = ref(null);
@@ -173,7 +175,34 @@ onMounted(async () => {
             <span class="bmkg-pulse-dot"></span>
             <h3 class="ops-title-text">Jam Operasional WIB</h3>
           </div>
-          <span class="ops-live-pill">Live</span>
+          <div class="ops-head-right">
+            <button
+              type="button"
+              class="btn-aux-clock-trigger"
+              :class="{
+                'is-running': breakTimer.isRunning.value,
+                'is-paused': breakTimer.isPaused.value,
+                'is-warning': breakTimer.urgencyStatus.value === 'warning',
+                'is-overtime': breakTimer.urgencyStatus.value === 'overtime',
+              }"
+              @click="breakTimer.openModal()"
+              :title="breakTimer.isRunning.value
+                ? `AUX berjalan: ${breakTimer.breakLabel.value} (${breakTimer.displayCountdown.value}) • Klik untuk pantau`
+                : 'Buka Stopwatch AUX (Hitung Mundur)'"
+              aria-label="Buka Stopwatch AUX Hitung Mundur"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="13" r="8"></circle>
+                <path d="M12 9v4l2 2"></path>
+                <path d="M5 3L2 6"></path>
+                <path d="M22 6l-3-3"></path>
+                <line x1="10" y1="2" x2="14" y2="2"></line>
+              </svg>
+              <span v-if="breakTimer.isRunning.value" class="aux-trig-val">{{ breakTimer.displayCountdown.value }}</span>
+              <span v-else-if="breakTimer.totalAuxSecondsToday.value > 0" class="aux-trig-total">{{ breakTimer.totalAuxMinutesDisplay.value }}</span>
+            </button>
+            <span class="ops-live-pill">Live</span>
+          </div>
         </div>
 
         <div class="ops-clock-body">
@@ -199,6 +228,43 @@ onMounted(async () => {
             <a :href="bmkgTime.bmkgUrl.value" target="_blank" rel="noopener noreferrer" class="ops-web-link">
               jam.bmkg.go.id ↗
             </a>
+          </div>
+
+          <div
+            v-if="breakTimer.isRunning.value || breakTimer.totalAuxSecondsToday.value > 0"
+            class="ops-aux-monitor-strip"
+            :class="'status-' + breakTimer.urgencyStatus.value"
+            @click="breakTimer.openModal()"
+            role="button"
+            tabindex="0"
+            @keydown.enter="breakTimer.openModal()"
+            title="Klik untuk membuka popup monitoring Stopwatch AUX"
+          >
+            <div class="oams-left">
+              <span v-if="breakTimer.isRunning.value" class="oams-dot"></span>
+              <span v-if="breakTimer.isRunning.value" class="oams-label">
+                {{ breakTimer.breakLabel.value }}
+                <strong>{{ breakTimer.displayCountdown.value }}</strong>
+              </span>
+              <span v-else class="oams-label">
+                Total AUX Hari Ini: <strong>{{ breakTimer.totalAuxMinutesDisplay.value }}</strong>
+              </span>
+            </div>
+            <div class="oams-right">
+              <span v-if="breakTimer.isRunning.value && breakTimer.totalAuxSecondsToday.value > 0" class="oams-total-tag">
+                Total: {{ breakTimer.liveTotalAuxMinutesDisplay.value }}
+              </span>
+              <button
+                v-if="breakTimer.isRunning.value"
+                type="button"
+                class="oams-finish-btn"
+                @click.stop="breakTimer.finishBreak()"
+                title="Selesai dan catat durasi AUX ke total harian"
+              >
+                Selesai
+              </button>
+              <span v-else class="oams-open-hint">Detail &rsaquo;</span>
+            </div>
           </div>
 
           <div class="ops-clock-actions">
@@ -1378,6 +1444,172 @@ onMounted(async () => {
   border: 1px solid #a7f3d0;
   padding: 2px 8px;
   border-radius: 999px;
+}
+
+.ops-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-aux-clock-trigger {
+  height: 24px;
+  min-width: 24px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 0.68rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.btn-aux-clock-trigger:hover {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.btn-aux-clock-trigger.is-running {
+  background: #dbeafe;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+  padding: 0 7px;
+}
+
+.btn-aux-clock-trigger.is-paused {
+  background: #fff7ed;
+  border-color: #fdba74;
+  color: #9a3412;
+}
+
+.btn-aux-clock-trigger.is-warning {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+
+.btn-aux-clock-trigger.is-overtime {
+  background: #fee2e2;
+  border-color: #ef4444;
+  color: #b91c1c;
+}
+
+.aux-trig-total {
+  font-size: 0.64rem;
+  color: #475569;
+}
+
+.ops-aux-monitor-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.ops-aux-monitor-strip:hover {
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+.ops-aux-monitor-strip.status-normal {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+
+.ops-aux-monitor-strip.status-warning {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+
+.ops-aux-monitor-strip.status-overtime {
+  background: #fef2f2;
+  border-color: #fecaca;
+}
+
+.oams-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.oams-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #2563eb;
+  flex-shrink: 0;
+}
+
+.ops-aux-monitor-strip.status-warning .oams-dot { background: #d97706; }
+.ops-aux-monitor-strip.status-overtime .oams-dot { background: #dc2626; }
+
+.oams-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #334155;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.oams-label strong {
+  color: #0f172a;
+  font-weight: 800;
+}
+
+.ops-aux-monitor-strip.status-overtime .oams-label strong {
+  color: #b91c1c;
+}
+
+.oams-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.oams-total-tag {
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: #475569;
+}
+
+.oams-finish-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid #059669;
+  background: #10b981;
+  color: #ffffff;
+  font-size: 0.66rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.oams-finish-btn:hover {
+  background: #059669;
+}
+
+.oams-open-hint {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: #2563eb;
 }
 
 .ops-date-chip {

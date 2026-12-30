@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from './stores/auth';
 import { useBmkgTime } from './composables/useBmkgTime';
 import { useAgentBreakTimer } from './composables/useAgentBreakTimer';
+import AuxStopwatchModal from './components/AuxStopwatchModal.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -85,6 +86,14 @@ onMounted(() => {
     auth.fetchMe();
   }
 });
+
+watch(
+  () => auth.user?.id,
+  (userId) => {
+    breakTimer.syncUserScope(userId);
+  },
+  { immediate: true }
+);
 
 // Update title tab browser: tampilkan langsung "Time : (waktu)" seketika
 watch(
@@ -462,6 +471,35 @@ function handleDigiDcParentClick() {
           </div>
 
           <div v-if="auth.isAuthenticated" class="header-actions">
+            <button
+              v-if="showTopbarClock || breakTimer.isRunning.value"
+              type="button"
+              class="btn-topbar-aux"
+              :class="{
+                'is-running': breakTimer.isRunning.value,
+                'is-warning': breakTimer.urgencyStatus.value === 'warning',
+                'is-overtime': breakTimer.urgencyStatus.value === 'overtime',
+              }"
+              @click="breakTimer.openModal()"
+              :title="breakTimer.isRunning.value
+                ? `AUX berjalan: ${breakTimer.breakLabel.value} (${breakTimer.displayCountdown.value}) • Total AUX: ${breakTimer.liveTotalAuxMinutesDisplay.value}`
+                : 'Stopwatch AUX (Hitung Mundur)'"
+              aria-label="Stopwatch AUX"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="13" r="8"></circle>
+                <path d="M12 9v4l2 2"></path>
+                <path d="M5 3L2 6"></path>
+                <path d="M22 6l-3-3"></path>
+                <line x1="10" y1="2" x2="14" y2="2"></line>
+              </svg>
+              <span v-if="breakTimer.isRunning.value" class="topbar-aux-digits">
+                {{ breakTimer.displayCountdown.value }}
+              </span>
+              <span v-else-if="breakTimer.totalAuxSecondsToday.value > 0" class="topbar-aux-total">
+                {{ breakTimer.totalAuxMinutesDisplay.value }}
+              </span>
+            </button>
             <span v-if="showTopbarClock" class="topbar-time-chip" title="Jam Resmi BMKG WIB">
               <span class="clock-dot"></span>
               <span>{{ bmkgTimeShort || '00:00' }} WIB</span>
@@ -556,6 +594,8 @@ function handleDigiDcParentClick() {
         <span class="mobile-nav-label">{{ item.mobileLabel || item.label }}</span>
       </RouterLink>
     </nav>
+
+    <AuxStopwatchModal v-if="auth.isAuthenticated" />
   </div>
 </template>
 
@@ -998,6 +1038,61 @@ function handleDigiDcParentClick() {
   border-radius: 999px;
   padding: 5px 12px;
   white-space: nowrap;
+}
+
+.header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-topbar-aux {
+  height: 28px;
+  min-width: 28px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 0.75rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.btn-topbar-aux:hover {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.btn-topbar-aux.is-running {
+  background: #dbeafe;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.btn-topbar-aux.is-warning {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+
+.btn-topbar-aux.is-overtime {
+  background: #fee2e2;
+  border-color: #ef4444;
+  color: #b91c1c;
+}
+
+.topbar-aux-total {
+  font-size: 0.7rem;
+  color: #475569;
 }
 
 .mobile-only-logout {

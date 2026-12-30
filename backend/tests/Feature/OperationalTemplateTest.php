@@ -253,4 +253,56 @@ class OperationalTemplateTest extends TestCase
         );
         $this->assertSame($rawDocxBytes, file_get_contents($dlResponse->getFile()->getPathname()));
     }
+
+    public function test_txt_template_download_and_storage_sync_reflects_app_edits(): void
+    {
+        \Illuminate\Support\Facades\Storage::fake('public');
+
+        $agent = User::factory()->create();
+        $agent->assignRole('Agent');
+
+        Sanctum::actingAs($agent);
+
+        $initialTxt = "DEAR TIM OUTBOUND,\nMOHON DIBANTU XXXXXXXXXX.";
+        $fakeTxt = \Illuminate\Http\UploadedFile::fake()->createWithContent('TTTopek UPDATE 021226.txt', $initialTxt);
+
+        $upload = $this->post('/api/operational-templates', [
+            'file' => $fakeTxt,
+            'title' => 'TTTopek UPDATE 021226',
+            'category' => 'Umum',
+            'content' => '<p>DEAR TIM OUTBOUND,</p><p>MOHON DIBANTU XXXXXXXXXX.</p>',
+        ]);
+
+        $upload->assertStatus(201);
+        $templateId = $upload->json('data.id');
+        $filePath = $upload->json('data.file_path');
+
+        $editedHtml = '<p>DEAR TIM OUTBOUND,</p>'
+            . '<p>SN SUDAH VALID FHTT123456.</p>'
+            . '<ol><li><p>CEK MODEM</p></li><li><p>KONFIRMASI PELANGGAN</p></li></ol>'
+            . '<p></p>'
+            . '<p>TERIMA KASIH.</p>';
+
+        $update = $this->putJson("/api/operational-templates/{$templateId}", [
+            'title' => 'TTTopek UPDATE 021226 Revisi',
+            'category' => 'Teknis',
+            'content' => $editedHtml,
+            'original_filename' => 'TTTopek UPDATE 021226.txt',
+        ]);
+
+        $update->assertStatus(200)
+            ->assertJsonPath('data.title', 'TTTopek UPDATE 021226 Revisi');
+
+        $expectedTxt = "DEAR TIM OUTBOUND,\nSN SUDAH VALID FHTT123456.\n1. CEK MODEM\n2. KONFIRMASI PELANGGAN\n\nTERIMA KASIH.";
+        $this->assertSame($expectedTxt, \Illuminate\Support\Facades\Storage::disk('public')->get($filePath));
+
+        $dlResponse = $this->get("/api/operational-templates/{$templateId}/file?download=1");
+        $dlResponse->assertStatus(200);
+        $dlResponse->assertHeader('Content-Type', 'text/plain; charset=UTF-8');
+        $this->assertStringContainsString(
+            'attachment; filename="TTTopek UPDATE 021226 Revisi.txt"',
+            (string)$dlResponse->headers->get('Content-Disposition')
+        );
+        $this->assertSame($expectedTxt, $dlResponse->getContent());
+    }
 }

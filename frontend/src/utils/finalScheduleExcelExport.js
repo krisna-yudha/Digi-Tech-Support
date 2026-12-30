@@ -413,6 +413,7 @@ export async function buildFinalScheduleLayananBuffer({
   splitByLayanan = false,
   showLayananColumn = false,
   filenamePrefix = 'Jadwal_Layanan',
+  fileSubjectLabel = '',
 }) {
   if (!matrixData) {
     throw new Error('Data jadwal layanan belum tersedia untuk diexport.');
@@ -474,7 +475,8 @@ export async function buildFinalScheduleLayananBuffer({
   }
 
   const buffer = await workbook.xlsx.writeBuffer();
-  const filename = `${filenamePrefix}_${sanitizeFileSlug(effLayanan)}_${sanitizeFileSlug(periodLabel)}.xlsx`;
+  const slugSubject = sanitizeFileSlug(fileSubjectLabel || effLayanan);
+  const filename = `${filenamePrefix}_${slugSubject}_${sanitizeFileSlug(periodLabel)}.xlsx`;
   return { buffer, filename };
 }
 
@@ -500,5 +502,6 @@ export async function exportTeamLeaderUnderTeamExcel({
     splitByLayanan: true,
     showLayananColumn: true,
     filenamePrefix: 'Jadwal_Under_Team',
+    fileSubjectLabel: tlName,
   });
 }
