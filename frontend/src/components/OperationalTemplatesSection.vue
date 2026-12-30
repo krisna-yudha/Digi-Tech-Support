@@ -265,6 +265,13 @@ const openTabs = ref([
 const activeTabId = ref('catalog');
 const activeView = computed(() => activeTabId.value === 'catalog' ? 'list' : 'document');
 const tabsScrollEl = ref(null);
+const tabDensityClass = computed(() => {
+  const count = openTabs.value.length;
+  if (count >= 14) return 'tabs-density-ultra';
+  if (count >= 9) return 'tabs-density-dense';
+  if (count >= 5) return 'tabs-density-compact';
+  return '';
+});
 let draftCounter = 1;
 
 // ─── Drag & Drop Reordering State untuk Tab (Bisa Digeser Sesuai Kebutuhan) ───
@@ -2555,7 +2562,7 @@ function formatDate(val) {
          Setiap tab (Katalog maupun Dokumen) dapat digeser-geser / ditukar posisinya (drag & drop)
          sesuai kebutuhan kerja agen.
          ══════════════════════════════════════════════════════════════════════════ -->
-    <nav class="browser-tabs-shell" :class="{ 'only-catalog': openTabs.length <= 1 }" aria-label="Tab Dokumen Operasional">
+    <nav class="browser-tabs-shell" :class="[tabDensityClass, { 'only-catalog': openTabs.length <= 1 }]" aria-label="Tab Dokumen Operasional">
       <!-- Tombol Navigasi Geser Tab ke Kiri -->
       <button
         v-if="canScrollLeft"
@@ -4584,6 +4591,8 @@ function formatDate(val) {
 <style scoped>
 .templates-container {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -4593,6 +4602,9 @@ function formatDate(val) {
 /* ─── Browser-Style Multi-Tab Navigation Shell ─────────────────────────────── */
 .browser-tabs-shell {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   background: #f1f5f9;
   border: 1px solid #e2e8f0;
   border-radius: 14px 14px 0 0;
@@ -4610,12 +4622,14 @@ function formatDate(val) {
 .tabs-scroll-wrapper {
   display: flex;
   align-items: flex-end;
-  gap: 6px;
+  gap: 5px;
+  width: 0;
+  min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
   padding-bottom: 0px;
-  flex: 1;
+  flex: 1 1 0%;
 }
 
 .tabs-scroll-wrapper::-webkit-scrollbar {
@@ -4625,9 +4639,9 @@ function formatDate(val) {
 .browser-tab {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   height: 40px;
-  padding: 0 12px 0 14px;
+  padding: 0 10px 0 12px;
   border-radius: 10px 10px 0 0;
   border: 1.5px solid transparent;
   border-bottom: none;
@@ -4638,10 +4652,128 @@ function formatDate(val) {
   cursor: grab;
   white-space: nowrap;
   user-select: none;
-  transition: transform 0.15s ease, background 0.16s ease, border-color 0.16s ease, opacity 0.15s ease;
+  transition: flex-basis 0.18s ease, padding 0.16s ease, height 0.16s ease, transform 0.15s ease, background 0.16s ease, border-color 0.16s ease, opacity 0.15s ease;
   position: relative;
-  max-width: 260px;
-  flex-shrink: 0;
+  flex: 0 1 230px;
+  min-width: 66px;
+  max-width: 240px;
+  overflow: hidden;
+}
+
+.browser-tab.is-catalog-tab {
+  flex: 0 1 215px;
+  min-width: 64px;
+}
+
+.browser-tab.active {
+  flex-shrink: 0.45;
+  min-width: 96px;
+}
+
+.tabs-density-compact .browser-tab {
+  flex: 1 1 0%;
+  min-width: 56px;
+  max-width: 210px;
+  height: 37px;
+  padding: 0 8px 0 9px;
+  gap: 5px;
+  font-size: 0.78rem;
+}
+
+.tabs-density-compact .browser-tab.active {
+  flex: 1.25 1 0%;
+  min-width: 84px;
+}
+
+.tabs-density-compact .tab-drag-grip,
+.tabs-density-compact .browser-tab:not(.active) .tab-type-tag {
+  display: none;
+}
+
+.tabs-density-compact .tab-icon-wrap {
+  width: 19px;
+  height: 19px;
+}
+
+.tabs-density-compact .tab-type-tag {
+  font-size: 0.56rem;
+  padding: 1px 4px;
+}
+
+.tabs-density-dense .browser-tab {
+  flex: 1 1 0%;
+  min-width: 44px;
+  max-width: 175px;
+  height: 35px;
+  padding: 0 6px 0 7px;
+  gap: 4px;
+  font-size: 0.74rem;
+}
+
+.tabs-density-dense .browser-tab.active {
+  flex: 1.5 1 0%;
+  min-width: 88px;
+}
+
+.tabs-density-dense .tab-drag-grip,
+.tabs-density-dense .browser-tab:not(.active) .tab-type-tag {
+  display: none;
+}
+
+.tabs-density-dense .tab-icon-wrap {
+  width: 18px;
+  height: 18px;
+}
+
+.tabs-density-dense .tab-icon-wrap svg {
+  width: 13px;
+  height: 13px;
+}
+
+.tabs-density-dense .tab-type-tag {
+  font-size: 0.55rem;
+  padding: 1px 3px;
+}
+
+.tabs-density-ultra .browser-tab {
+  flex: 1 1 0%;
+  min-width: 34px;
+  max-width: 140px;
+  height: 33px;
+  padding: 0 5px 0 6px;
+  gap: 3px;
+  font-size: 0.7rem;
+}
+
+.tabs-density-ultra .browser-tab.active {
+  flex: 1.8 1 0%;
+  min-width: 78px;
+}
+
+.tabs-density-ultra .tab-drag-grip,
+.tabs-density-ultra .tab-type-tag,
+.tabs-density-ultra .tab-count-pill {
+  display: none;
+}
+
+.tabs-density-ultra .tab-icon-wrap {
+  width: 16px;
+  height: 16px;
+}
+
+.tabs-density-ultra .tab-icon-wrap svg {
+  width: 12px;
+  height: 12px;
+}
+
+.tabs-density-ultra .btn-tab-close {
+  width: 15px;
+  height: 15px;
+}
+
+.tabs-density-ultra .tab-count-pill {
+  font-size: 0.62rem;
+  padding: 0 4px;
 }
 
 .browser-tab:active {
@@ -4727,6 +4859,7 @@ function formatDate(val) {
 .btn-tab-scroll-arrow {
   width: 28px;
   height: 32px;
+  padding: 0;
   margin-bottom: 4px;
   border-radius: 6px;
   border: 1px solid #cbd5e1;
@@ -4738,6 +4871,10 @@ function formatDate(val) {
   cursor: pointer;
   flex-shrink: 0;
   transition: all 0.15s ease;
+}
+
+.btn-tab-scroll-arrow svg {
+  flex-shrink: 0;
 }
 
 .btn-tab-scroll-arrow:hover {
@@ -4810,11 +4947,20 @@ function formatDate(val) {
 }
 
 .tab-label {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 140px;
-  font-size: 0.83rem;
+  font-size: inherit;
+}
+
+.tab-count-pill {
+  flex-shrink: 0;
+}
+
+.tab-type-tag {
+  flex-shrink: 0;
 }
 
 .tab-count-pill {
@@ -5227,15 +5373,20 @@ function formatDate(val) {
   justify-content: center;
   width: 34px;
   height: 34px;
+  padding: 0;
   border-radius: 8px;
   border: 1.5px dashed #94a3b8;
   background: #f8fafc;
   color: #334155;
   cursor: pointer;
   margin-bottom: 3px;
-  margin-left: 4px;
+  margin-left: 2px;
   flex-shrink: 0;
   transition: all 0.15s ease;
+}
+
+.btn-tab-new svg {
+  flex-shrink: 0;
 }
 
 .btn-tab-new:hover {
@@ -8066,10 +8217,30 @@ function formatDate(val) {
   }
 
   .browser-tab {
-    padding: 6px 12px !important;
+    padding: 5px 9px !important;
     height: 34px !important;
     border-radius: 8px !important;
-    font-size: 0.78rem !important;
+    font-size: 0.76rem !important;
+    flex: 0 1 165px !important;
+    min-width: 82px !important;
+    max-width: 175px !important;
+  }
+
+  .tabs-density-compact .browser-tab,
+  .tabs-density-dense .browser-tab,
+  .tabs-density-ultra .browser-tab {
+    flex: 0 1 120px !important;
+    min-width: 66px !important;
+    max-width: 130px !important;
+    padding: 4px 7px !important;
+    font-size: 0.71rem !important;
+  }
+
+  .btn-tab-new {
+    width: 30px !important;
+    height: 30px !important;
+    padding: 0 !important;
+    margin-bottom: 2px !important;
   }
 
   .tab-drag-grip {

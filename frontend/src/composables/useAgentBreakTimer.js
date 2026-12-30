@@ -1,4 +1,5 @@
 import { ref, computed } from 'vue';
+import api from '../services/api';
 
 export const AUX_TEMPLATES = [
   { key: 'makan_1', label: 'Makan Section 1', shortLabel: 'Makan S1', minutes: 45, desc: 'Istirahat makan sesi 1' },
@@ -7,9 +8,26 @@ export const AUX_TEMPLATES = [
   { key: 'etc', label: 'Etc', shortLabel: 'Etc', minutes: 17, desc: 'Keperluan lain-lain' },
 ];
 
-const STORAGE_PREFIX = 'agent_aux_timer_v2';
+const STORAGE_PREFIX = 'agent_aux_multi_v3';
 
-function getWibDateKey(ts = Date.now()) {
+function createDefaultBuckets() {
+  return AUX_TEMPLATES.map((tpl) => ({
+    key: tpl.key,
+    label: tpl.label,
+    shortLabel: tpl.shortLabel,
+    desc: tpl.desc,
+    quotaMinutes: tpl.minutes,
+    enabled: true,
+    isDefault: true,
+    status: 'idle', // 'idle' | 'running' | 'paused'
+    startTimestamp: null,
+    pausedElapsedMs: 0,
+    loggedUsedSeconds: 0,
+    hasChimed: false,
+  }));
+}
+
+export function getWibDateKey(ts = Date.now()) {
   try {
     return new Intl.DateTimeFormat('en-CA', {
       timeZone: 'Asia/Jakarta',
@@ -22,15 +40,16 @@ function getWibDateKey(ts = Date.now()) {
   }
 }
 
-function readCookieUserId() {
-  if (typeof document === 'undefined') return 'guest';
+function readCookieAuth() {
+  if (typeof document === 'undefined') return { hasToken: false, userId: null };
   try {
+    const hasToken = /(?:^|;\s*)auth_token=([^;]+)/.test(document.cookie);
     const match = document.cookie.match(/(?:^|;\s*)auth_user=([^;]+)/);
-    if (!match) return 'guest';
+    if (!match) return { hasToken, userId: null };
     const userObj = JSON.parse(decodeURIComponent(match[1]));
-    return userObj?.id ? `u_${userObj.id}` : 'guest';
+    return { hasToken, userId: userObj?.id || null };
   } catch {
-    return 'guest';
+    return { hasToken: false, userId: null };
   }
 }
 
@@ -38,89 +57,21 @@ function getStorageKey(userScope = activeUserScope.value) {
   return `${STORAGE_PREFIX}_${userScope || 'guest'}`;
 }
 
-// Shared singleton state for agent AUX countdown timer
-const activeUserScope = ref(readCookieUserId());
-const isModalOpen = ref(false);
-const isRunning = ref(false);
-const isPaused = ref(false);
-const mode = ref('countdown'); // 'countdown' | 'stopwatch'
-const breakType = ref('makan_1');
-const breakLabel = ref('Makan Section 1');
-const targetMinutes = ref(45);
-
-// Timestamps and time values (in milliseconds)
-const startTimestamp = ref(null);
-const targetEndTime = ref(null);
-const pausedRemainingMs = ref(0);
-const elapsedMs = ref(0);
-const remainingMs = ref(0);
-
-// Sound alert preference
-const soundEnabled = ref(
-  typeof localStorage !== 'undefined' ? localStorage.getItem('agent_break_sound') !== 'false' : true
-);
-
-// Daily AUX logs & last completed record
-const auxLogs = ref([]);
-const lastBreakRecord = ref(null);
-
-let intervalId = null;
-let hasChimed = false;
-
-// Audio Chime using Web Audio API (No external file needed)
-function playGentleChime() {
-  if (!soundEnabled.value || typeof window === 'undefined') return;
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-
-    const notes = [
-      { freq: 587.33, start: 0, dur: 0.6 },
-      { freq: 880.0, start: 0.15, dur: 0.8 },
-      { freq: 1174.66, start: 0.35, dur: 1.2 },
-    ];
-
-    notes.forEach((note) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(note.freq, ctx.currentTime + note.start);
-
-      gain.gain.setValueAtTime(0, ctx.currentTime + note.start);
-      gain.gain.linearRampToValueAtTime(0.22, ctx.currentTime + note.start + 0.04);
-      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + note.start + note.dur);
-
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-
-      osc.start(ctx.currentTime + note.start);
-      osc.stop(ctx.currentTime + note.start + note.dur + 0.1);
-    });
-  } catch (err) {
-    console.warn('Web Audio not supported or autoplay blocked:', err);
-  }
-}
-
-// Format milliseconds to MM:SS or HH:MM:SS
-function formatTime(ms) {
-  const totalSeconds = Math.max(0, Math.floor(Math.abs(ms) / 1000));
-  const hrs = Math.floor(totalSeconds / 3600);
-  const mins = Math.floor((totalSeconds % 3600) / 60);
-  const secs = totalSeconds % 60;
-
+export function formatTimeClock(totalSec) {
+  const abs = Math.max(0, Math.floor(Math.abs(Number(totalSec) || 0)));
+  const hrs = Math.floor(abs / 3600);
+  const mins = Math.floor((abs % 3600) / 60);
+  const secs = abs % 60;
   const mm = String(mins).padStart(2, '0');
   const ss = String(secs).padStart(2, '0');
-
   if (hrs > 0) {
-    const hh = String(hrs).padStart(2, '0');
-    return `${hh}:${mm}:${ss}`;
+    return `${String(hrs).padStart(2, '0')}:${mm}:${ss}`;
   }
   return `${mm}:${ss}`;
 }
 
 export function formatAuxDurationText(totalSeconds) {
-  const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const sec = Math.max(0, Math.floor(Math.abs(Number(totalSeconds) || 0)));
   const mins = Math.floor(sec / 60);
   const remSec = sec % 60;
   if (mins === 0) {
@@ -132,48 +83,165 @@ export function formatAuxDurationText(totalSeconds) {
   return `${mins} mnt ${remSec} dtk`;
 }
 
-// Tick calculations
-function tick() {
-  if (!isRunning.value) return;
+// Singleton Shared State
+const initialAuth = readCookieAuth();
+const activeUserScope = ref(initialAuth.userId ? `u_${initialAuth.userId}` : 'guest');
+const isModalOpen = ref(false);
+const activeModalTab = ref('timers'); // 'timers' | 'setup' | 'logs'
+const nowTick = ref(Date.now());
+const buckets = ref(createDefaultBuckets());
+const auxLogs = ref([]);
+const availableLogDates = ref([getWibDateKey()]);
+const selectedLogDate = ref(getWibDateKey());
+const historicalLogs = ref([]);
+const syncingServer = ref(false);
+const lastSyncNote = ref('');
+const soundEnabled = ref(
+  typeof localStorage !== 'undefined' ? localStorage.getItem('agent_break_sound') !== 'false' : true
+);
 
+let tickerId = null;
+
+function playGentleChime() {
+  if (!soundEnabled.value || typeof window === 'undefined') return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const notes = [
+      { freq: 587.33, start: 0, dur: 0.55 },
+      { freq: 880.0, start: 0.14, dur: 0.75 },
+      { freq: 1174.66, start: 0.3, dur: 1.1 },
+    ];
+    notes.forEach((n) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(n.freq, ctx.currentTime + n.start);
+      gain.gain.setValueAtTime(0, ctx.currentTime + n.start);
+      gain.gain.linearRampToValueAtTime(0.22, ctx.currentTime + n.start + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + n.start + n.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + n.start);
+      osc.stop(ctx.currentTime + n.start + n.dur + 0.1);
+    });
+  } catch (err) {
+    console.warn('Web Audio tidak didukung / diblokir:', err);
+  }
+}
+
+function normalizeBucketsList(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    return createDefaultBuckets();
+  }
+  const seen = new Set();
+  const normalized = [];
+  rawList.forEach((b) => {
+    if (!b || !b.key || seen.has(b.key)) return;
+    seen.add(b.key);
+    normalized.push({
+      key: String(b.key),
+      label: String(b.label || 'AUX Custom').trim() || 'AUX Custom',
+      shortLabel: String(b.shortLabel || b.label || 'AUX').trim(),
+      desc: String(b.desc || 'Timer AUX'),
+      quotaMinutes: Math.max(1, Math.min(360, Math.round(Number(b.quotaMinutes) || 15))),
+      enabled: b.enabled !== false,
+      isDefault: Boolean(b.isDefault),
+      status: ['idle', 'running', 'paused'].includes(b.status) ? b.status : 'idle',
+      startTimestamp: typeof b.startTimestamp === 'number' ? b.startTimestamp : null,
+      pausedElapsedMs: Math.max(0, Number(b.pausedElapsedMs) || 0),
+      loggedUsedSeconds: Math.max(0, Number(b.loggedUsedSeconds) || 0),
+      hasChimed: Boolean(b.hasChimed),
+    });
+  });
+  return normalized.length ? normalized : createDefaultBuckets();
+}
+
+function computeBucketMetrics(b, now = nowTick.value) {
+  const quotaMin = Math.max(1, Number(b.quotaMinutes) || 1);
+  const quotaSec = quotaMin * 60;
+  let activeMs = 0;
+  if (b.status === 'running' && b.startTimestamp) {
+    activeMs = Math.max(0, (Number(b.pausedElapsedMs) || 0) + (now - b.startTimestamp));
+  } else if (b.status === 'paused') {
+    activeMs = Math.max(0, Number(b.pausedElapsedMs) || 0);
+  }
+  const activeElapsedSeconds = Math.floor(activeMs / 1000);
+  const loggedUsedSeconds = Math.max(0, Number(b.loggedUsedSeconds) || 0);
+  const totalUsedSeconds = loggedUsedSeconds + activeElapsedSeconds;
+  const remainingSeconds = quotaSec - totalUsedSeconds;
+  const isOvertime = remainingSeconds < 0;
+  const isWarning = !isOvertime && b.status !== 'idle' && remainingSeconds <= 120;
+  const countdownFormatted = isOvertime
+    ? `+${formatTimeClock(Math.abs(remainingSeconds))}`
+    : formatTimeClock(remainingSeconds);
+
+  let targetEndClockString = '';
+  if (b.status === 'running' && b.startTimestamp) {
+    const remainingBeforeActiveMs = (quotaSec - loggedUsedSeconds) * 1000 - (Number(b.pausedElapsedMs) || 0);
+    const estEnd = b.startTimestamp + remainingBeforeActiveMs;
+    try {
+      targetEndClockString = new Date(estEnd).toLocaleTimeString('id-ID', {
+        hour: '2-digit',
+        minute: '2-digit',
+        timeZone: 'Asia/Jakarta',
+      });
+    } catch {
+      targetEndClockString = '';
+    }
+  }
+
+  return {
+    ...b,
+    quotaMinutes: quotaMin,
+    quotaSeconds: quotaSec,
+    activeElapsedSeconds,
+    loggedUsedSeconds,
+    totalUsedSeconds,
+    remainingSeconds,
+    isOvertime,
+    isWarning,
+    countdownFormatted,
+    activeElapsedFormatted: formatTimeClock(activeElapsedSeconds),
+    usedText: loggedUsedSeconds + activeElapsedSeconds > 0
+      ? formatAuxDurationText(totalUsedSeconds)
+      : '0 mnt',
+    remainingText: isOvertime
+      ? `Overtime +${formatAuxDurationText(Math.abs(remainingSeconds))}`
+      : formatAuxDurationText(remainingSeconds),
+    progressPercent: Math.min(100, Math.max(0, Math.round((totalUsedSeconds / quotaSec) * 100))),
+    targetEndClockString,
+  };
+}
+
+function checkChimesAndTick() {
   const now = Date.now();
-
-  if (mode.value === 'countdown') {
-    if (isPaused.value) {
-      remainingMs.value = pausedRemainingMs.value;
-      elapsedMs.value = (targetMinutes.value * 60 * 1000) - pausedRemainingMs.value;
-    } else {
-      const diff = targetEndTime.value - now;
-      remainingMs.value = diff;
-      elapsedMs.value = (targetMinutes.value * 60 * 1000) - diff;
-
-      if (diff <= 0 && !hasChimed) {
-        hasChimed = true;
+  nowTick.value = now;
+  let stateChanged = false;
+  buckets.value.forEach((b) => {
+    if (b.status === 'running' && !b.hasChimed) {
+      const m = computeBucketMetrics(b, now);
+      if (m.remainingSeconds <= 0) {
+        b.hasChimed = true;
         playGentleChime();
-        persistState();
+        stateChanged = true;
       }
     }
-  } else {
-    if (isPaused.value) {
-      elapsedMs.value = pausedRemainingMs.value;
-    } else {
-      elapsedMs.value = now - startTimestamp.value;
-    }
-    remainingMs.value = 0;
+  });
+  if (stateChanged) {
+    persistLocalState();
   }
 }
 
-function startTicker() {
-  if (!intervalId) {
-    intervalId = setInterval(tick, 1000);
-  }
-  tick();
-}
-
-function stopTicker() {
-  if (intervalId) {
-    clearInterval(intervalId);
-    intervalId = null;
+function ensureTicker() {
+  const anyRunning = buckets.value.some((b) => b.status === 'running');
+  if (anyRunning && !tickerId) {
+    nowTick.value = Date.now();
+    tickerId = setInterval(checkChimesAndTick, 1000);
+  } else if (!anyRunning && tickerId) {
+    clearInterval(tickerId);
+    tickerId = null;
   }
 }
 
@@ -182,81 +250,155 @@ function pruneTodayLogs(logs) {
   return (Array.isArray(logs) ? logs : []).filter((entry) => entry && entry.dateKey === todayKey);
 }
 
-// Save state to localStorage for persistence
-function persistState() {
+function persistLocalState() {
   if (typeof localStorage === 'undefined') return;
-  const cleanedLogs = pruneTodayLogs(auxLogs.value);
-  auxLogs.value = cleanedLogs;
-
-  const state = {
-    isRunning: isRunning.value,
-    isPaused: isPaused.value,
-    mode: mode.value,
-    breakType: breakType.value,
-    breakLabel: breakLabel.value,
-    targetMinutes: targetMinutes.value,
-    startTimestamp: startTimestamp.value,
-    targetEndTime: targetEndTime.value,
-    pausedRemainingMs: pausedRemainingMs.value,
-    hasChimed,
-    auxLogs: cleanedLogs,
-    lastBreakRecord: lastBreakRecord.value,
+  const todayKey = getWibDateKey();
+  auxLogs.value = pruneTodayLogs(auxLogs.value);
+  const payload = {
+    dateKey: todayKey,
+    buckets: buckets.value,
+    auxLogs: auxLogs.value,
+    soundEnabled: soundEnabled.value,
+    updatedAt: Date.now(),
   };
-  localStorage.setItem(getStorageKey(), JSON.stringify(state));
+  localStorage.setItem(getStorageKey(), JSON.stringify(payload));
 }
 
-// Load state from localStorage on init / user scope switch
-function restoreState() {
-  stopTicker();
-  isRunning.value = false;
-  isPaused.value = false;
-  hasChimed = false;
+function restoreLocalState() {
+  if (tickerId) {
+    clearInterval(tickerId);
+    tickerId = null;
+  }
+  const todayKey = getWibDateKey();
+  buckets.value = createDefaultBuckets();
   auxLogs.value = [];
-  lastBreakRecord.value = null;
-  elapsedMs.value = 0;
-  remainingMs.value = 0;
 
   if (typeof localStorage === 'undefined') return;
   try {
     const raw = localStorage.getItem(getStorageKey());
     if (raw) {
-      const state = JSON.parse(raw);
-      isRunning.value = !!state.isRunning;
-      isPaused.value = !!state.isPaused;
-      mode.value = state.mode || 'countdown';
-      breakType.value = state.breakType || 'makan_1';
-      breakLabel.value = state.breakLabel || 'Makan Section 1';
-      targetMinutes.value = Number(state.targetMinutes) || 45;
-      startTimestamp.value = state.startTimestamp || null;
-      targetEndTime.value = state.targetEndTime || null;
-      pausedRemainingMs.value = state.pausedRemainingMs || 0;
-      hasChimed = !!state.hasChimed;
-      auxLogs.value = pruneTodayLogs(state.auxLogs);
-      lastBreakRecord.value = state.lastBreakRecord && state.lastBreakRecord.dateKey === getWibDateKey()
-        ? state.lastBreakRecord
-        : (auxLogs.value[0] || null);
-
-      if (isRunning.value) {
-        startTicker();
+      const parsed = JSON.parse(raw);
+      const isSameDay = parsed.dateKey === todayKey;
+      if (Array.isArray(parsed.buckets) && parsed.buckets.length) {
+        buckets.value = normalizeBucketsList(parsed.buckets).map((b) => (
+          isSameDay
+            ? b
+            : {
+                ...b,
+                status: 'idle',
+                startTimestamp: null,
+                pausedElapsedMs: 0,
+                loggedUsedSeconds: 0,
+                hasChimed: false,
+              }
+        ));
+      }
+      auxLogs.value = isSameDay ? pruneTodayLogs(parsed.auxLogs) : [];
+      if (selectedLogDate.value === todayKey) {
+        historicalLogs.value = auxLogs.value;
+      }
+      if (typeof parsed.soundEnabled === 'boolean') {
+        soundEnabled.value = parsed.soundEnabled;
       }
     }
   } catch (err) {
-    console.error('Failed to restore AUX timer state:', err);
+    console.warn('Gagal memulihkan state AUX dari localStorage:', err);
+  }
+  ensureTicker();
+}
+
+restoreLocalState();
+
+async function pushStateToServer() {
+  const { hasToken } = readCookieAuth();
+  if (!hasToken) return;
+  try {
+    await api.put('/aux-timer/state', {
+      date_key: getWibDateKey(),
+      buckets: buckets.value,
+      sound_enabled: soundEnabled.value,
+    });
+  } catch {
+    // Tetap berjalan lokal jika jaringan lambat / offline
   }
 }
 
-restoreState();
+async function fetchServerAuxState(targetDate = null) {
+  const { hasToken } = readCookieAuth();
+  if (!hasToken) return;
+  const todayKey = getWibDateKey();
+  const reqDate = targetDate || todayKey;
+  syncingServer.value = true;
+  try {
+    const { data } = await api.get('/aux-timer', { params: { date: reqDate } });
+    if (!data?.success) return;
+
+    if (Array.isArray(data.available_dates)) {
+      availableLogDates.value = data.available_dates;
+    }
+
+    const mappedLogs = (Array.isArray(data.logs) ? data.logs : []).map((log) => ({
+      ...log,
+      durationLabel: formatAuxDurationText(log.actualSeconds),
+      actualDurationFormatted: formatTimeClock(log.actualSeconds),
+    }));
+
+    if (reqDate === todayKey) {
+      const serverHasActiveOrUsage =
+        data.has_saved_state ||
+        mappedLogs.length > 0 ||
+        (Array.isArray(data.buckets) && data.buckets.length > 0);
+      const localHasRunningOrLogs =
+        buckets.value.some((b) => b.status !== 'idle' || (b.loggedUsedSeconds || 0) > 0) ||
+        auxLogs.value.length > 0;
+
+      if (data.has_saved_state || mappedLogs.length > 0 || !localHasRunningOrLogs) {
+        if (serverHasActiveOrUsage) {
+          buckets.value = normalizeBucketsList(data.buckets);
+          auxLogs.value = mappedLogs;
+          if (typeof data.sound_enabled === 'boolean') {
+            soundEnabled.value = data.sound_enabled;
+          }
+          persistLocalState();
+          ensureTicker();
+        }
+      } else {
+        // Sinkronkan state lokal yang baru dimulai sebelum server terisi
+        await pushStateToServer();
+      }
+      if (selectedLogDate.value === todayKey) {
+        historicalLogs.value = auxLogs.value;
+      }
+    } else {
+      historicalLogs.value = mappedLogs;
+    }
+    lastSyncNote.value = 'Tersinkron lintas perangkat (PC & Ponsel)';
+  } catch {
+    if (reqDate === todayKey && selectedLogDate.value === todayKey) {
+      historicalLogs.value = auxLogs.value;
+    }
+  } finally {
+    syncingServer.value = false;
+  }
+}
 
 function syncUserScope(userId) {
-  const nextScope = userId ? `u_${userId}` : readCookieUserId();
+  const nextScope = userId ? `u_${userId}` : 'guest';
   if (nextScope !== activeUserScope.value) {
     activeUserScope.value = nextScope;
-    restoreState();
+    restoreLocalState();
+  }
+  if (userId) {
+    fetchServerAuxState();
   }
 }
 
-function openModal() {
+function openModal(initialTab = null) {
+  if (initialTab && ['timers', 'setup', 'logs'].includes(initialTab)) {
+    activeModalTab.value = initialTab;
+  }
   isModalOpen.value = true;
+  fetchServerAuxState();
 }
 
 function closeModal() {
@@ -264,110 +406,91 @@ function closeModal() {
 }
 
 function toggleModal() {
-  isModalOpen.value = !isModalOpen.value;
-}
-
-/**
- * Start a break / AUX countdown
- */
-function startBreak(minutes = 45, label = 'Makan Section 1', type = 'makan_1') {
-  const parsedMin = Math.max(1, Math.min(240, Math.round(Number(minutes) || 1)));
-  const now = Date.now();
-  mode.value = 'countdown';
-  targetMinutes.value = parsedMin;
-  breakLabel.value = label;
-  breakType.value = type;
-  startTimestamp.value = now;
-  targetEndTime.value = now + (parsedMin * 60 * 1000);
-  isPaused.value = false;
-  isRunning.value = true;
-  hasChimed = false;
-  pausedRemainingMs.value = 0;
-
-  startTicker();
-  persistState();
-}
-
-function startAuxTemplate(templateKey, customMinutes = null) {
-  const preset = AUX_TEMPLATES.find((t) => t.key === templateKey);
-  if (preset) {
-    startBreak(preset.minutes, preset.label, preset.key);
-    return;
-  }
-  const mins = Math.max(1, Math.min(240, Math.round(Number(customMinutes) || 15)));
-  startBreak(mins, `Custom (${mins} Menit)`, 'custom');
-}
-
-/**
- * Start a free count-up stopwatch
- */
-function startStopwatch(label = 'Stopwatch AUX') {
-  const now = Date.now();
-  mode.value = 'stopwatch';
-  targetMinutes.value = 0;
-  breakLabel.value = label;
-  breakType.value = 'stopwatch';
-  startTimestamp.value = now;
-  targetEndTime.value = null;
-  isPaused.value = false;
-  isRunning.value = true;
-  hasChimed = false;
-  pausedRemainingMs.value = 0;
-
-  startTicker();
-  persistState();
-}
-
-/**
- * Pause running timer (preserves overtime delta safely)
- */
-function pauseBreak() {
-  if (!isRunning.value || isPaused.value) return;
-  const now = Date.now();
-  isPaused.value = true;
-  if (mode.value === 'countdown') {
-    pausedRemainingMs.value = targetEndTime.value - now;
+  if (isModalOpen.value) {
+    closeModal();
   } else {
-    pausedRemainingMs.value = now - startTimestamp.value;
+    openModal();
   }
-  tick();
-  persistState();
 }
 
-/**
- * Resume paused timer
- */
-function resumeBreak() {
-  if (!isRunning.value || !isPaused.value) return;
-  const now = Date.now();
-  isPaused.value = false;
-  if (mode.value === 'countdown') {
-    targetEndTime.value = now + pausedRemainingMs.value;
-    pausedRemainingMs.value = 0;
-  } else {
-    startTimestamp.value = now - pausedRemainingMs.value;
-    pausedRemainingMs.value = 0;
+function setModalTab(tabName) {
+  activeModalTab.value = tabName;
+  if (tabName === 'logs') {
+    fetchServerAuxState(selectedLogDate.value || getWibDateKey());
   }
-  tick();
-  persistState();
 }
 
-/**
- * Finish AUX and append to daily log
- */
-function finishBreak() {
-  if (!isRunning.value) return;
+function changeSelectedLogDate(dateKey) {
+  selectedLogDate.value = dateKey || getWibDateKey();
+  if (selectedLogDate.value === getWibDateKey()) {
+    historicalLogs.value = auxLogs.value;
+  }
+  fetchServerAuxState(selectedLogDate.value);
+}
 
+// ─── Multi-Timer Operations Per Bucket ─────────────────────────────────────
+function findBucket(bucketKey) {
+  return buckets.value.find((b) => b.key === bucketKey);
+}
+
+function startBucket(bucketKey) {
+  const b = findBucket(bucketKey);
+  if (!b) return;
   const now = Date.now();
-  const actualDurationMs = mode.value === 'countdown'
-    ? (isPaused.value ? (targetMinutes.value * 60 * 1000) - pausedRemainingMs.value : now - startTimestamp.value)
-    : (isPaused.value ? pausedRemainingMs.value : now - startTimestamp.value);
+  if (b.status === 'idle') {
+    b.pausedElapsedMs = 0;
+  }
+  b.startTimestamp = now;
+  b.status = 'running';
+  b.enabled = true;
+  const m = computeBucketMetrics(b, now);
+  b.hasChimed = m.remainingSeconds <= 0;
 
-  const safeMs = Math.max(0, actualDurationMs);
-  const actualSeconds = Math.max(1, Math.round(safeMs / 1000));
-  const durationMinutes = Number((actualSeconds / 60).toFixed(2));
+  ensureTicker();
+  persistLocalState();
+  pushStateToServer();
+}
 
-  const timeStartStr = new Date(startTimestamp.value || now).toLocaleTimeString('id-ID', {
+function pauseBucket(bucketKey) {
+  const b = findBucket(bucketKey);
+  if (!b || b.status !== 'running') return;
+  const now = Date.now();
+  b.pausedElapsedMs = Math.max(0, (Number(b.pausedElapsedMs) || 0) + (now - (b.startTimestamp || now)));
+  b.startTimestamp = null;
+  b.status = 'paused';
+  ensureTicker();
+  persistLocalState();
+  pushStateToServer();
+}
+
+function resumeBucket(bucketKey) {
+  const b = findBucket(bucketKey);
+  if (!b || b.status !== 'paused') return;
+  b.startTimestamp = Date.now();
+  b.status = 'running';
+  ensureTicker();
+  persistLocalState();
+  pushStateToServer();
+}
+
+async function finishBucket(bucketKey) {
+  const b = findBucket(bucketKey);
+  if (!b || b.status === 'idle') return;
+  const now = Date.now();
+  let sessionMs = Number(b.pausedElapsedMs) || 0;
+  if (b.status === 'running' && b.startTimestamp) {
+    sessionMs += Math.max(0, now - b.startTimestamp);
+  }
+  const actualSeconds = Math.max(1, Math.round(sessionMs / 1000));
+  const newLoggedUsed = (Number(b.loggedUsedSeconds) || 0) + actualSeconds;
+  const quotaSec = Math.max(1, Number(b.quotaMinutes) || 1) * 60;
+  const remainingSecAfter = quotaSec - newLoggedUsed;
+
+  const estStartTs = b.status === 'running' && b.startTimestamp
+    ? now - sessionMs
+    : now - actualSeconds * 1000;
+
+  const timeStartStr = new Date(estStartTs).toLocaleTimeString('id-ID', {
     hour: '2-digit',
     minute: '2-digit',
     timeZone: 'Asia/Jakarta',
@@ -378,61 +501,212 @@ function finishBreak() {
     timeZone: 'Asia/Jakarta',
   });
 
+  const todayKey = getWibDateKey(now);
+  const clientLogId = `${now}_${b.key}_${Math.random().toString(36).slice(2, 6)}`;
   const record = {
-    id: `${now}_${Math.random().toString(36).slice(2, 7)}`,
-    label: breakLabel.value,
-    type: breakType.value,
-    targetMinutes: targetMinutes.value,
+    id: clientLogId,
+    dateKey: todayKey,
+    bucketKey: b.key,
+    type: b.key,
+    label: b.label,
+    targetMinutes: b.quotaMinutes,
     actualSeconds,
-    durationMinutes,
+    remainingSeconds: remainingSecAfter,
     durationLabel: formatAuxDurationText(actualSeconds),
-    actualDurationFormatted: formatTime(safeMs),
+    actualDurationFormatted: formatTimeClock(actualSeconds),
     startTime: timeStartStr,
     endTime: timeEndStr,
-    dateKey: getWibDateKey(now),
-    date: new Date(now).toLocaleDateString('id-ID', {
-      day: 'numeric',
-      month: 'short',
-      timeZone: 'Asia/Jakarta',
-    }),
-    wasOvertime: mode.value === 'countdown' && safeMs > (targetMinutes.value * 60 * 1000),
+    wasOvertime: remainingSecAfter < 0,
   };
 
-  lastBreakRecord.value = record;
+  b.loggedUsedSeconds = newLoggedUsed;
+  b.status = 'idle';
+  b.startTimestamp = null;
+  b.pausedElapsedMs = 0;
+  b.hasChimed = remainingSecAfter <= 0;
+
   auxLogs.value = [record, ...pruneTodayLogs(auxLogs.value)];
+  if (selectedLogDate.value === todayKey) {
+    historicalLogs.value = auxLogs.value;
+  }
 
-  isRunning.value = false;
-  isPaused.value = false;
-  hasChimed = false;
-  elapsedMs.value = 0;
-  remainingMs.value = 0;
-  stopTicker();
-  persistState();
+  ensureTicker();
+  persistLocalState();
+
+  const { hasToken } = readCookieAuth();
+  if (hasToken) {
+    try {
+      await api.post('/aux-timer/logs', {
+        client_log_id: clientLogId,
+        date_key: todayKey,
+        bucket_key: b.key,
+        label: b.label,
+        quota_minutes: b.quotaMinutes,
+        used_seconds: actualSeconds,
+        remaining_seconds: remainingSecAfter,
+        was_overtime: record.wasOvertime,
+        started_at_wib: timeStartStr,
+        ended_at_wib: timeEndStr,
+        buckets: buckets.value,
+      });
+      if (!availableLogDates.value.includes(todayKey)) {
+        availableLogDates.value = [todayKey, ...availableLogDates.value];
+      }
+    } catch {
+      // tetap tersimpan lokal
+    }
+  }
 }
 
-/**
- * Cancel current timer without recording
- */
-function cancelBreak() {
-  isRunning.value = false;
-  isPaused.value = false;
-  hasChimed = false;
-  elapsedMs.value = 0;
-  remainingMs.value = 0;
-  stopTicker();
-  persistState();
+function cancelBucket(bucketKey) {
+  const b = findBucket(bucketKey);
+  if (!b) return;
+  b.status = 'idle';
+  b.startTimestamp = null;
+  b.pausedElapsedMs = 0;
+  ensureTicker();
+  persistLocalState();
+  pushStateToServer();
 }
 
-function removeAuxLog(logId) {
-  auxLogs.value = pruneTodayLogs(auxLogs.value).filter((entry) => entry.id !== logId);
-  lastBreakRecord.value = auxLogs.value[0] || null;
-  persistState();
+function resetBucketQuota(bucketKey) {
+  const b = findBucket(bucketKey);
+  if (!b) return;
+  b.status = 'idle';
+  b.startTimestamp = null;
+  b.pausedElapsedMs = 0;
+  b.loggedUsedSeconds = 0;
+  b.hasChimed = false;
+  ensureTicker();
+  persistLocalState();
+  pushStateToServer();
 }
 
-function clearTodayAuxLogs() {
+// ─── Setup Configuration Methods ───────────────────────────────────────────
+function toggleBucketEnabled(bucketKey) {
+  const b = findBucket(bucketKey);
+  if (!b) return;
+  if (b.enabled && b.status !== 'idle') {
+    pauseBucket(bucketKey);
+  }
+  b.enabled = !b.enabled;
+  ensureTicker();
+  persistLocalState();
+  pushStateToServer();
+}
+
+function updateBucketQuota(bucketKey, minutes) {
+  const b = findBucket(bucketKey);
+  if (!b) return;
+  const parsed = Math.max(1, Math.min(360, Math.round(Number(minutes) || 1)));
+  b.quotaMinutes = parsed;
+  const m = computeBucketMetrics(b);
+  b.hasChimed = m.remainingSeconds <= 0;
+  persistLocalState();
+  pushStateToServer();
+}
+
+function addCustomBucket(label, minutes = 15) {
+  const cleanLabel = String(label || '').trim().slice(0, 60);
+  if (!cleanLabel) return null;
+  const parsedMin = Math.max(1, Math.min(360, Math.round(Number(minutes) || 15)));
+  const slug = cleanLabel.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 24) || 'custom';
+  const key = `${slug}_${Date.now().toString(36).slice(-4)}`;
+  const newBucket = {
+    key,
+    label: cleanLabel,
+    shortLabel: cleanLabel.length > 14 ? `${cleanLabel.slice(0, 12)}..` : cleanLabel,
+    desc: `Timer AUX custom (${parsedMin} mnt)`,
+    quotaMinutes: parsedMin,
+    enabled: true,
+    isDefault: false,
+    status: 'idle',
+    startTimestamp: null,
+    pausedElapsedMs: 0,
+    loggedUsedSeconds: 0,
+    hasChimed: false,
+  };
+  buckets.value = [...buckets.value, newBucket];
+  persistLocalState();
+  pushStateToServer();
+  return newBucket;
+}
+
+function removeCustomBucket(bucketKey) {
+  const target = findBucket(bucketKey);
+  if (!target || target.isDefault) return;
+  buckets.value = buckets.value.filter((b) => b.key !== bucketKey);
+  ensureTicker();
+  persistLocalState();
+  pushStateToServer();
+}
+
+function restoreDefaultSetup() {
+  const usageMap = new Map(buckets.value.map((b) => [b.key, b]));
+  buckets.value = createDefaultBuckets().map((def) => {
+    const prev = usageMap.get(def.key);
+    return prev
+      ? { ...def, loggedUsedSeconds: prev.loggedUsedSeconds || 0, status: prev.status, startTimestamp: prev.startTimestamp, pausedElapsedMs: prev.pausedElapsedMs }
+      : def;
+  });
+  ensureTicker();
+  persistLocalState();
+  pushStateToServer();
+}
+
+async function removeAuxLog(logId) {
+  const todayKey = getWibDateKey();
+  const target = auxLogs.value.find((e) => e.id === logId);
+  if (target) {
+    const b = findBucket(target.bucketKey || target.type);
+    if (b) {
+      b.loggedUsedSeconds = Math.max(0, (Number(b.loggedUsedSeconds) || 0) - (Number(target.actualSeconds) || 0));
+      b.hasChimed = computeBucketMetrics(b).remainingSeconds <= 0;
+    }
+    auxLogs.value = auxLogs.value.filter((e) => e.id !== logId);
+  }
+  if (selectedLogDate.value === todayKey) {
+    historicalLogs.value = auxLogs.value;
+  } else {
+    historicalLogs.value = historicalLogs.value.filter((e) => e.id !== logId);
+  }
+  persistLocalState();
+
+  const { hasToken } = readCookieAuth();
+  if (hasToken) {
+    try {
+      await api.delete(`/aux-timer/logs/${encodeURIComponent(logId)}`);
+      await pushStateToServer();
+    } catch {
+      // tetap konsisten lokal
+    }
+  }
+}
+
+async function clearTodayAuxLogs() {
+  const todayKey = getWibDateKey();
   auxLogs.value = [];
-  lastBreakRecord.value = null;
-  persistState();
+  buckets.value.forEach((b) => {
+    b.loggedUsedSeconds = 0;
+    b.status = 'idle';
+    b.startTimestamp = null;
+    b.pausedElapsedMs = 0;
+    b.hasChimed = false;
+  });
+  if (selectedLogDate.value === todayKey) {
+    historicalLogs.value = [];
+  }
+  ensureTicker();
+  persistLocalState();
+
+  const { hasToken } = readCookieAuth();
+  if (hasToken) {
+    try {
+      await api.post('/aux-timer/logs/clear', { date_key: todayKey });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function toggleSound() {
@@ -440,184 +714,150 @@ function toggleSound() {
   if (typeof localStorage !== 'undefined') {
     localStorage.setItem('agent_break_sound', String(soundEnabled.value));
   }
+  pushStateToServer();
 }
 
-// Computed displays
-const formattedRemaining = computed(() => {
-  if (mode.value === 'stopwatch') {
-    return formatTime(elapsedMs.value);
+// ─── Backward-Compatible Helpers + Global Computeds ────────────────────────
+const bucketViews = computed(() => {
+  const tick = nowTick.value;
+  return buckets.value.map((b) => computeBucketMetrics(b, tick));
+});
+
+const enabledBucketViews = computed(() => bucketViews.value.filter((b) => b.enabled));
+const activeTimers = computed(() => bucketViews.value.filter((b) => b.status === 'running' || b.status === 'paused'));
+const runningTimers = computed(() => bucketViews.value.filter((b) => b.status === 'running'));
+const pausedTimers = computed(() => bucketViews.value.filter((b) => b.status === 'paused'));
+
+const primaryActiveTimer = computed(() => {
+  const running = runningTimers.value;
+  if (running.length > 0) {
+    return [...running].sort((a, b) => a.remainingSeconds - b.remainingSeconds)[0];
   }
-  return formatTime(remainingMs.value);
+  return pausedTimers.value[0] || null;
 });
 
-const isOvertime = computed(() => {
-  return mode.value === 'countdown' && isRunning.value && remainingMs.value < 0;
-});
-
-const overtimeFormatted = computed(() => {
-  if (!isOvertime.value) return '';
-  return '+' + formatTime(Math.abs(remainingMs.value));
-});
-
-const displayCountdown = computed(() => {
-  if (isOvertime.value) return overtimeFormatted.value;
-  return formattedRemaining.value;
-});
-
-const formattedElapsed = computed(() => {
-  return formatTime(elapsedMs.value);
-});
-
-const targetEndClockString = computed(() => {
-  if (!isRunning.value || mode.value !== 'countdown' || !targetEndTime.value) return '';
-  const refTs = isPaused.value ? Date.now() + pausedRemainingMs.value : targetEndTime.value;
-  return new Date(refTs).toLocaleTimeString('id-ID', {
-    hour: '2-digit',
-    minute: '2-digit',
-    timeZone: 'Asia/Jakarta',
-  });
-});
-
-// Progress percentage (0 to 100)
-const progressPercent = computed(() => {
-  if (mode.value === 'stopwatch') return 100;
-  if (!targetMinutes.value) return 0;
-  const totalMs = targetMinutes.value * 60 * 1000;
-  if (totalMs <= 0) return 0;
-  const p = (elapsedMs.value / totalMs) * 100;
-  return Math.min(100, Math.max(0, Math.round(p)));
-});
-
-// Urgency badge: 'idle' | 'normal' | 'warning' (< 2 mins) | 'overtime' | 'stopwatch'
+const isRunning = computed(() => activeTimers.value.length > 0);
+const isPaused = computed(() => runningTimers.value.length === 0 && pausedTimers.value.length > 0);
+const breakLabel = computed(() => primaryActiveTimer.value?.label || 'AUX');
+const displayCountdown = computed(() => primaryActiveTimer.value?.countdownFormatted || '00:00');
 const urgencyStatus = computed(() => {
-  if (!isRunning.value) return 'idle';
-  if (mode.value === 'stopwatch') return 'stopwatch';
-  if (isOvertime.value) return 'overtime';
-  if (remainingMs.value <= 2 * 60 * 1000) return 'warning';
+  if (!primaryActiveTimer.value) return 'idle';
+  if (primaryActiveTimer.value.isOvertime) return 'overtime';
+  if (primaryActiveTimer.value.isWarning) return 'warning';
+  if (primaryActiveTimer.value.status === 'paused') return 'paused';
   return 'normal';
 });
 
+const totalSetupQuotaMinutes = computed(() =>
+  enabledBucketViews.value.reduce((sum, b) => sum + b.quotaMinutes, 0)
+);
+const totalSetupQuotaSeconds = computed(() => totalSetupQuotaMinutes.value * 60);
+const totalSetupUsedSeconds = computed(() =>
+  enabledBucketViews.value.reduce((sum, b) => sum + b.totalUsedSeconds, 0)
+);
+const totalSetupRemainingSeconds = computed(() =>
+  totalSetupQuotaSeconds.value - totalSetupUsedSeconds.value
+);
+
+const totalSetupUsedDisplay = computed(() =>
+  totalSetupUsedSeconds.value > 0 ? formatAuxDurationText(totalSetupUsedSeconds.value) : '0 mnt'
+);
+const totalSetupRemainingDisplay = computed(() => {
+  const rem = totalSetupRemainingSeconds.value;
+  if (rem < 0) return `Overtime +${formatAuxDurationText(Math.abs(rem))}`;
+  return formatAuxDurationText(rem);
+});
+
 const todayAuxLogs = computed(() => pruneTodayLogs(auxLogs.value));
+const totalAuxSecondsToday = computed(() =>
+  todayAuxLogs.value.reduce((sum, entry) => sum + (Number(entry.actualSeconds) || 0), 0)
+);
+const totalAuxMinutesDisplay = computed(() =>
+  totalSetupUsedSeconds.value > 0
+    ? formatAuxDurationText(totalSetupUsedSeconds.value)
+    : '0 mnt'
+);
+const liveTotalAuxMinutesDisplay = computed(() =>
+  formatAuxDurationText(totalSetupUsedSeconds.value)
+);
 
-const totalAuxSecondsToday = computed(() => {
-  return todayAuxLogs.value.reduce((sum, entry) => sum + (Number(entry.actualSeconds) || 0), 0);
-});
-
-const liveSessionSeconds = computed(() => {
-  if (!isRunning.value) return 0;
-  return Math.max(0, Math.floor(Math.max(0, elapsedMs.value) / 1000));
-});
-
-const liveTotalAuxSecondsToday = computed(() => {
-  return totalAuxSecondsToday.value + liveSessionSeconds.value;
-});
-
-const totalAuxMinutesWhole = computed(() => Math.floor(totalAuxSecondsToday.value / 60));
-const totalAuxMinutesDisplay = computed(() => formatAuxDurationText(totalAuxSecondsToday.value));
-const liveTotalAuxMinutesDisplay = computed(() => formatAuxDurationText(liveTotalAuxSecondsToday.value));
-
-const auxBreakdownByTemplate = computed(() => {
-  const map = new Map();
-  AUX_TEMPLATES.forEach((tpl) => {
-    map.set(tpl.key, {
-      key: tpl.key,
-      label: tpl.label,
-      shortLabel: tpl.shortLabel,
-      count: 0,
-      seconds: 0,
-    });
-  });
-
-  todayAuxLogs.value.forEach((entry) => {
-    const k = map.has(entry.type) ? entry.type : 'other';
-    if (!map.has(k)) {
-      map.set(k, {
-        key: k,
-        label: entry.label || 'Custom',
-        shortLabel: 'Custom',
-        count: 0,
-        seconds: 0,
-      });
-    }
-    const bucket = map.get(k);
-    bucket.count += 1;
-    bucket.seconds += Number(entry.actualSeconds) || 0;
-  });
-
-  return Array.from(map.values()).map((b) => ({
-    ...b,
-    minutesWhole: Math.floor(b.seconds / 60),
-    durationText: b.seconds > 0 ? formatAuxDurationText(b.seconds) : '0 mnt',
-  }));
-});
-
-// Short string suitable for browser tab title
 const titleSnippet = computed(() => {
-  if (!isRunning.value) return '';
-  if (mode.value === 'stopwatch') {
-    return `${formattedElapsed.value} AUX`;
-  }
-  if (isOvertime.value) {
-    return `${overtimeFormatted.value} Overtime AUX`;
-  }
-  return `${formattedRemaining.value} Sisa AUX`;
+  const p = primaryActiveTimer.value;
+  if (!p) return '';
+  if (p.isOvertime) return `${p.countdownFormatted} Overtime AUX`;
+  const multiTag = runningTimers.value.length > 1 ? ` (${runningTimers.value.length} AUX)` : ' Sisa AUX';
+  return `${p.countdownFormatted}${multiTag}`;
 });
+
+// Compat aliases for existing single-timer actions
+function finishBreak() {
+  if (primaryActiveTimer.value) {
+    return finishBucket(primaryActiveTimer.value.key);
+  }
+}
 
 export function useAgentBreakTimer() {
   return {
-    // Constants
     AUX_TEMPLATES,
-
-    // Modal state
+    getWibDateKey,
     isModalOpen,
+    activeModalTab,
     openModal,
     closeModal,
     toggleModal,
+    setModalTab,
 
-    // State
+    buckets: bucketViews,
+    enabledBuckets: enabledBucketViews,
+    activeTimers,
+    runningTimers,
+    pausedTimers,
+    primaryActiveTimer,
+
     isRunning,
     isPaused,
-    mode,
-    breakType,
     breakLabel,
-    targetMinutes,
-    remainingMs,
-    elapsedMs,
-    soundEnabled,
-    auxLogs: todayAuxLogs,
-    lastBreakRecord,
-
-    // Computeds
-    formattedRemaining,
-    formattedElapsed,
     displayCountdown,
-    targetEndClockString,
-    isOvertime,
-    overtimeFormatted,
-    progressPercent,
     urgencyStatus,
     titleSnippet,
+
+    soundEnabled,
+    syncingServer,
+    lastSyncNote,
+    auxLogs: todayAuxLogs,
+    availableLogDates,
+    selectedLogDate,
+    historicalLogs,
+
+    totalSetupQuotaMinutes,
+    totalSetupQuotaSeconds,
+    totalSetupUsedSeconds,
+    totalSetupRemainingSeconds,
+    totalSetupUsedDisplay,
+    totalSetupRemainingDisplay,
     totalAuxSecondsToday,
-    liveTotalAuxSecondsToday,
-    totalAuxMinutesWhole,
     totalAuxMinutesDisplay,
     liveTotalAuxMinutesDisplay,
-    auxBreakdownByTemplate,
 
-    // Methods
     syncUserScope,
-    startBreak,
-    startAuxTemplate,
-    startStopwatch,
-    pauseBreak,
-    resumeBreak,
+    fetchServerAuxState,
+    changeSelectedLogDate,
+    startBucket,
+    pauseBucket,
+    resumeBucket,
+    finishBucket,
     finishBreak,
-    cancelBreak,
+    cancelBucket,
+    resetBucketQuota,
+    toggleBucketEnabled,
+    updateBucketQuota,
+    addCustomBucket,
+    removeCustomBucket,
+    restoreDefaultSetup,
     removeAuxLog,
     clearTodayAuxLogs,
     toggleSound,
-    playGentleChime,
-    formatTime,
+    formatTime: formatTimeClock,
     formatAuxDurationText,
   };
 }

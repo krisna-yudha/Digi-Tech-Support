@@ -19,6 +19,8 @@ import OperationalTemplatesSection from '../components/OperationalTemplatesSecti
 .templates-page-grid {
   width: 100%;
   max-width: 100%;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   box-sizing: border-box;
 }
 

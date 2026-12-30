@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onMounted, provide } from 'vue';
+import { ref, computed, watch, onMounted, onBeforeUnmount, provide } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from './stores/auth';
 import { useBmkgTime } from './composables/useBmkgTime';
@@ -85,6 +85,17 @@ onMounted(() => {
   if (auth.isAuthenticated) {
     auth.fetchMe();
   }
+  window.addEventListener('focus', handleWindowFocusAuxSync);
+});
+
+function handleWindowFocusAuxSync() {
+  if (auth.isAuthenticated && auth.user?.id) {
+    breakTimer.fetchServerAuxState();
+  }
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener('focus', handleWindowFocusAuxSync);
 });
 
 watch(
@@ -494,10 +505,10 @@ function handleDigiDcParentClick() {
                 <line x1="10" y1="2" x2="14" y2="2"></line>
               </svg>
               <span v-if="breakTimer.isRunning.value" class="topbar-aux-digits">
-                {{ breakTimer.displayCountdown.value }}
+                {{ breakTimer.runningTimers.value.length > 1 ? `${breakTimer.runningTimers.value.length}•` : '' }}{{ breakTimer.displayCountdown.value }}
               </span>
-              <span v-else-if="breakTimer.totalAuxSecondsToday.value > 0" class="topbar-aux-total">
-                {{ breakTimer.totalAuxMinutesDisplay.value }}
+              <span v-else-if="breakTimer.totalSetupUsedSeconds.value > 0" class="topbar-aux-total">
+                {{ breakTimer.totalSetupUsedDisplay.value }}
               </span>
             </button>
             <span v-if="showTopbarClock" class="topbar-time-chip" title="Jam Resmi BMKG WIB">
@@ -1223,6 +1234,14 @@ function handleDigiDcParentClick() {
   .topbar-time-chip {
     font-size: 0.72rem;
     padding: 4px 9px;
+  }
+
+  .btn-topbar-aux {
+    height: 28px;
+    padding: 0 7px;
+    font-size: 0.7rem;
+    max-width: 132px;
+    overflow: hidden;
   }
 
   .user-info-text {

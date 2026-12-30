@@ -27,6 +27,13 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::put('/agent-shortcuts/{agentShortcut}', [\App\Http\Controllers\Api\AgentShortcutController::class, 'update']);
     Route::delete('/agent-shortcuts/{agentShortcut}', [\App\Http\Controllers\Api\AgentShortcutController::class, 'destroy']);
 
+    // Multi-Timer AUX & Log Harian Agent (tersimpan di database agar dapat dimonitor lintas PC & Ponsel)
+    Route::get('/aux-timer', [\App\Http\Controllers\Api\AuxTimerController::class, 'index']);
+    Route::put('/aux-timer/state', [\App\Http\Controllers\Api\AuxTimerController::class, 'syncState']);
+    Route::post('/aux-timer/logs', [\App\Http\Controllers\Api\AuxTimerController::class, 'storeLog']);
+    Route::delete('/aux-timer/logs/{logKey}', [\App\Http\Controllers\Api\AuxTimerController::class, 'destroyLog']);
+    Route::post('/aux-timer/logs/clear', [\App\Http\Controllers\Api\AuxTimerController::class, 'clearDay']);
+
     Route::middleware('role:Agent,sanctum')->group(function () {
         Route::get('/agent/laporan/{gangguan}', [GangguanController::class, 'showForAgent']);
     });

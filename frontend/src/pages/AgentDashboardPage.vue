@@ -198,8 +198,12 @@ onMounted(async () => {
                 <path d="M22 6l-3-3"></path>
                 <line x1="10" y1="2" x2="14" y2="2"></line>
               </svg>
-              <span v-if="breakTimer.isRunning.value" class="aux-trig-val">{{ breakTimer.displayCountdown.value }}</span>
-              <span v-else-if="breakTimer.totalAuxSecondsToday.value > 0" class="aux-trig-total">{{ breakTimer.totalAuxMinutesDisplay.value }}</span>
+              <span v-if="breakTimer.isRunning.value" class="aux-trig-val">
+                {{ breakTimer.runningTimers.value.length > 1 ? `${breakTimer.runningTimers.value.length}•` : '' }}{{ breakTimer.displayCountdown.value }}
+              </span>
+              <span v-else-if="breakTimer.totalSetupUsedSeconds.value > 0" class="aux-trig-total">
+                Sisa {{ Math.max(0, Math.floor(breakTimer.totalSetupRemainingSeconds.value / 60)) }}m
+              </span>
             </button>
             <span class="ops-live-pill">Live</span>
           </div>
@@ -231,39 +235,42 @@ onMounted(async () => {
           </div>
 
           <div
-            v-if="breakTimer.isRunning.value || breakTimer.totalAuxSecondsToday.value > 0"
+            v-if="breakTimer.isRunning.value || breakTimer.totalSetupUsedSeconds.value > 0"
             class="ops-aux-monitor-strip"
             :class="'status-' + breakTimer.urgencyStatus.value"
-            @click="breakTimer.openModal()"
+            @click="breakTimer.openModal('timers')"
             role="button"
             tabindex="0"
-            @keydown.enter="breakTimer.openModal()"
-            title="Klik untuk membuka popup monitoring Stopwatch AUX"
+            @keydown.enter="breakTimer.openModal('timers')"
+            title="Klik untuk membuka popup Multi-Timer & Log AUX"
           >
             <div class="oams-left">
               <span v-if="breakTimer.isRunning.value" class="oams-dot"></span>
               <span v-if="breakTimer.isRunning.value" class="oams-label">
-                {{ breakTimer.breakLabel.value }}
-                <strong>{{ breakTimer.displayCountdown.value }}</strong>
+                <template v-for="(at, idx) in breakTimer.activeTimers.value" :key="'ast-' + at.key">
+                  <template v-if="idx > 0"> &bull; </template>
+                  {{ at.shortLabel }}: <strong>{{ at.countdownFormatted }}</strong>
+                </template>
               </span>
               <span v-else class="oams-label">
-                Total AUX Hari Ini: <strong>{{ breakTimer.totalAuxMinutesDisplay.value }}</strong>
+                Terpakai: <strong>{{ breakTimer.totalSetupUsedDisplay.value }}</strong> &bull;
+                Sisa: <strong>{{ breakTimer.totalSetupRemainingDisplay.value }}</strong>
               </span>
             </div>
             <div class="oams-right">
-              <span v-if="breakTimer.isRunning.value && breakTimer.totalAuxSecondsToday.value > 0" class="oams-total-tag">
-                Total: {{ breakTimer.liveTotalAuxMinutesDisplay.value }}
+              <span v-if="breakTimer.isRunning.value" class="oams-total-tag">
+                Sisa Total: {{ breakTimer.totalSetupRemainingDisplay.value }}
               </span>
               <button
-                v-if="breakTimer.isRunning.value"
+                v-if="breakTimer.primaryActiveTimer.value"
                 type="button"
                 class="oams-finish-btn"
-                @click.stop="breakTimer.finishBreak()"
-                title="Selesai dan catat durasi AUX ke total harian"
+                @click.stop="breakTimer.finishBucket(breakTimer.primaryActiveTimer.value.key)"
+                title="Catat sesi AUX utama ke log harian"
               >
-                Selesai
+                ✓ Catat
               </button>
-              <span v-else class="oams-open-hint">Detail &rsaquo;</span>
+              <span v-else class="oams-open-hint">Monitor &rsaquo;</span>
             </div>
           </div>
 
@@ -1610,6 +1617,20 @@ onMounted(async () => {
   font-size: 0.68rem;
   font-weight: 700;
   color: #2563eb;
+}
+
+@media (max-width: 520px) {
+  .ops-aux-monitor-strip {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .oams-left {
+    flex: 1 1 100%;
+  }
+  .oams-right {
+    width: 100%;
+    justify-content: space-between;
+  }
 }
 
 .ops-date-chip {
