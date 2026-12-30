@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import api from '../services/api';
 import ActionDialogModal from './ActionDialogModal.vue';
 import LabulWorkbookPreview from './LabulWorkbookPreview.vue';
-import { getFinalShiftBadgeClass } from '../utils/finalScheduleHelper';
+import { getDisplayBreakNote, getFinalShiftBadgeClass } from '../utils/finalScheduleHelper';
 
 const props = defineProps({
   refreshKey: {
@@ -85,6 +85,24 @@ function formatTrashLeft(item) {
   const remH = hrs % 24;
   if (days > 0) return remH > 0 ? `${days} hr ${remH} jam` : `${days} hari`;
   return `${hrs} jam lagi`;
+}
+
+function formatArchiveSelectLabel(s) {
+  if (!s) return '-';
+  const siteTag = s.site ? ` • ${s.site}` : '';
+  return `${s.schedule_date}${siteTag} (${s.tukar_shift_count} Tukar, ${s.off_leave_count} OFF)`;
+}
+
+function formatShortDateId(iso) {
+  if (!iso) return '-';
+  const d = new Date(`${String(iso).slice(0, 10)}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString('id-ID', {
+    weekday: 'short',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
 }
 
 function formatFileSize(bytes) {
@@ -841,11 +859,11 @@ onMounted(() => {
                     </td>
                     <td class="td-left">
                       <div class="tag-stack">
+                        <span :class="getStatusPillClass(row.status_category)">{{ getStatusLabel(row.status_category) }}</span>
                         <span v-if="row.is_shift_swapped" class="mon-tag is-shift">🔄 Tukar Shift{{ row.swapped_with ? ` dgn ${row.swapped_with}` : '' }}</span>
                         <span v-if="row.is_break_swapped" class="mon-tag is-break">🕒 Tukar Break</span>
-                        <span :class="getStatusPillClass(row.status_category)">{{ getStatusLabel(row.status_category) }}</span>
                       </div>
-                      <div v-if="row.keterangan" class="ket-note">{{ row.keterangan }}</div>
+                      <div v-if="getDisplayBreakNote(row)" class="ket-note">{{ getDisplayBreakNote(row) }}</div>
                     </td>
                   </tr>
                 </tbody>
@@ -901,7 +919,7 @@ onMounted(() => {
             @change="loadScheduleDetail(selectedScheduleId)"
           >
             <option v-for="s in schedules" :key="'ms-' + s.id" :value="s.id">
-              {{ s.schedule_date }} — {{ s.title }} ({{ s.tukar_shift_count }} Tukar, {{ s.off_leave_count }} OFF)
+              {{ formatArchiveSelectLabel(s) }}
             </option>
           </select>
           <button
@@ -954,12 +972,12 @@ onMounted(() => {
         </div>
 
         <div class="ubp-filter-row">
-          <input v-model="monitorSearch" type="text" placeholder="Cari nama, SIP, finger, cubicle, partner tukar..." class="ubp-search" />
-          <select v-model="monitorChannelFilter" class="ubp-select">
+          <input v-model="monitorSearch" type="text" placeholder="Cari nama, SIP, finger, cubicle, partner..." class="ubp-search" />
+          <select v-model="monitorChannelFilter" class="ubp-select is-channel-sel">
             <option value="">Semua Channel ({{ availableMonitorChannels.length }})</option>
             <option v-for="ch in availableMonitorChannels" :key="'mch-' + ch" :value="ch">{{ ch }}</option>
           </select>
-          <select v-model="monitorShiftFilter" class="ubp-select">
+          <select v-model="monitorShiftFilter" class="ubp-select is-shift-sel">
             <option value="">Semua Shift</option>
             <option v-for="sh in availableMonitorShifts" :key="'msh-' + sh" :value="sh">{{ sh }}</option>
           </select>
@@ -1045,11 +1063,11 @@ onMounted(() => {
                 </td>
                 <td class="td-left">
                   <div class="tag-stack">
+                    <span :class="getStatusPillClass(row.status_category)">{{ getStatusLabel(row.status_category) }}</span>
                     <span v-if="row.is_shift_swapped" class="mon-tag is-shift">🔄 Tukar Shift{{ row.swapped_with ? ` dgn ${row.swapped_with}` : '' }}</span>
                     <span v-if="row.is_break_swapped" class="mon-tag is-break">🕒 Tukar Break</span>
-                    <span :class="getStatusPillClass(row.status_category)">{{ getStatusLabel(row.status_category) }}</span>
                   </div>
-                  <div v-if="row.keterangan" class="ket-note">{{ row.keterangan }}</div>
+                  <div v-if="getDisplayBreakNote(row)" class="ket-note">{{ getDisplayBreakNote(row) }}</div>
                 </td>
               </tr>
             </tbody>
@@ -1094,7 +1112,7 @@ onMounted(() => {
               @change="loadScheduleDetail(selectedScheduleId)"
             >
               <option v-for="s in schedules" :key="'ps-' + s.id" :value="s.id">
-                {{ s.schedule_date }} — {{ s.title }} ({{ s.original_filename }})
+                {{ formatArchiveSelectLabel(s) }} — {{ s.original_filename }}
               </option>
             </select>
             <span v-else class="ubp-det-pill">
@@ -1148,16 +1166,16 @@ onMounted(() => {
           </thead>
           <tbody>
             <tr v-for="item in filteredArchiveSchedules" :key="'arc-' + item.id">
-              <td>
+              <td class="td-date-col">
                 <span class="arc-date-pill">{{ item.schedule_date }}</span>
-                <div class="nm-sub">{{ item.date_label }}</div>
+                <div class="nm-sub nm-nowrap">{{ formatShortDateId(item.schedule_date) }}</div>
               </td>
               <td class="td-left">
                 <div class="arc-title">{{ item.title }}</div>
                 <div class="arc-file-meta">
                   <span class="ubp-ext-badge">{{ getFileExtBadge(item.original_filename) }}</span>
-                  <span>{{ item.original_filename }}</span>
-                  <span>({{ formatFileSize(item.file_size) }})</span>
+                  <span class="arc-fname">{{ item.original_filename }}</span>
+                  <span class="arc-fsize">({{ formatFileSize(item.file_size) }})</span>
                 </div>
                 <div v-if="item.notes" class="ket-note">{{ item.notes }}</div>
               </td>
@@ -1169,9 +1187,9 @@ onMounted(() => {
                   <span class="st-pill is-off">{{ item.off_leave_count }} OFF/Cuti</span>
                 </div>
               </td>
-              <td class="td-left">
+              <td class="td-left td-meta-col">
                 <div class="nm-main">{{ item.uploader_name }}</div>
-                <div class="nm-sub">{{ formatDateTimeId(item.created_at) }}</div>
+                <div class="nm-sub nm-nowrap">{{ formatDateTimeId(item.created_at) }}</div>
                 <div class="ret-badge" :class="{ 'is-soon': (item.retention_days_left ?? 10) <= 2 }">
                   ⏳ Retensi: {{ formatRetentionLeft(item) }}
                 </div>
@@ -1252,16 +1270,16 @@ onMounted(() => {
           </thead>
           <tbody>
             <tr v-for="item in filteredTrashSchedules" :key="'tr-' + item.id" class="is-off-row">
-              <td>
+              <td class="td-date-col">
                 <span class="arc-date-pill">{{ item.schedule_date }}</span>
-                <div class="nm-sub">{{ item.date_label }}</div>
+                <div class="nm-sub nm-nowrap">{{ formatShortDateId(item.schedule_date) }}</div>
               </td>
               <td class="td-left">
                 <div class="arc-title">{{ item.title }}</div>
                 <div class="arc-file-meta">
                   <span class="ubp-ext-badge">{{ getFileExtBadge(item.original_filename) }}</span>
-                  <span>{{ item.original_filename }}</span>
-                  <span>({{ formatFileSize(item.file_size) }})</span>
+                  <span class="arc-fname">{{ item.original_filename }}</span>
+                  <span class="arc-fsize">({{ formatFileSize(item.file_size) }})</span>
                 </div>
               </td>
               <td class="td-left">
@@ -1540,10 +1558,12 @@ onMounted(() => {
   background: #ffffff;
 }
 .ubp-input { width: 100%; }
-.ubp-select { width: auto; min-width: 145px; }
-.ubp-search { width: auto; min-width: 210px; flex: 1 1 220px; max-width: 340px; }
+.ubp-select { width: auto; min-width: 135px; max-width: 240px; text-overflow: ellipsis; }
+.ubp-select.is-channel-sel { min-width: 165px; max-width: 235px; }
+.ubp-select.is-shift-sel { min-width: 118px; max-width: 150px; }
+.ubp-search { width: auto; min-width: 210px; flex: 1 1 240px; max-width: 340px; }
 .ubp-search-sm { width: auto; min-width: 200px; }
-.ubp-archive-sel { width: auto; min-width: 230px; max-width: 400px; font-weight: 700; }
+.ubp-archive-sel { width: auto; min-width: 230px; max-width: 330px; font-weight: 700; text-overflow: ellipsis; }
 
 .ubp-dropzone {
   position: relative;
@@ -1686,7 +1706,7 @@ onMounted(() => {
   border: 1px solid #e2e8f0;
   background: #ffffff;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 6px;
   cursor: pointer;
@@ -1694,14 +1714,16 @@ onMounted(() => {
   transition: all 0.15s ease;
 }
 .ubp-kpi span { font-size: 0.72rem; font-weight: 700; color: #475569; }
-.ubp-kpi strong { font-size: 1.1rem; font-weight: 800; color: #0f172a; }
+.ubp-kpi strong { font-size: 1.08rem; font-weight: 800; color: #0f172a; line-height: 1; }
 .ubp-kpi.is-blue { border-left: 3px solid #2563eb; }
 .ubp-kpi.is-green { border-left: 3px solid #059669; }
 .ubp-kpi.is-amber { border-left: 3px solid #d97706; }
 .ubp-kpi.is-purple { border-left: 3px solid #7c3aed; }
 .ubp-kpi.is-slate { border-left: 3px solid #475569; }
 .ubp-kpi.active {
-  box-shadow: 0 0 0 2px #2563eb;
+  border-color: #2563eb;
+  border-left-width: 4px;
+  box-shadow: 0 0 0 1px #2563eb, 0 2px 6px rgba(37, 99, 235, 0.12);
   background: #eff6ff;
 }
 
@@ -1731,10 +1753,10 @@ onMounted(() => {
 }
 .ubp-table th,
 .ubp-table td {
-  padding: 8px 9px;
+  padding: 8px 10px;
   border-bottom: 1px solid #e2e8f0;
   text-align: center;
-  vertical-align: top;
+  vertical-align: middle;
 }
 .ubp-table thead th {
   position: sticky;
@@ -1752,6 +1774,9 @@ onMounted(() => {
 
 .nm-main { font-weight: 800; color: #0f172a; }
 .nm-sub { font-size: 0.69rem; color: #64748b; margin-top: 2px; }
+.nm-nowrap { white-space: nowrap; }
+.td-date-col { white-space: nowrap; width: 1%; }
+.td-meta-col { white-space: nowrap; }
 .td-ch { max-width: 210px; font-size: 0.72rem; color: #334155; }
 .td-dash { color: #94a3b8; }
 
@@ -1885,34 +1910,52 @@ onMounted(() => {
 .arc-file-meta {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   margin-top: 3px;
   font-size: 0.72rem;
   color: #475569;
+}
+.arc-fname {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+.arc-fsize {
+  white-space: nowrap;
+  color: #64748b;
 }
 .arc-counts {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 4px;
+  max-width: 210px;
+  margin: 0 auto;
 }
+.arc-counts > * { white-space: nowrap; }
 .arc-actions {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   justify-content: flex-end;
-  gap: 5px;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
 }
 .ubp-act-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 5px 10px;
+  height: 29px;
+  padding: 0 9px;
+  margin: 0;
   border-radius: 7px;
   border: 1px solid #cbd5e1;
   background: #ffffff;
-  font-size: 0.72rem;
+  font-size: 0.71rem;
   font-weight: 700;
+  white-space: nowrap;
   cursor: pointer;
   transition: filter 0.12s ease, background-color 0.12s ease;
 }
@@ -1958,11 +2001,17 @@ onMounted(() => {
   }
   .ubp-head-controls,
   .ubp-archive-sel,
+  .ubp-select,
+  .ubp-select.is-channel-sel,
+  .ubp-select.is-shift-sel,
   .ubp-search,
   .ubp-search-sm {
     width: 100%;
     max-width: none;
     min-width: 0;
+  }
+  .arc-actions {
+    flex-wrap: wrap;
   }
   .ubp-count-lbl {
     margin-left: 0;

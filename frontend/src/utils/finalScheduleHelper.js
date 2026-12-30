@@ -202,3 +202,44 @@ export function buildMonthWeeksFallback(year, month, { cumulativeUpToCurrent = f
     defaultWeekKey: runningWk ? runningWk.week_key : `${year}-${month}-w1`,
   };
 }
+
+/**
+ * Saring catatan keterangan jadwal break agar tidak mengulang info yang sudah
+ * tampil jelas pada badge status (Tukar Shift dgn ..., Tukar Break, OFF (L), dll.).
+ */
+export function getDisplayBreakNote(row) {
+  if (!row || !row.keterangan) return '';
+  const ket = String(row.keterangan).trim();
+  if (!ket) return '';
+
+  const upper = ket.toUpperCase().replace(/\s+/g, ' ');
+
+  if (row.is_shift_swapped) {
+    const swapNoteOnly = /^(?:TUKAR|SWAP|GANTI)\s+SHIFT(?:\s+(?:DENGAN|DG|SAMA|SM|KE|:)\s*.+)?$/i.test(upper);
+    if (swapNoteOnly) {
+      return '';
+    }
+  }
+
+  if (row.is_break_swapped) {
+    const brkNoteOnly = /^(?:TUKAR|SWAP|GANTI|GESER|PINDAH)\s+BREAK(?:\s+(?:DENGAN|DG|SAMA|SM|KE|:)\s*.+)?$/i.test(upper);
+    if (brkNoteOnly) {
+      return '';
+    }
+  }
+
+  if (
+    row.status_category !== 'ON_DUTY'
+    && (
+      upper.startsWith('OFF (L) /')
+      || upper.startsWith('CUTI (SESUAI')
+      || upper.startsWith('CTSK (SESUAI')
+      || upper.startsWith('CTD (SESUAI')
+      || upper === 'RESIGN'
+    )
+  ) {
+    return '';
+  }
+
+  return ket;
+}

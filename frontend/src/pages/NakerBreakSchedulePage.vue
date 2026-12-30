@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue';
 import api from '../services/api';
 import { useAuthStore } from '../stores/auth';
-import { getFinalShiftBadgeClass } from '../utils/finalScheduleHelper';
+import { getDisplayBreakNote, getFinalShiftBadgeClass } from '../utils/finalScheduleHelper';
 
 const auth = useAuthStore();
 
@@ -347,11 +347,8 @@ onMounted(() => {
             </div>
           </div>
 
-          <div
-            v-if="myEntry.keterangan && (myEntry.status_category === 'ON_DUTY' || !myEntry.keterangan.startsWith('OFF (L) /'))"
-            class="nb-note-box"
-          >
-            <strong>Catatan DC:</strong> {{ myEntry.keterangan }}
+          <div v-if="getDisplayBreakNote(myEntry)" class="nb-note-box">
+            <strong>Catatan DC:</strong> {{ getDisplayBreakNote(myEntry) }}
           </div>
         </template>
       </div>
@@ -476,11 +473,8 @@ onMounted(() => {
                     <span v-if="peer.actual_break1_start && peer.actual_break2_start"> &bull; </span>
                     <span v-if="peer.actual_break2_start">B2 {{ peer.actual_break2_start }}–{{ peer.actual_break2_end || '?' }}</span>
                   </div>
-                  <div
-                    v-if="peer.keterangan && (peer.status_category === 'ON_DUTY' || !peer.keterangan.startsWith('OFF (L) /'))"
-                    class="nb-ket-sm"
-                  >
-                    {{ peer.keterangan }}
+                  <div v-if="getDisplayBreakNote(peer)" class="nb-ket-sm">
+                    {{ getDisplayBreakNote(peer) }}
                   </div>
                 </td>
               </tr>
@@ -533,11 +527,8 @@ onMounted(() => {
                     <span v-if="row.is_shift_swapped" class="nb-swap-tag">🔄 Tukar Shift</span>
                     <span v-if="row.is_break_swapped" class="nb-swap-tag is-brk">🕒 Tukar Break</span>
                   </div>
-                  <div
-                    v-if="row.keterangan && (row.status_category === 'ON_DUTY' || !row.keterangan.startsWith('OFF (L) /'))"
-                    class="nb-ket-sm"
-                  >
-                    {{ row.keterangan }}
+                  <div v-if="getDisplayBreakNote(row)" class="nb-ket-sm">
+                    {{ getDisplayBreakNote(row) }}
                   </div>
                 </td>
               </tr>
