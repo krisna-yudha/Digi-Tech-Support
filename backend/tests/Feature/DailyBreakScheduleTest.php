@@ -2,10 +2,13 @@
 
 namespace Tests\Feature;
 
+use App\Jobs\RetentionCleanupJob;
 use App\Models\CutiFinalSchedule;
 use App\Models\CutiFinalScheduleEntry;
+use App\Models\DailyBreakEntry;
 use App\Models\DailyBreakSchedule;
 use App\Models\User;
+use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
@@ -320,17 +323,135 @@ class DailyBreakScheduleTest extends TestCase
                 ->assertJsonPath('my_entry.break_daily_by_date.2026-12-31.is_shift_swapped', true)
                 ->assertJsonPath('my_entry.break_daily_by_date.2026-12-31.original_shift_code', 'X');
 
-            // 7. Jika DC menghapus arsip jadwal break, matrix kembali ke Jadwal Final semula
+            // 7. Jika DC menghapus arsip jadwal break, masuk ke Queue Sampah (2 hari) & matrix kembali ke Jadwal Final semula
             $this->actingAs($dc, 'sanctum')
                 ->deleteJson("/api/cuti/break-schedules/{$schedId}")
-                ->assertStatus(200);
+                ->assertStatus(200)
+                ->assertJsonPath('purged', false)
+                ->assertJsonPath('trash_count', 1);
 
-            $this->assertDatabaseMissing('daily_break_schedules', ['id' => $schedId]);
+            $this->assertSoftDeleted('daily_break_schedules', ['id' => $schedId]);
+            Storage::disk('local')->assertExists($saved->file_path);
+            $this->assertGreaterThan(0, DailyBreakEntry::where('daily_break_schedule_id', $schedId)->count());
+
             $this->actingAs($sri, 'sanctum')
                 ->getJson('/api/cuti/final-schedules/matrix?year=2026&month=12')
                 ->assertStatus(200)
                 ->assertJsonPath('my_entry.days_by_date.2026-12-31', 'A');
+
+            // 8. DC dapat memulihkan dari Queue Sampah, lalu hapus permanen menghapus file & seluruh data break
+            $this->actingAs($dc, 'sanctum')
+                ->postJson("/api/cuti/break-schedules/{$schedId}/restore")
+                ->assertStatus(200)
+                ->assertJsonPath('trash_count', 0);
+
+            $this->actingAs($sri, 'sanctum')
+                ->getJson('/api/cuti/final-schedules/matrix?year=2026&month=12')
+                ->assertStatus(200)
+                ->assertJsonPath('my_entry.days_by_date.2026-12-31', 'X');
+
+            $this->actingAs($dc, 'sanctum')
+                ->deleteJson("/api/cuti/break-schedules/{$schedId}/force")
+                ->assertStatus(200);
+
+            $this->assertDatabaseMissing('daily_break_schedules', ['id' => $schedId]);
+            $this->assertSame(0, DailyBreakEntry::where('daily_break_schedule_id', $schedId)->count());
+            Storage::disk('local')->assertMissing($saved->file_path);
         } finally {
+            Carbon::setTestNow();
+            @unlink($xlsxPath);
+        }
+    }
+
+    public function test_break_retention_moves_to_trash_after_10_days_and_purges_after_2_days(): void
+    {
+        Storage::fake('local');
+        Carbon::setTestNow(Carbon::create(2026, 12, 1, 8, 0, 0, 'Asia/Jakarta'));
+
+        $dc = User::factory()->create(['name' => 'DC Retensi', 'jabatan' => null]);
+        $dc->assignRole('DC');
+        $agent = User::factory()->create(['name' => 'SRI LESTARI', 'jabatan' => 'CSO DIGILIVE CHAT - DM']);
+        $agent->assignRole('Agent');
+
+        $xlsxPath = $this->createSampleBreakWorkbookPath();
+        try {
+            $uploadA = new UploadedFile($xlsxPath, 'BREAK A.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
+            $uploadB = new UploadedFile($xlsxPath, 'BREAK B.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
+
+            $resA = $this->actingAs($dc, 'sanctum')->post('/api/cuti/break-schedules', ['file' => $uploadA])->assertStatus(201);
+            $resB = $this->actingAs($dc, 'sanctum')->post('/api/cuti/break-schedules', ['file' => $uploadB])->assertStatus(201);
+            $idA = (int)$resA->json('data.id');
+            $idB = (int)$resB->json('data.id');
+
+            $filePathA = DailyBreakSchedule::findOrFail($idA)->file_path;
+            $filePathB = DailyBreakSchedule::findOrFail($idB)->file_path;
+
+            // Hari ke-9: masih aktif (belum masuk Queue Sampah)
+            Carbon::setTestNow(Carbon::create(2026, 12, 10, 8, 0, 0, 'Asia/Jakarta'));
+            $this->actingAs($dc, 'sanctum')
+                ->getJson('/api/cuti/break-schedules')
+                ->assertStatus(200)
+                ->assertJsonCount(2, 'data')
+                ->assertJsonPath('trash_count', 0);
+
+            // Hari ke-10 lewat 5 menit: otomatis masuk ke Queue Sampah (retensi 10 hari)
+            Carbon::setTestNow(Carbon::create(2026, 12, 11, 8, 5, 0, 'Asia/Jakarta'));
+            $this->actingAs($dc, 'sanctum')
+                ->getJson('/api/cuti/break-schedules')
+                ->assertStatus(200)
+                ->assertJsonCount(0, 'data')
+                ->assertJsonPath('trash_count', 2);
+
+            $this->actingAs($dc, 'sanctum')
+                ->getJson('/api/cuti/break-schedules/trash')
+                ->assertStatus(200)
+                ->assertJsonCount(2, 'data')
+                ->assertJsonPath('data.0.trash_source', 'auto_retention');
+
+            // Selama di Queue Sampah, file masih ada & naker tidak lagi memakai data sampah
+            Storage::disk('local')->assertExists($filePathA);
+            $this->actingAs($agent, 'sanctum')
+                ->getJson('/api/cuti/break-schedules/my?date=2026-12-31')
+                ->assertStatus(200)
+                ->assertJsonPath('has_schedule', false);
+
+            // DC memulihkan jadwal B agar dapat 10 hari aktif baru
+            $this->actingAs($dc, 'sanctum')
+                ->postJson("/api/cuti/break-schedules/{$idB}/restore")
+                ->assertStatus(200)
+                ->assertJsonPath('trash_count', 1);
+
+            // Baru 1 hari di Queue Sampah: belum terhapus permanen
+            Carbon::setTestNow(Carbon::create(2026, 12, 12, 10, 0, 0, 'Asia/Jakarta'));
+            $this->actingAs($dc, 'sanctum')
+                ->postJson('/api/cuti/break-schedules/retention/run')
+                ->assertStatus(200)
+                ->assertJsonPath('sweep.purged_permanently', 0)
+                ->assertJsonPath('trash_count', 1);
+            Storage::disk('local')->assertExists($filePathA);
+
+            // Setelah 2 hari di Queue Sampah: scheduler RetentionCleanupJob otomatis menghapus permanen file & data break A
+            Carbon::setTestNow(Carbon::create(2026, 12, 13, 8, 15, 0, 'Asia/Jakarta'));
+            RetentionCleanupJob::dispatchSync();
+
+            $this->assertDatabaseMissing('daily_break_schedules', ['id' => $idA]);
+            $this->assertSame(0, DailyBreakEntry::where('daily_break_schedule_id', $idA)->count());
+            Storage::disk('local')->assertMissing($filePathA);
+
+            // Jadwal B yang sempat dipulihkan tetap aktif aman beserta filenya
+            $this->assertNotNull(DailyBreakSchedule::find($idB));
+            Storage::disk('local')->assertExists($filePathB);
+
+            // Uji Kosongkan Sampah manual pada jadwal B setelah masuk sampah manual
+            $this->actingAs($dc, 'sanctum')->deleteJson("/api/cuti/break-schedules/{$idB}")->assertStatus(200);
+            $this->actingAs($dc, 'sanctum')
+                ->postJson('/api/cuti/break-schedules/trash/empty')
+                ->assertStatus(200)
+                ->assertJsonPath('purged_count', 1);
+            $this->assertDatabaseMissing('daily_break_schedules', ['id' => $idB]);
+            Storage::disk('local')->assertMissing($filePathB);
+        } finally {
+            Carbon::setTestNow();
             @unlink($xlsxPath);
         }
     }

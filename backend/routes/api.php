@@ -11,7 +11,7 @@ Route::post('/login', [AuthController::class, 'login']);
 Route::get('/evidence/{evidence}/view', [EvidenceController::class, 'view']);
 Route::get('/operational-templates/{operationalTemplate}/file', [\App\Http\Controllers\Api\OperationalTemplateController::class, 'file']);
 Route::get('/cuti/final-schedules/{finalSchedule}/file', [\App\Http\Controllers\Api\CutiFinalScheduleController::class, 'file']);
-Route::get('/cuti/break-schedules/{dailyBreakSchedule}/file', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'downloadFile']);
+Route::get('/cuti/break-schedules/{dailyBreakSchedule}/file', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'downloadFile'])->withTrashed();
 Route::get('/cuti/requests/{cutiRequest}/evidence', [\App\Http\Controllers\Api\CutiController::class, 'viewRequestEvidence']);
 Route::get('/users/import/batches/{batch}/file', [\App\Http\Controllers\Api\UserController::class, 'downloadImportBatchFile']);
 Route::get('/bmkg-time', [AuthController::class, 'getBmkgTime']);
@@ -91,11 +91,16 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/cuti/final-schedules/preview', [\App\Http\Controllers\Api\CutiFinalScheduleController::class, 'preview']);
         Route::post('/cuti/final-schedules', [\App\Http\Controllers\Api\CutiFinalScheduleController::class, 'store']);
         Route::delete('/cuti/final-schedules/{finalSchedule}', [\App\Http\Controllers\Api\CutiFinalScheduleController::class, 'destroy']);
-        // Upload, Monitoring, Preview & Unduh Jadwal Break Harian (khusus DC / SPV / Admin)
+        // Upload, Monitoring, Preview, Unduh, Retensi & Queue Sampah Jadwal Break Harian (khusus DC / SPV / Admin)
         Route::get('/cuti/break-schedules', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'index']);
+        Route::get('/cuti/break-schedules/trash', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'trash']);
+        Route::post('/cuti/break-schedules/trash/empty', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'emptyTrash']);
+        Route::post('/cuti/break-schedules/retention/run', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'runRetention']);
         Route::post('/cuti/break-schedules/preview', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'preview']);
         Route::post('/cuti/break-schedules', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'store']);
-        Route::get('/cuti/break-schedules/{dailyBreakSchedule}', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'show'])->whereNumber('dailyBreakSchedule');
+        Route::get('/cuti/break-schedules/{dailyBreakSchedule}', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'show'])->whereNumber('dailyBreakSchedule')->withTrashed();
+        Route::post('/cuti/break-schedules/{dailyBreakSchedule}/restore', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'restore'])->whereNumber('dailyBreakSchedule')->withTrashed();
+        Route::delete('/cuti/break-schedules/{dailyBreakSchedule}/force', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'forceDestroy'])->whereNumber('dailyBreakSchedule')->withTrashed();
         Route::delete('/cuti/break-schedules/{dailyBreakSchedule}', [\App\Http\Controllers\Api\DailyBreakScheduleController::class, 'destroy'])->whereNumber('dailyBreakSchedule');
         // Upload & Kelola Labul Kehadiran & Ketepatan Hadir (khusus DC / SPV / Admin)
         Route::get('/cuti/labul', [\App\Http\Controllers\Api\CutiLabulController::class, 'index']);

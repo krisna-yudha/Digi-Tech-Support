@@ -308,8 +308,11 @@ const hasMatrixMetrics = computed(() => {
 
 <template>
   <div class="lwp-wrap">
-    <!-- Top Header & Actions (1 baris terpadu) -->
-    <div class="lwp-head">
+    <!-- Top Header & Actions (hanya tampil jika ada selector, chip, switch mode, atau tombol unduh) -->
+    <div
+      v-if="!sheetsOnly || hasFile || $slots.selector || (!hideMetaChips && (periodLabel || researchSummary?.period_detected?.label || researchSummary?.period_detected?.site || title))"
+      class="lwp-head"
+    >
       <div class="lwp-head-left">
         <slot name="selector" />
         <template v-if="!hideMetaChips">
@@ -842,6 +845,7 @@ const hasMatrixMetrics = computed(() => {
 .lwp-select,
 .lwp-search-xs {
   height: 33px;
+  margin: 0;
   padding: 0 10px;
   border: 1px solid #cbd5e1;
   border-radius: 8px;
@@ -849,8 +853,9 @@ const hasMatrixMetrics = computed(() => {
   background: #ffffff;
   color: #0f172a;
 }
-.lwp-search { min-width: 240px; flex: 1; max-width: 340px; }
-.lwp-search-xs { min-width: 190px; }
+.lwp-search { width: auto; min-width: 220px; flex: 1 1 220px; max-width: 340px; }
+.lwp-select { width: auto; min-width: 155px; }
+.lwp-search-xs { width: auto; min-width: 190px; }
 .lwp-count-info {
   margin-left: auto;
   font-size: 0.75rem;
@@ -921,7 +926,7 @@ const hasMatrixMetrics = computed(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 .lwp-sheet-tabs {
   display: flex;
@@ -932,7 +937,8 @@ const hasMatrixMetrics = computed(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 11px;
+  height: 32px;
+  padding: 0 12px;
   border-radius: 8px;
   border: 1px solid #cbd5e1;
   background: #f8fafc;
@@ -940,11 +946,27 @@ const hasMatrixMetrics = computed(() => {
   font-size: 0.75rem;
   font-weight: 700;
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.lwp-sheet-tab:hover:not(.active) {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+  color: #0f172a;
 }
 .lwp-sheet-tab.active {
   background: #1d4ed8;
   border-color: #1d4ed8;
   color: #ffffff;
+}
+
+@media (max-width: 768px) {
+  .lwp-head,
+  .lwp-head-left,
+  .lwp-sheet-tools,
+  .lwp-search-xs {
+    width: 100%;
+    min-width: 0;
+  }
 }
 .lwp-sheet-tab small {
   font-size: 0.66rem;

@@ -825,6 +825,8 @@ class DailyBreakImportService
      */
     public function getActiveDailyEntriesForMonth(int $year, int $month): Collection
     {
+        app(DailyBreakRetentionService::class)->runRetentionSweepIfDue();
+
         $latestIdsByDate = DailyBreakSchedule::query()
             ->where('tahun', $year)
             ->where('bulan', $month)

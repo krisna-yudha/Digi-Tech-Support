@@ -14,9 +14,17 @@ const props = defineProps({
 
 const emit = defineEmits(['updated']);
 
-const activeSubTab = ref('upload'); // 'upload' | 'monitoring' | 'preview' | 'history'
+const activeSubTab = ref('upload'); // 'upload' | 'monitoring' | 'preview' | 'history' | 'trash'
 const loadingList = ref(false);
 const schedules = ref([]);
+const trashCount = ref(0);
+const retentionPolicy = ref({ active_days: 10, trash_days: 2 });
+const trashSchedules = ref([]);
+const loadingTrash = ref(false);
+const trashSearch = ref('');
+const restoringId = ref(null);
+const forceDeletingId = ref(null);
+const runningRetention = ref(false);
 const errorMsg = ref('');
 const successMsg = ref('');
 
@@ -55,9 +63,29 @@ const archiveSearch = ref('');
 
 const deleteDialog = ref({
   open: false,
+  action: 'move_trash', // 'move_trash' | 'force_delete' | 'empty_trash'
   target: null,
   loading: false,
 });
+
+function formatRetentionLeft(item) {
+  if (!item) return '-';
+  const days = Number(item.retention_days_left ?? 0);
+  const hrs = Number(item.retention_hours_left ?? 0);
+  if (hrs <= 0) return 'Siap masuk sampah';
+  if (hrs < 24) return `${hrs} jam lagi`;
+  return `${days} hari lagi`;
+}
+
+function formatTrashLeft(item) {
+  if (!item) return '-';
+  const hrs = Number(item.trash_hours_left ?? 0);
+  if (hrs <= 0) return 'Siap hapus permanen';
+  const days = Math.floor(hrs / 24);
+  const remH = hrs % 24;
+  if (days > 0) return remH > 0 ? `${days} hr ${remH} jam` : `${days} hari`;
+  return `${hrs} jam lagi`;
+}
 
 function formatFileSize(bytes) {
   const num = Number(bytes || 0);
@@ -192,11 +220,27 @@ const filteredArchiveSchedules = computed(() => {
   );
 });
 
+const filteredTrashSchedules = computed(() => {
+  const q = trashSearch.value.trim().toLowerCase();
+  if (!q) return trashSchedules.value;
+  return trashSchedules.value.filter(s =>
+    (s.title || '').toLowerCase().includes(q)
+    || (s.original_filename || '').toLowerCase().includes(q)
+    || (s.date_label || '').toLowerCase().includes(q)
+    || (s.schedule_date || '').toLowerCase().includes(q)
+    || (s.trashed_by_name || '').toLowerCase().includes(q)
+  );
+});
+
 async function fetchSchedules() {
   loadingList.value = true;
   try {
     const { data } = await api.get('/cuti/break-schedules');
     schedules.value = data?.data || [];
+    trashCount.value = Number(data?.trash_count ?? trashCount.value);
+    if (data?.retention_policy) {
+      retentionPolicy.value = data.retention_policy;
+    }
     if (schedules.value.length > 0) {
       const exists = schedules.value.some(s => s.id === selectedScheduleId.value);
       if (!exists) {
@@ -205,7 +249,7 @@ async function fetchSchedules() {
       if ((activeSubTab.value === 'monitoring' || activeSubTab.value === 'preview') && selectedScheduleId.value) {
         await loadScheduleDetail(selectedScheduleId.value);
       }
-    } else {
+    } else if (!detailSchedule.value?.is_trashed) {
       selectedScheduleId.value = null;
       detailSchedule.value = null;
       detailSheets.value = [];
@@ -215,6 +259,35 @@ async function fetchSchedules() {
     errorMsg.value = err.response?.data?.message || 'Gagal memuat daftar jadwal break harian.';
   } finally {
     loadingList.value = false;
+  }
+}
+
+async function fetchTrashSchedules() {
+  loadingTrash.value = true;
+  try {
+    const { data } = await api.get('/cuti/break-schedules/trash');
+    trashSchedules.value = data?.data || [];
+    trashCount.value = Number(data?.trash_count ?? trashSchedules.value.length);
+  } catch (err) {
+    errorMsg.value = err.response?.data?.message || 'Gagal memuat Queue Sampah jadwal break.';
+  } finally {
+    loadingTrash.value = false;
+  }
+}
+
+async function runRetentionManual() {
+  runningRetention.value = true;
+  errorMsg.value = '';
+  successMsg.value = '';
+  try {
+    const { data } = await api.post('/cuti/break-schedules/retention/run');
+    successMsg.value = data?.message || 'Pemeriksaan retensi selesai.';
+    await Promise.all([fetchSchedules(), fetchTrashSchedules()]);
+    emit('updated');
+  } catch (err) {
+    errorMsg.value = err.response?.data?.message || 'Gagal menjalankan retensi jadwal break.';
+  } finally {
+    runningRetention.value = false;
   }
 }
 
@@ -344,6 +417,8 @@ async function switchSubTab(tab) {
     await loadScheduleDetail(selectedScheduleId.value);
   } else if (tab === 'history') {
     await fetchSchedules();
+  } else if (tab === 'trash') {
+    await fetchTrashSchedules();
   }
 }
 
@@ -387,35 +462,122 @@ async function downloadOriginalFile(item) {
 function promptDelete(item) {
   deleteDialog.value = {
     open: true,
+    action: 'move_trash',
     target: item,
     loading: false,
   };
 }
 
-async function confirmDelete() {
-  const item = deleteDialog.value.target;
-  if (!item) return;
-  deleteDialog.value.loading = true;
-  deletingId.value = item.id;
+function promptForceDelete(item) {
+  deleteDialog.value = {
+    open: true,
+    action: 'force_delete',
+    target: item,
+    loading: false,
+  };
+}
+
+function promptEmptyTrash() {
+  deleteDialog.value = {
+    open: true,
+    action: 'empty_trash',
+    target: null,
+    loading: false,
+  };
+}
+
+async function restoreFromTrash(item) {
+  if (!item?.id) return;
+  restoringId.value = item.id;
   errorMsg.value = '';
   successMsg.value = '';
   try {
-    const { data } = await api.delete(`/cuti/break-schedules/${item.id}`);
-    deleteDialog.value.open = false;
-    successMsg.value = data?.message || 'Arsip Jadwal Break berhasil dihapus.';
-    await fetchSchedules();
+    const { data } = await api.post(`/cuti/break-schedules/${item.id}/restore`);
+    successMsg.value = data?.message || 'Arsip berhasil dipulihkan dari Queue Sampah.';
+    await Promise.all([fetchSchedules(), fetchTrashSchedules()]);
     emit('updated');
   } catch (err) {
-    errorMsg.value = err.response?.data?.message || 'Gagal menghapus arsip Jadwal Break.';
+    errorMsg.value = err.response?.data?.message || 'Gagal memulihkan arsip dari Queue Sampah.';
+  } finally {
+    restoringId.value = null;
+  }
+}
+
+async function confirmDelete() {
+  const action = deleteDialog.value.action;
+  const item = deleteDialog.value.target;
+  if (action !== 'empty_trash' && !item) return;
+
+  deleteDialog.value.loading = true;
+  if (action === 'move_trash') deletingId.value = item.id;
+  if (action === 'force_delete') forceDeletingId.value = item.id;
+  errorMsg.value = '';
+  successMsg.value = '';
+
+  try {
+    if (action === 'empty_trash') {
+      const { data } = await api.post('/cuti/break-schedules/trash/empty');
+      successMsg.value = data?.message || 'Queue Sampah berhasil dikosongkan.';
+    } else if (action === 'force_delete') {
+      const { data } = await api.delete(`/cuti/break-schedules/${item.id}/force`);
+      successMsg.value = data?.message || 'Arsip dan file berhasil dihapus permanen.';
+    } else {
+      const { data } = await api.delete(`/cuti/break-schedules/${item.id}`);
+      successMsg.value = data?.message || 'Arsip dipindahkan ke Queue Sampah (2 hari).';
+    }
+    deleteDialog.value.open = false;
+    await Promise.all([fetchSchedules(), fetchTrashSchedules()]);
+    emit('updated');
+  } catch (err) {
+    errorMsg.value = err.response?.data?.message || 'Gagal memproses penghapusan arsip.';
     deleteDialog.value.open = false;
   } finally {
     deleteDialog.value.loading = false;
     deletingId.value = null;
+    forceDeletingId.value = null;
   }
 }
 
+const confirmModalProps = computed(() => {
+  const act = deleteDialog.value.action;
+  const item = deleteDialog.value.target;
+  if (act === 'empty_trash') {
+    return {
+      title: 'Kosongkan Queue Sampah',
+      message: 'Seluruh file Excel dan data break di Queue Sampah akan dihapus permanen sekarang dan tidak dapat dipulihkan.',
+      details: [{ label: 'Jumlah Item', value: `${trashSchedules.value.length} arsip` }],
+      confirmText: 'Ya, Kosongkan Sampah',
+    };
+  }
+  if (act === 'force_delete') {
+    return {
+      title: 'Hapus Permanen dari Sampah',
+      message: 'File Excel dan seluruh data break arsip ini akan dihapus permanen dan tidak dapat dipulihkan kembali.',
+      details: item ? [
+        { label: 'Tanggal', value: item.schedule_date },
+        { label: 'Judul', value: item.title },
+        { label: 'File Asli', value: item.original_filename },
+      ] : [],
+      confirmText: 'Ya, Hapus Permanen',
+    };
+  }
+  return {
+    title: 'Pindahkan ke Queue Sampah',
+    message: 'Arsip akan dipindahkan ke Queue Sampah selama 2 hari sebelum terhapus otomatis (dapat dipulihkan). Perubahan jadwal hariannya pada matriks naker dikembalikan sementara.',
+    details: item ? [
+      { label: 'Tanggal', value: item.schedule_date },
+      { label: 'Judul', value: item.title },
+      { label: 'File Asli', value: item.original_filename },
+    ] : [],
+    confirmText: 'Pindah ke Sampah',
+  };
+});
+
 watch(() => props.refreshKey, () => {
   fetchSchedules();
+  if (activeSubTab.value === 'trash') {
+    fetchTrashSchedules();
+  }
 });
 
 onMounted(() => {
@@ -434,7 +596,7 @@ onMounted(() => {
           :class="{ active: activeSubTab === 'upload' }"
           @click="switchSubTab('upload')"
         >
-          <span>📤 Upload Jadwal Break</span>
+          <span>📤 Upload Break</span>
         </button>
         <button
           type="button"
@@ -464,6 +626,15 @@ onMounted(() => {
           <span>🕘 Arsip &amp; Unduh</span>
           <span v-if="schedules.length > 0" class="ubp-pill">{{ schedules.length }}</span>
         </button>
+        <button
+          type="button"
+          class="ubp-subtab-btn"
+          :class="{ active: activeSubTab === 'trash' }"
+          @click="switchSubTab('trash')"
+        >
+          <span>🗑 Queue Sampah</span>
+          <span v-if="trashCount > 0" class="ubp-pill is-warn">{{ trashCount }}</span>
+        </button>
       </div>
     </div>
 
@@ -481,16 +652,16 @@ onMounted(() => {
     <div v-if="activeSubTab === 'upload'" class="ubp-card card">
       <div class="ubp-card-head">
         <div>
-          <h3 class="ubp-title">📤 Upload Jadwal Break Harian (Monitoring Tukar Shift / Break &amp; OFF)</h3>
+          <h3 class="ubp-title">📤 Upload Jadwal Break Harian</h3>
           <p class="ubp-sub">
-            Unggah file Excel jadwal break harian (format sheet tanggal + ACTUAL). Sistem otomatis membaca Shift, Cubicle, Break 1 &amp; 2, Tukar Shift, Tukar Break, dan status OFF/Cuti, lalu menyinkronkan jadwal harian Naker.
+            Format sheet tanggal (mis. 31) &amp; ACTUAL. Otomatis sinkron ke jadwal harian dan menu Break Naker.
           </p>
         </div>
       </div>
 
       <form @submit.prevent="submitUpload" class="ubp-form-grid">
         <div class="ubp-field ubp-span-2">
-          <label class="ubp-label">FILE JADWAL BREAK HARIAN * <span class="ubp-hint">(Maks 20 MB: XLSX, XLS, CSV)</span></label>
+          <label class="ubp-label">FILE EXCEL JADWAL BREAK * <span class="ubp-hint">(XLSX / XLS / CSV, maks 20 MB)</span></label>
           <div class="ubp-dropzone">
             <input
               ref="fileInputRef"
@@ -503,16 +674,16 @@ onMounted(() => {
               <span class="ubp-ext-badge">{{ getFileExtBadge(selectedFile.name) }}</span>
               <span class="ubp-file-name">{{ selectedFile.name }}</span>
               <span class="ubp-file-size">({{ formatFileSize(selectedFile.size) }})</span>
-              <button type="button" class="ubp-btn-clear" @click.stop="clearFile">Hapus</button>
+              <button type="button" class="ubp-btn-clear" @click.stop="clearFile">Ganti / Hapus</button>
             </div>
             <div v-else class="ubp-file-placeholder">
-              Pilih atau letakkan file Excel Jadwal Break Harian di sini (mis. BREAK SMG 31 DESEMBER 2026.xlsx)...
+              Pilih atau letakkan file Excel Jadwal Break (mis. BREAK SMG 31 DESEMBER 2026.xlsx)...
             </div>
           </div>
         </div>
 
         <div class="ubp-field">
-          <label class="ubp-label">TANGGAL JADWAL BREAK *</label>
+          <label class="ubp-label">TANGGAL JADWAL *</label>
           <input
             v-model="uploadForm.schedule_date"
             type="date"
@@ -522,21 +693,21 @@ onMounted(() => {
         </div>
 
         <div class="ubp-field">
-          <label class="ubp-label">JUDUL ARSIP (OPSIONAL)</label>
+          <label class="ubp-label">JUDUL ARSIP <span class="ubp-hint">(opsional)</span></label>
           <input
             v-model="uploadForm.title"
             type="text"
-            placeholder="Contoh: Jadwal Break SMG - Kamis, 31 Desember 2026"
+            placeholder="Otomatis dari tanggal &amp; site jika kosong"
             class="ubp-input"
           />
         </div>
 
         <div class="ubp-field ubp-span-2">
-          <label class="ubp-label">CATATAN DC (OPSIONAL)</label>
+          <label class="ubp-label">CATATAN <span class="ubp-hint">(opsional)</span></label>
           <input
             v-model="uploadForm.notes"
             type="text"
-            placeholder="Catatan tambahan shift / penyesuaian break hari ini..."
+            placeholder="Catatan penyesuaian shift / break (opsional)..."
             class="ubp-input"
           />
         </div>
@@ -694,11 +865,20 @@ onMounted(() => {
 
         <div class="ubp-span-2 ubp-actions-end">
           <button
+            v-if="selectedFile"
+            type="button"
+            class="ubp-btn-outline"
+            :disabled="uploading"
+            @click="clearFile"
+          >
+            Reset
+          </button>
+          <button
             type="submit"
             class="ubp-btn-primary"
             :disabled="uploading || previewLoading || !selectedFile"
           >
-            {{ uploading ? 'Menyimpan & Menyinkronkan...' : '💾 Simpan Jadwal Break & Terapkan ke Jadwal Harian' }}
+            {{ uploading ? 'Menyimpan...' : '💾 Simpan & Terapkan' }}
           </button>
         </div>
       </form>
@@ -708,9 +888,9 @@ onMounted(() => {
     <div v-else-if="activeSubTab === 'monitoring'" class="ubp-card card">
       <div class="ubp-card-head">
         <div>
-          <h3 class="ubp-title">🔍 Monitoring Jadwal Break, Tukar Shift &amp; OFF Naker</h3>
+          <h3 class="ubp-title">🔍 Monitoring Tukar Shift, Break &amp; OFF</h3>
           <p v-if="detailSchedule" class="ubp-sub">
-            {{ detailSchedule.title }} &bull; File: <strong>{{ detailSchedule.original_filename }}</strong> &bull; Diunggah oleh {{ detailSchedule.uploader_name }}
+            <strong>{{ detailSchedule.original_filename }}</strong> &bull; Diunggah: {{ detailSchedule.uploader_name }}
           </p>
         </div>
         <div class="ubp-head-controls">
@@ -721,7 +901,7 @@ onMounted(() => {
             @change="loadScheduleDetail(selectedScheduleId)"
           >
             <option v-for="s in schedules" :key="'ms-' + s.id" :value="s.id">
-              {{ s.schedule_date }} — {{ s.title }} ({{ s.tukar_shift_count }} Tukar / {{ s.off_leave_count }} OFF)
+              {{ s.schedule_date }} — {{ s.title }} ({{ s.tukar_shift_count }} Tukar, {{ s.off_leave_count }} OFF)
             </option>
           </select>
           <button
@@ -739,7 +919,7 @@ onMounted(() => {
             :disabled="downloadingId === detailSchedule.id"
             @click="downloadOriginalFile(detailSchedule)"
           >
-            {{ downloadingId === detailSchedule.id ? '...' : '⬇ Unduh Asli' }}
+            {{ downloadingId === detailSchedule.id ? 'Mengunduh...' : '⬇ Unduh Asli' }}
           </button>
         </div>
       </div>
@@ -783,7 +963,11 @@ onMounted(() => {
             <option value="">Semua Shift</option>
             <option v-for="sh in availableMonitorShifts" :key="'msh-' + sh" :value="sh">{{ sh }}</option>
           </select>
-          <span class="ubp-count-lbl">Menampilkan <strong>{{ filteredMonitoringEntries.length }}</strong> naker</span>
+          <span class="ubp-count-lbl">
+            {{ filteredMonitoringEntries.length === activeEntriesSource.length
+              ? `${activeEntriesSource.length} naker`
+              : `${filteredMonitoringEntries.length}/${activeEntriesSource.length} naker` }}
+          </span>
         </div>
 
         <div class="ubp-table-scroll">
@@ -876,51 +1060,80 @@ onMounted(() => {
 
     <!-- SUB-TAB 3: PREVIEW EXCEL WORKBOOK TERSIMPAN -->
     <div v-else-if="activeSubTab === 'preview'" class="ubp-card card">
-      <div v-if="schedules.length === 0" class="ubp-empty-box">
+      <div v-if="schedules.length === 0 && !detailSchedule" class="ubp-empty-box">
         Belum ada arsip Jadwal Break tersimpan untuk dipreview.
       </div>
       <div v-else-if="detailLoading" class="ubp-loading-box">Memuat sheet tanggal &amp; ACTUAL jadwal break...</div>
       <div v-else-if="detailError" class="ubp-alert is-err">⚠ {{ detailError }}</div>
-      <LabulWorkbookPreview
-        v-else-if="detailSchedule"
-        :sheets="detailSheets"
-        :entries="[]"
-        :sheets-only="true"
-        :hide-meta-chips="true"
-        :has-file="Boolean(detailSchedule.has_file)"
-        :downloading-file="downloadingId === detailSchedule.id"
-        @download-file="downloadOriginalFile(detailSchedule)"
-      >
-        <template #selector>
-          <select
-            v-model="selectedScheduleId"
-            class="ubp-select ubp-archive-sel"
-            @change="loadScheduleDetail(selectedScheduleId)"
+      <template v-else-if="detailSchedule">
+        <div v-if="detailSchedule.is_trashed" class="ubp-trash-banner">
+          <span>🗑 Item ini berada di <strong>Queue Sampah</strong> ({{ formatTrashLeft(detailSchedule) }} menuju hapus permanen).</span>
+          <button
+            type="button"
+            class="ubp-act-btn is-restore"
+            :disabled="restoringId === detailSchedule.id"
+            @click="restoreFromTrash(detailSchedule)"
           >
-            <option v-for="s in schedules" :key="'ps-' + s.id" :value="s.id">
-              {{ s.schedule_date }} — {{ s.title }} ({{ s.original_filename }})
-            </option>
-          </select>
-        </template>
-      </LabulWorkbookPreview>
+            {{ restoringId === detailSchedule.id ? 'Memulihkan...' : '♻ Pulihkan' }}
+          </button>
+        </div>
+        <LabulWorkbookPreview
+          :sheets="detailSheets"
+          :entries="[]"
+          :sheets-only="true"
+          :hide-meta-chips="true"
+          :has-file="Boolean(detailSchedule.has_file)"
+          :downloading-file="downloadingId === detailSchedule.id"
+          @download-file="downloadOriginalFile(detailSchedule)"
+        >
+          <template #selector>
+            <select
+              v-if="schedules.length > 0 && !detailSchedule.is_trashed"
+              v-model="selectedScheduleId"
+              class="ubp-select ubp-archive-sel"
+              @change="loadScheduleDetail(selectedScheduleId)"
+            >
+              <option v-for="s in schedules" :key="'ps-' + s.id" :value="s.id">
+                {{ s.schedule_date }} — {{ s.title }} ({{ s.original_filename }})
+              </option>
+            </select>
+            <span v-else class="ubp-det-pill">
+              📄 {{ detailSchedule.schedule_date }} — {{ detailSchedule.original_filename }}
+            </span>
+          </template>
+        </LabulWorkbookPreview>
+      </template>
     </div>
 
     <!-- SUB-TAB 4: ARSIP & UNDUH FILE ASLI -->
-    <div v-else class="ubp-card card">
+    <div v-else-if="activeSubTab === 'history'" class="ubp-card card">
       <div class="ubp-card-head">
         <div>
-          <h3 class="ubp-title">🕘 Arsip File Jadwal Break Harian ({{ filteredArchiveSchedules.length }})</h3>
-          <p class="ubp-sub">Seluruh file Excel yang pernah diunggah tersimpan di server agar dapat dipreview dan diunduh kembali kapan saja.</p>
+          <h3 class="ubp-title">🕘 Arsip Jadwal Break ({{ filteredArchiveSchedules.length }})</h3>
+          <p class="ubp-sub">
+            Retensi {{ retentionPolicy.active_days }} hari aktif &rarr; Queue Sampah {{ retentionPolicy.trash_days }} hari &rarr; hapus otomatis (file &amp; data).
+          </p>
         </div>
         <div class="ubp-head-controls">
           <input v-model="archiveSearch" type="text" placeholder="Cari tanggal, judul, nama file..." class="ubp-search-sm" />
-          <button type="button" class="ubp-btn-outline" @click="fetchSchedules" :disabled="loadingList">↻ Refresh</button>
+          <button type="button" class="ubp-btn-outline" @click="fetchSchedules" :disabled="loadingList">
+            {{ loadingList ? 'Memuat...' : '↻ Refresh' }}
+          </button>
+          <button
+            type="button"
+            class="ubp-btn-outline"
+            :disabled="runningRetention"
+            @click="runRetentionManual"
+            title="Jalankan pemeriksaan retensi 10 hari & hapus sampah 2 hari sekarang"
+          >
+            {{ runningRetention ? 'Memeriksa...' : '⏳ Cek Retensi' }}
+          </button>
         </div>
       </div>
 
       <div v-if="loadingList && schedules.length === 0" class="ubp-loading-box">Memuat arsip jadwal break...</div>
       <div v-else-if="filteredArchiveSchedules.length === 0" class="ubp-empty-box">
-        Belum ada arsip Jadwal Break Harian tersimpan.
+        Belum ada arsip Jadwal Break aktif. <template v-if="trashCount > 0">Periksa tab <strong>Queue Sampah ({{ trashCount }})</strong>.</template>
       </div>
       <div v-else class="ubp-table-scroll">
         <table class="ubp-table">
@@ -929,7 +1142,7 @@ onMounted(() => {
               <th>Tanggal</th>
               <th class="td-left">Dokumen &amp; File Asli</th>
               <th>Ringkasan Monitoring</th>
-              <th class="td-left">Pengunggah</th>
+              <th class="td-left">Pengunggah &amp; Retensi</th>
               <th style="text-align: right;">Aksi</th>
             </tr>
           </thead>
@@ -959,6 +1172,9 @@ onMounted(() => {
               <td class="td-left">
                 <div class="nm-main">{{ item.uploader_name }}</div>
                 <div class="nm-sub">{{ formatDateTimeId(item.created_at) }}</div>
+                <div class="ret-badge" :class="{ 'is-soon': (item.retention_days_left ?? 10) <= 2 }">
+                  ⏳ Retensi: {{ formatRetentionLeft(item) }}
+                </div>
               </td>
               <td style="text-align: right; white-space: nowrap;">
                 <div class="arc-actions">
@@ -979,7 +1195,104 @@ onMounted(() => {
                     :disabled="deletingId === item.id"
                     @click="promptDelete(item)"
                   >
-                    🗑 Hapus
+                    🗑 Sampah
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- SUB-TAB 5: QUEUE SAMPAH & RETENSI 2 HARI -->
+    <div v-else class="ubp-card card">
+      <div class="ubp-card-head">
+        <div>
+          <h3 class="ubp-title">🗑 Queue Sampah Jadwal Break ({{ filteredTrashSchedules.length }})</h3>
+          <p class="ubp-sub">
+            Otomatis menampung data &gt; {{ retentionPolicy.active_days }} hari atau hapus manual. File &amp; data terhapus permanen setelah {{ retentionPolicy.trash_days }} hari di sampah.
+          </p>
+        </div>
+        <div class="ubp-head-controls">
+          <input v-model="trashSearch" type="text" placeholder="Cari file di sampah..." class="ubp-search-sm" />
+          <button
+            type="button"
+            class="ubp-btn-outline"
+            :disabled="runningRetention"
+            @click="runRetentionManual"
+          >
+            {{ runningRetention ? 'Memeriksa...' : '⏳ Cek Retensi' }}
+          </button>
+          <button
+            v-if="trashSchedules.length > 0"
+            type="button"
+            class="ubp-btn-danger-outline"
+            @click="promptEmptyTrash"
+          >
+            🗑 Kosongkan Sampah
+          </button>
+        </div>
+      </div>
+
+      <div v-if="loadingTrash && trashSchedules.length === 0" class="ubp-loading-box">Memuat Queue Sampah...</div>
+      <div v-else-if="filteredTrashSchedules.length === 0" class="ubp-empty-box">
+        Queue Sampah kosong. Arsip jadwal break aktif otomatis masuk ke sini setelah {{ retentionPolicy.active_days }} hari.
+      </div>
+      <div v-else class="ubp-table-scroll">
+        <table class="ubp-table">
+          <thead>
+            <tr>
+              <th>Tanggal</th>
+              <th class="td-left">Dokumen &amp; File</th>
+              <th class="td-left">Masuk Sampah</th>
+              <th class="td-left">Hapus Permanen</th>
+              <th style="text-align: right;">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in filteredTrashSchedules" :key="'tr-' + item.id" class="is-off-row">
+              <td>
+                <span class="arc-date-pill">{{ item.schedule_date }}</span>
+                <div class="nm-sub">{{ item.date_label }}</div>
+              </td>
+              <td class="td-left">
+                <div class="arc-title">{{ item.title }}</div>
+                <div class="arc-file-meta">
+                  <span class="ubp-ext-badge">{{ getFileExtBadge(item.original_filename) }}</span>
+                  <span>{{ item.original_filename }}</span>
+                  <span>({{ formatFileSize(item.file_size) }})</span>
+                </div>
+              </td>
+              <td class="td-left">
+                <span class="mon-tag" :class="item.trash_source === 'auto_retention' ? 'is-break' : 'is-shift'">
+                  {{ item.trash_source === 'auto_retention' ? 'Otomatis 10 Hari' : 'Hapus Manual' }}
+                </span>
+                <div class="nm-sub">{{ formatDateTimeId(item.deleted_at) }}</div>
+                <div class="nm-sub">Oleh: {{ item.trashed_by_name || '-' }}</div>
+              </td>
+              <td class="td-left">
+                <div class="ret-badge is-danger">🗑 {{ formatTrashLeft(item) }}</div>
+                <div class="nm-sub">{{ formatDateTimeId(item.purge_after) }}</div>
+              </td>
+              <td style="text-align: right; white-space: nowrap;">
+                <div class="arc-actions">
+                  <button type="button" class="ubp-act-btn is-prev" @click="openPreviewFor(item.id)">📊 Preview</button>
+                  <button
+                    type="button"
+                    class="ubp-act-btn is-restore"
+                    :disabled="restoringId === item.id"
+                    @click="restoreFromTrash(item)"
+                  >
+                    {{ restoringId === item.id ? '...' : '♻ Pulihkan' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ubp-act-btn is-del"
+                    :disabled="forceDeletingId === item.id"
+                    @click="promptForceDelete(item)"
+                  >
+                    🗑 Hapus Permanen
                   </button>
                 </div>
               </td>
@@ -993,14 +1306,10 @@ onMounted(() => {
       :open="deleteDialog.open"
       mode="confirm"
       variant="danger"
-      title="Hapus Arsip Jadwal Break"
-      message="File Excel jadwal break harian ini akan dihapus permanen dan perubahan jadwal hariannya pada matriks naker akan dikembalikan."
-      :details="deleteDialog.target ? [
-        { label: 'Tanggal', value: deleteDialog.target.schedule_date },
-        { label: 'Judul', value: deleteDialog.target.title },
-        { label: 'File Asli', value: deleteDialog.target.original_filename },
-      ] : []"
-      confirm-text="Ya, Hapus Arsip"
+      :title="confirmModalProps.title"
+      :message="confirmModalProps.message"
+      :details="confirmModalProps.details"
+      :confirm-text="confirmModalProps.confirmText"
       cancel-text="Batal"
       :loading="deleteDialog.loading"
       @confirm="confirmDelete"
@@ -1013,21 +1322,21 @@ onMounted(() => {
 .ubp-wrap {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 .ubp-subnav-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 .ubp-subnav-tabs {
   display: inline-flex;
   flex-wrap: wrap;
-  gap: 6px;
-  padding: 5px;
-  border-radius: 12px;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 11px;
   background: #f1f5f9;
   border: 1px solid #e2e8f0;
 }
@@ -1035,14 +1344,19 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 13px;
+  padding: 7px 12px;
   border-radius: 8px;
   border: none;
   background: transparent;
   color: #475569;
-  font-size: 0.78rem;
+  font-size: 0.77rem;
   font-weight: 700;
   cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.ubp-subtab-btn:hover:not(.active) {
+  color: #0f172a;
+  background: rgba(255, 255, 255, 0.55);
 }
 .ubp-subtab-btn.active {
   background: #ffffff;
@@ -1050,9 +1364,9 @@ onMounted(() => {
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
 }
 .ubp-pill {
-  font-size: 0.68rem;
+  font-size: 0.67rem;
   font-weight: 800;
-  padding: 2px 7px;
+  padding: 1px 7px;
   border-radius: 999px;
   background: #e2e8f0;
   color: #334155;
@@ -1061,14 +1375,83 @@ onMounted(() => {
   background: #dbeafe;
   color: #1e40af;
 }
+.ubp-pill.is-warn {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.ubp-trash-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 0.78rem;
+}
+
+.ret-badge {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.67rem;
+  font-weight: 800;
+  background: #eff6ff;
+  color: #1e40af;
+  border: 1px solid #bfdbfe;
+}
+.ret-badge.is-soon {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fcd34d;
+}
+.ret-badge.is-danger {
+  background: #fee2e2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+.ubp-btn-danger-outline {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 12px;
+  margin: 0;
+  border-radius: 8px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.ubp-btn-danger-outline:hover {
+  background: #fee2e2;
+  border-color: #fca5a5;
+}
+
+.ubp-act-btn.is-restore {
+  color: #047857;
+  border-color: #a7f3d0;
+  background: #ecfdf5;
+}
 
 .ubp-alert {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 10px 14px;
+  padding: 9px 13px;
   border-radius: 10px;
-  font-size: 0.8rem;
+  font-size: 0.79rem;
   font-weight: 700;
 }
 .ubp-alert.is-ok { background: #ecfdf5; border: 1px solid #a7f3d0; color: #047857; }
@@ -1076,7 +1459,10 @@ onMounted(() => {
 .ubp-alert-x {
   background: transparent;
   border: none;
+  padding: 0 4px;
+  margin: 0;
   font-size: 1.1rem;
+  line-height: 1;
   cursor: pointer;
   color: inherit;
 }
@@ -1085,41 +1471,41 @@ onMounted(() => {
   background: #ffffff;
   border: 1px solid #e2e8f0;
   border-radius: 14px;
-  padding: 18px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 .ubp-card-head {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 10px;
 }
 .ubp-title {
   margin: 0;
-  font-size: 1.02rem;
+  font-size: 0.98rem;
   font-weight: 800;
   color: #0f172a;
 }
 .ubp-sub {
-  margin: 4px 0 0;
-  font-size: 0.77rem;
+  margin: 3px 0 0;
+  font-size: 0.76rem;
   color: #64748b;
-  max-width: 820px;
+  max-width: 760px;
 }
 .ubp-head-controls {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .ubp-form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px 12px;
 }
 .ubp-span-2 {
   grid-column: 1 / -1;
@@ -1127,13 +1513,14 @@ onMounted(() => {
 .ubp-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 .ubp-label {
-  font-size: 0.72rem;
+  font-size: 0.71rem;
   font-weight: 800;
   color: #334155;
   letter-spacing: 0.02em;
+  margin-bottom: 0;
 }
 .ubp-hint {
   font-weight: 600;
@@ -1143,25 +1530,33 @@ onMounted(() => {
 .ubp-select,
 .ubp-search,
 .ubp-search-sm {
-  height: 36px;
+  height: 34px;
+  margin: 0;
   padding: 0 10px;
   border-radius: 8px;
   border: 1px solid #cbd5e1;
-  font-size: 0.79rem;
+  font-size: 0.78rem;
   color: #0f172a;
   background: #ffffff;
 }
-.ubp-search { min-width: 220px; flex: 1; max-width: 340px; }
-.ubp-search-sm { min-width: 200px; }
-.ubp-archive-sel { max-width: 420px; font-weight: 700; }
+.ubp-input { width: 100%; }
+.ubp-select { width: auto; min-width: 145px; }
+.ubp-search { width: auto; min-width: 210px; flex: 1 1 220px; max-width: 340px; }
+.ubp-search-sm { width: auto; min-width: 200px; }
+.ubp-archive-sel { width: auto; min-width: 230px; max-width: 400px; font-weight: 700; }
 
 .ubp-dropzone {
   position: relative;
   border: 2px dashed #93c5fd;
-  border-radius: 12px;
+  border-radius: 11px;
   background: #f8fafc;
-  padding: 16px;
+  padding: 13px 14px;
   text-align: center;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.ubp-dropzone:hover {
+  border-color: #3b82f6;
+  background: #f0f9ff;
 }
 .ubp-file-input {
   position: absolute;
@@ -1424,23 +1819,39 @@ onMounted(() => {
 .ubp-actions-end {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .ubp-btn-primary {
-  padding: 10px 18px;
-  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 8px;
   border: none;
   background: #2563eb;
   color: #ffffff;
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   font-weight: 800;
   cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+.ubp-btn-primary:hover:not(:disabled) {
+  background: #1d4ed8;
 }
 .ubp-btn-primary:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
 .ubp-btn-outline {
-  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
   padding: 0 12px;
   border-radius: 8px;
   border: 1px solid #cbd5e1;
@@ -1449,6 +1860,16 @@ onMounted(() => {
   font-size: 0.76rem;
   font-weight: 700;
   cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.ubp-btn-outline:hover:not(:disabled) {
+  background: #f8fafc;
+  border-color: #94a3b8;
+}
+.ubp-btn-outline:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .arc-date-pill {
@@ -1478,16 +1899,29 @@ onMounted(() => {
 }
 .arc-actions {
   display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 5px;
 }
 .ubp-act-btn {
-  padding: 5px 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
   border-radius: 7px;
   border: 1px solid #cbd5e1;
   background: #ffffff;
   font-size: 0.72rem;
   font-weight: 700;
   cursor: pointer;
+  transition: filter 0.12s ease, background-color 0.12s ease;
+}
+.ubp-act-btn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+.ubp-act-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .ubp-act-btn.is-mon { color: #0f766e; border-color: #99f6e4; background: #f0fdfa; }
 .ubp-act-btn.is-prev { color: #1d4ed8; border-color: #bfdbfe; background: #eff6ff; }
@@ -1516,8 +1950,28 @@ onMounted(() => {
 .fs-badge-resign { background: #f1f5f9; color: #64748b; text-decoration: line-through; }
 
 @media (max-width: 768px) {
+  .ubp-card {
+    padding: 12px 13px;
+  }
   .ubp-form-grid {
     grid-template-columns: 1fr;
+  }
+  .ubp-head-controls,
+  .ubp-archive-sel,
+  .ubp-search,
+  .ubp-search-sm {
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+  }
+  .ubp-count-lbl {
+    margin-left: 0;
+  }
+  .ubp-actions-end {
+    justify-content: stretch;
+  }
+  .ubp-actions-end button {
+    flex: 1;
   }
 }
 </style>

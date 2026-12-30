@@ -1973,7 +1973,7 @@ onMounted(async () => {
 
 .my-break-strip {
   margin-top: 10px;
-  padding: 8px 11px;
+  padding: 7px 10px;
   border-radius: 10px;
   background: #f0fdfa;
   border: 1px solid #99f6e4;
@@ -2022,15 +2022,26 @@ onMounted(async () => {
 }
 
 .mbs-link {
-  font-size: 0.72rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid #99f6e4;
+  font-size: 0.71rem;
   font-weight: 800;
   color: #0f766e;
   text-decoration: none;
   margin-left: auto;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
 .mbs-link:hover {
-  text-decoration: underline;
+  background: #0f766e;
+  border-color: #0f766e;
+  color: #ffffff;
 }
 
 .mdc-top {

@@ -9,6 +9,7 @@ use App\Models\DailyBreakSchedule;
 use App\Models\User;
 use App\Services\CutiRuleService;
 use App\Services\DailyBreakImportService;
+use App\Services\DailyBreakRetentionService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -22,6 +23,7 @@ class DailyBreakScheduleController extends Controller
     public function __construct(
         private DailyBreakImportService $breakService,
         private CutiRuleService $ruleService,
+        private DailyBreakRetentionService $retentionService,
     ) {}
 
     private function isManager(?User $user): bool
@@ -31,37 +33,66 @@ class DailyBreakScheduleController extends Controller
 
     private function formatScheduleHeader(DailyBreakSchedule $schedule): array
     {
+        $now = Carbon::now();
         $dateStr = $schedule->schedule_date instanceof Carbon
             ? $schedule->schedule_date->format('Y-m-d')
             : (string)$schedule->schedule_date;
         $dateLabel = $dateStr ? Carbon::parse($dateStr)->locale('id')->translatedFormat('l, d F Y') : '-';
         $monthName = (DailyBreakImportService::MONTH_NAMES_ID[$schedule->bulan] ?? $schedule->bulan) . ' ' . $schedule->tahun;
 
+        $retainUntil = $schedule->retain_until
+            ?: ($schedule->created_at ? $schedule->created_at->copy()->addDays(DailyBreakSchedule::RETENTION_ACTIVE_DAYS) : null);
+        $retentionHoursLeft = ($retainUntil && !$schedule->trashed())
+            ? max(0, (int)ceil(max(0, $now->diffInSeconds($retainUntil, false)) / 3600))
+            : null;
+        $retentionDaysLeft = $retentionHoursLeft !== null
+            ? (int)ceil($retentionHoursLeft / 24)
+            : null;
+
+        $isTrashed = $schedule->trashed();
+        $purgeAfter = $schedule->purge_after;
+        $trashHoursLeft = ($isTrashed && $purgeAfter)
+            ? max(0, (int)ceil(max(0, $now->diffInSeconds($purgeAfter, false)) / 3600))
+            : null;
+
         return [
-            'id'                 => $schedule->id,
-            'title'              => $schedule->title,
-            'schedule_date'      => $dateStr,
-            'date_label'         => $dateLabel,
-            'tahun'              => (int)$schedule->tahun,
-            'bulan'              => (int)$schedule->bulan,
-            'day_num'            => (int)$schedule->day_num,
-            'month_name'         => $monthName,
-            'site'               => $schedule->site,
-            'source_sheet'       => $schedule->source_sheet,
-            'original_filename'  => $schedule->original_filename,
-            'mime_type'          => $schedule->mime_type,
-            'file_size'          => (int)($schedule->file_size ?? 0),
-            'has_file'           => (bool)($schedule->file_path && Storage::disk('local')->exists($schedule->file_path)),
-            'notes'              => $schedule->notes,
-            'total_nakers_count' => (int)$schedule->total_nakers_count,
-            'on_duty_count'      => (int)$schedule->on_duty_count,
-            'tukar_shift_count'  => (int)$schedule->tukar_shift_count,
-            'tukar_break_count'  => (int)$schedule->tukar_break_count,
-            'off_leave_count'    => (int)$schedule->off_leave_count,
-            'summary_meta'       => $schedule->summary_meta ?? null,
-            'uploader_name'      => $schedule->uploader?->name ?? 'Desk Control',
-            'created_at'         => $schedule->created_at?->toIso8601String(),
-            'updated_at'         => $schedule->updated_at?->toIso8601String(),
+            'id'                   => $schedule->id,
+            'title'                => $schedule->title,
+            'schedule_date'        => $dateStr,
+            'date_label'           => $dateLabel,
+            'tahun'                => (int)$schedule->tahun,
+            'bulan'                => (int)$schedule->bulan,
+            'day_num'              => (int)$schedule->day_num,
+            'month_name'           => $monthName,
+            'site'                 => $schedule->site,
+            'source_sheet'         => $schedule->source_sheet,
+            'original_filename'    => $schedule->original_filename,
+            'mime_type'            => $schedule->mime_type,
+            'file_size'            => (int)($schedule->file_size ?? 0),
+            'has_file'             => (bool)($schedule->file_path && Storage::disk('local')->exists($schedule->file_path)),
+            'notes'                => $schedule->notes,
+            'total_nakers_count'   => (int)$schedule->total_nakers_count,
+            'on_duty_count'        => (int)$schedule->on_duty_count,
+            'tukar_shift_count'    => (int)$schedule->tukar_shift_count,
+            'tukar_break_count'    => (int)$schedule->tukar_break_count,
+            'off_leave_count'      => (int)$schedule->off_leave_count,
+            'summary_meta'         => $schedule->summary_meta ?? null,
+            'uploader_name'        => $schedule->uploader?->name ?? 'Desk Control',
+            'retain_until'         => $retainUntil?->toIso8601String(),
+            'retention_days_left'  => $retentionDaysLeft,
+            'retention_hours_left' => $retentionHoursLeft,
+            'is_trashed'           => $isTrashed,
+            'trash_source'         => $schedule->trash_source,
+            'trashed_by_name'      => $isTrashed
+                ? ($schedule->trashed_by
+                    ? ($schedule->trashedByUser?->name ?? 'Desk Control')
+                    : ($schedule->trash_source === 'auto_retention' ? 'Sistem Retensi (10 Hari)' : 'Sistem'))
+                : null,
+            'deleted_at'           => $schedule->deleted_at?->toIso8601String(),
+            'purge_after'          => $purgeAfter?->toIso8601String(),
+            'trash_hours_left'     => $trashHoursLeft,
+            'created_at'           => $schedule->created_at?->toIso8601String(),
+            'updated_at'           => $schedule->updated_at?->toIso8601String(),
         ];
     }
 
@@ -129,6 +160,8 @@ class DailyBreakScheduleController extends Controller
             return response()->json(['message' => 'Hanya Desk Control (DC), SPV, atau Admin yang dapat mengakses arsip jadwal break.'], 403);
         }
 
+        $this->retentionService->runRetentionSweepIfDue();
+
         $query = DailyBreakSchedule::with('uploader:id,name,email,jabatan');
 
         if ($request->filled('tahun')) {
@@ -157,8 +190,74 @@ class DailyBreakScheduleController extends Controller
             ->values();
 
         return response()->json([
-            'success' => true,
-            'data'    => $items,
+            'success'          => true,
+            'data'             => $items,
+            'trash_count'      => DailyBreakSchedule::onlyTrashed()->count(),
+            'retention_policy' => [
+                'active_days' => DailyBreakSchedule::RETENTION_ACTIVE_DAYS,
+                'trash_days'  => DailyBreakSchedule::RETENTION_TRASH_DAYS,
+            ],
+        ]);
+    }
+
+    /**
+     * Daftar jadwal break yang berada dalam Queue Sampah (menunggu hapus permanen 2 hari).
+     */
+    public function trash(Request $request): JsonResponse
+    {
+        if (!$this->isManager($request->user())) {
+            return response()->json(['message' => 'Hanya Desk Control (DC), SPV, atau Admin yang dapat mengakses Queue Sampah jadwal break.'], 403);
+        }
+
+        $this->retentionService->runRetentionSweepIfDue();
+
+        $query = DailyBreakSchedule::onlyTrashed()
+            ->with(['uploader:id,name,email,jabatan', 'trashedByUser:id,name,email,jabatan']);
+
+        if ($request->filled('search')) {
+            $q = trim((string)$request->input('search'));
+            $query->where(function ($sub) use ($q) {
+                $sub->where('title', 'LIKE', "%{$q}%")
+                    ->orWhere('original_filename', 'LIKE', "%{$q}%")
+                    ->orWhere('site', 'LIKE', "%{$q}%")
+                    ->orWhere('notes', 'LIKE', "%{$q}%");
+            });
+        }
+
+        $items = $query->orderBy('purge_after')
+            ->orderByDesc('deleted_at')
+            ->orderByDesc('id')
+            ->get()
+            ->map(fn(DailyBreakSchedule $s) => $this->formatScheduleHeader($s))
+            ->values();
+
+        return response()->json([
+            'success'          => true,
+            'data'             => $items,
+            'trash_count'      => $items->count(),
+            'retention_policy' => [
+                'active_days' => DailyBreakSchedule::RETENTION_ACTIVE_DAYS,
+                'trash_days'  => DailyBreakSchedule::RETENTION_TRASH_DAYS,
+            ],
+        ]);
+    }
+
+    /**
+     * Jalankan pemeriksaan & eksekusi retensi (10 hari -> Queue Sampah, 2 hari di sampah -> hapus permanen) secara manual.
+     */
+    public function runRetention(Request $request): JsonResponse
+    {
+        if (!$this->isManager($request->user())) {
+            return response()->json(['message' => 'Hanya Desk Control (DC), SPV, atau Admin yang dapat menjalankan retensi jadwal break.'], 403);
+        }
+
+        $sweep = $this->retentionService->runRetentionSweep();
+
+        return response()->json([
+            'success'     => true,
+            'message'     => "Pemeriksaan retensi selesai: {$sweep['moved_to_trash']} dipindah ke Queue Sampah, {$sweep['purged_permanently']} dihapus permanen.",
+            'sweep'       => $sweep,
+            'trash_count' => DailyBreakSchedule::onlyTrashed()->count(),
         ]);
     }
 
@@ -266,6 +365,7 @@ class DailyBreakScheduleController extends Controller
             'sheets_data'        => $parsed['sheets'] ?? null,
             'summary_meta'       => $parsed['summary_meta'] ?? null,
             'uploaded_by'        => $user->id,
+            'retain_until'       => Carbon::now()->addDays(DailyBreakSchedule::RETENTION_ACTIVE_DAYS),
         ]);
 
         $this->breakService->persistEntries($record, $parsed['entries']);
@@ -357,7 +457,8 @@ class DailyBreakScheduleController extends Controller
     }
 
     /**
-     * Hapus arsip Jadwal Break Harian beserta filenya.
+     * Pindahkan arsip Jadwal Break Harian ke Queue Sampah (retensi 2 hari),
+     * atau hapus permanen langsung apabila ?force=1.
      */
     public function destroy(Request $request, DailyBreakSchedule $dailyBreakSchedule): JsonResponse
     {
@@ -365,16 +466,87 @@ class DailyBreakScheduleController extends Controller
             return response()->json(['message' => 'Hanya Desk Control (DC), SPV, atau Admin yang berhak menghapus Jadwal Break.'], 403);
         }
 
-        if ($dailyBreakSchedule->file_path && Storage::disk('local')->exists($dailyBreakSchedule->file_path)) {
-            Storage::disk('local')->delete($dailyBreakSchedule->file_path);
+        $title = $dailyBreakSchedule->title;
+        if ($request->boolean('force')) {
+            $this->retentionService->forcePurge($dailyBreakSchedule);
+            return response()->json([
+                'success'     => true,
+                'purged'      => true,
+                'trash_count' => DailyBreakSchedule::onlyTrashed()->count(),
+                'message'     => "Arsip Jadwal Break '{$title}' dan file aslinya dihapus permanen.",
+            ]);
+        }
+
+        $trashed = $this->retentionService->moveToTrash($dailyBreakSchedule, 'manual', $request->user()?->id);
+
+        return response()->json([
+            'success'     => true,
+            'purged'      => false,
+            'data'        => $this->formatScheduleHeader($trashed),
+            'trash_count' => DailyBreakSchedule::onlyTrashed()->count(),
+            'message'     => "Arsip '{$title}' dipindahkan ke Queue Sampah (otomatis terhapus permanen setelah 2 hari).",
+        ]);
+    }
+
+    /**
+     * Pulihkan Jadwal Break dari Queue Sampah menjadi arsip aktif kembali.
+     */
+    public function restore(Request $request, DailyBreakSchedule $dailyBreakSchedule): JsonResponse
+    {
+        if (!$this->isManager($request->user())) {
+            return response()->json(['message' => 'Hanya Desk Control (DC), SPV, atau Admin yang berhak memulihkan Jadwal Break.'], 403);
+        }
+
+        if ($dailyBreakSchedule->trashed()) {
+            $dailyBreakSchedule = $this->retentionService->restoreFromTrash($dailyBreakSchedule);
+        }
+        $dailyBreakSchedule->load('uploader:id,name,email,jabatan');
+
+        return response()->json([
+            'success'     => true,
+            'data'        => $this->formatScheduleHeader($dailyBreakSchedule),
+            'trash_count' => DailyBreakSchedule::onlyTrashed()->count(),
+            'message'     => "Arsip '{$dailyBreakSchedule->title}' berhasil dipulihkan dari Queue Sampah.",
+        ]);
+    }
+
+    /**
+     * Hapus permanen satu item Jadwal Break dari Queue Sampah (hapus file upload & seluruh data break).
+     */
+    public function forceDestroy(Request $request, DailyBreakSchedule $dailyBreakSchedule): JsonResponse
+    {
+        if (!$this->isManager($request->user())) {
+            return response()->json(['message' => 'Hanya Desk Control (DC), SPV, atau Admin yang berhak menghapus permanen Jadwal Break.'], 403);
         }
 
         $title = $dailyBreakSchedule->title;
-        $dailyBreakSchedule->delete();
+        $this->retentionService->forcePurge($dailyBreakSchedule);
 
         return response()->json([
-            'success' => true,
-            'message' => "Arsip Jadwal Break '{$title}' berhasil dihapus.",
+            'success'     => true,
+            'trash_count' => DailyBreakSchedule::onlyTrashed()->count(),
+            'message'     => "Arsip '{$title}' beserta file Excel dan data break-nya dihapus permanen.",
+        ]);
+    }
+
+    /**
+     * Kosongkan seluruh Queue Sampah secara manual (hapus permanen semua file & data di sampah).
+     */
+    public function emptyTrash(Request $request): JsonResponse
+    {
+        if (!$this->isManager($request->user())) {
+            return response()->json(['message' => 'Hanya Desk Control (DC), SPV, atau Admin yang berhak mengosongkan Queue Sampah.'], 403);
+        }
+
+        $purgedCount = $this->retentionService->emptyTrash();
+
+        return response()->json([
+            'success'      => true,
+            'purged_count' => $purgedCount,
+            'trash_count'  => 0,
+            'message'      => $purgedCount > 0
+                ? "Queue Sampah berhasil dikosongkan ({$purgedCount} arsip & file dihapus permanen)."
+                : 'Queue Sampah sudah kosong.',
         ]);
     }
 
@@ -388,6 +560,8 @@ class DailyBreakScheduleController extends Controller
         if (!$user) {
             return response()->json(['message' => 'Unauthenticated.'], 401);
         }
+
+        $this->retentionService->runRetentionSweepIfDue();
 
         $nowWib = Carbon::now('Asia/Jakarta');
         $todayStr = $nowWib->format('Y-m-d');
