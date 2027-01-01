@@ -57,7 +57,7 @@ class UserController extends Controller
     {
         $validated = $request->validate([
             'name'        => 'required|string|max:255',
-            'email'       => 'required|string|email|max:255|unique:users',
+            'email'       => 'nullable|string|max:255',
             'password'    => 'required|string|min:5',
             'gender'      => 'nullable|string|max:30',
             'jabatan'     => 'nullable|string|max:255',
@@ -67,14 +67,37 @@ class UserController extends Controller
             'role'        => 'nullable|string|in:Admin,SPV,DC,Management,TS,Agent,Non-CSO'
         ]);
 
+        $cleanName = trim($validated['name']);
+        $rawEmail = strtolower(trim((string)($validated['email'] ?? '')));
+
+        if ($rawEmail === '') {
+            $reserved = User::pluck('id', 'email')
+                ->mapWithKeys(fn ($id, $e) => [strtolower(trim((string)$e)) => (int)$id])
+                ->all();
+            $finalEmail = $this->ruleService->generateUniqueEmailFromName($cleanName, $reserved);
+        } else {
+            if (!str_contains($rawEmail, '@')) {
+                $localPart = preg_replace('/[^a-z0-9._\-]/', '', str_replace(' ', '.', $rawEmail));
+                $finalEmail = ($localPart !== '' ? $localPart : $this->ruleService->generateAccountLocalFromName($cleanName)) . '@ts.internal';
+            } else {
+                $finalEmail = $rawEmail;
+            }
+            if (!filter_var($finalEmail, FILTER_VALIDATE_EMAIL) && !str_ends_with($finalEmail, '@ts.internal')) {
+                return response()->json(['message' => 'Format Account / Email tidak valid.'], 422);
+            }
+            if (User::whereRaw('LOWER(email) = ?', [$finalEmail])->exists()) {
+                return response()->json(['message' => "Account / Email {$finalEmail} sudah terdaftar."], 422);
+            }
+        }
+
         $cleanGender = $this->ruleService->normalizeGender($validated['gender'] ?? null);
         $cleanJabatan = isset($validated['jabatan']) && $this->ruleService->hasOperationalLayanan($validated['jabatan'])
             ? trim((string)$validated['jabatan'])
             : null;
 
         $user = User::create([
-            'name'        => trim($validated['name']),
-            'email'       => strtolower(trim($validated['email'])),
+            'name'        => $cleanName,
+            'email'       => $finalEmail,
             'password'    => Hash::make($validated['password']),
             'gender'      => $cleanGender,
             'jabatan'     => $cleanJabatan,
@@ -193,19 +216,56 @@ class UserController extends Controller
     }
 
     /**
-     * Generate standard SIP format from person's name (e.g. "GUSTIAN VICKY HERNANDY" -> "GUSTIAN.HERNANDY")
+     * Generate standard account local-part from person's name:
+     * 1 word -> word, >= 2 words -> first.last
      */
     private function generateSipFromName(string $name): string
     {
-        $parts = preg_split('/[\s\.\'\-]+/', trim($name));
-        $parts = array_values(array_filter($parts));
-        if (empty($parts)) return 'USER';
-        if (count($parts) === 1) return strtoupper($parts[0]);
-        return strtoupper($parts[0] . '.' . $parts[count($parts) - 1]);
+        return strtoupper($this->ruleService->generateAccountLocalFromName($name));
+    }
+
+    /**
+     * Deteksi peran kolom header plottingan secara fleksibel untuk template Excel/CSV yang sering berubah format.
+     */
+    private function detectImportHeaderColumn(string $rawHeader): ?string
+    {
+        $val = strtoupper(preg_replace('/\s+/', ' ', trim($rawHeader)));
+        if ($val === '') {
+            return null;
+        }
+        if (in_array($val, ['NAMA', 'NAME', 'NAMA LENGKAP', 'NAMA NAKER', 'NAMA PEGAWAI', 'NAMA KARYAWAN', 'NAMA AGENT', 'NAMA PETUGAS', 'FULL NAME'], true)) {
+            return 'nama';
+        }
+        if (in_array($val, ['JK', 'L/P', 'GENDER', 'JENIS KELAMIN', 'KELAMIN'], true)) {
+            return 'jk';
+        }
+        if (in_array($val, ['LAYANAN', 'JABATAN', 'KANAL', 'DIVISI', 'UNIT', 'BAGIAN', 'PENEMPATAN', 'POSISI', 'BIDANG'], true)) {
+            return 'layanan';
+        }
+        if (in_array($val, ['SIP', 'ACCOUNT', 'AKUN', 'EMAIL', 'USERNAME', 'USER', 'USERNAME SIP'], true)) {
+            return 'account';
+        }
+        if (in_array($val, ['PASSWORD', 'PASS'], true)) {
+            return 'password';
+        }
+        if (in_array($val, ['TMT', 'TANGGAL MASUK', 'TGL MASUK', 'JOIN DATE', 'JOIN_DATE', 'MULAI KERJA', 'TANGGAL BERGABUNG', 'TGL BERGABUNG'], true)) {
+            return 'join_date';
+        }
+        if (in_array($val, ['FINGER', 'NO AKUN FINGER', 'NO FINGER', 'FINGER ID', 'ID FINGER', 'ABSEN'], true)) {
+            return 'finger_id';
+        }
+        if (in_array($val, ['TEAM LEADER', 'TL', 'TEAM_LEADER', 'ATASAN', 'SPV / TL'], true)) {
+            return 'team_leader';
+        }
+        if (in_array($val, ['STATUS', 'KETERANGAN', 'STATUS NAKER', 'KEAKTIFAN'], true)) {
+            return 'status';
+        }
+        return null;
     }
 
     /**
      * Normalisasi account, email, role, TL, dan finger untuk satu baris import naker (Excel/CSV).
+     * Akun selalu mengacu pada Nama (depan.belakang; untuk >2 kata ambil depan & belakang) agar tahan perubahan template.
      */
     private function buildNormalizedImportRow(
         string $name,
@@ -218,20 +278,18 @@ class UserController extends Controller
         string $teamLeader,
         string $statusText = ''
     ): ?array {
-        $cleanName = trim($name);
-        if ($cleanName === '' || strtoupper($cleanName) === 'NAMA') {
+        $cleanName = preg_replace('/\s+/', ' ', trim($name));
+        $upperName = strtoupper($cleanName);
+        if (
+            $cleanName === ''
+            || in_array($upperName, ['NAMA', 'NAME', 'NAMA LENGKAP', 'NAMA NAKER', 'NAMA PEGAWAI', 'NAMA KARYAWAN', 'NAMA AGENT'], true)
+        ) {
             return null;
         }
 
-        $accountInput = trim($rawAccount) !== '' ? trim($rawAccount) : $this->generateSipFromName($cleanName);
-        if (str_contains($accountInput, '@')) {
-            $parts = explode('@', $accountInput, 2);
-            $localPart = preg_replace('/[^a-zA-Z0-9._\-]/', '', str_replace(' ', '_', $parts[0]));
-            $email = strtolower($localPart) . '@' . trim($parts[1]);
-        } else {
-            $localPart = preg_replace('/[^a-zA-Z0-9._\-]/', '', str_replace(' ', '.', $accountInput));
-            $email = strtolower($localPart) . '@ts.internal';
-        }
+        // Acuan akun standar selalu dari Nama (depan & belakang), abaikan kolom SIP/ACCOUNT template yang berubah-ubah.
+        $localPart = $this->ruleService->generateAccountLocalFromName($cleanName);
+        $email = $localPart . '@ts.internal';
 
         if (empty($email) || strlen($email) < 3) {
             return null;
@@ -477,7 +535,7 @@ class UserController extends Controller
 
     /**
      * Parse Excel (.xlsx, .xls) file into structured naker records.
-     * Supports multi-sheet template with 'DATA CA' SIP scorecard mapping & main plotting sheet.
+     * Supports changing template layouts & multi-sheet workbooks; accounts always follow Nama.
      */
     private function parseExcelFile(string $filePath, string $ext = 'xlsx'): array
     {
@@ -486,74 +544,52 @@ class UserController extends Controller
             return [];
         }
 
-        // 1. Build SIP lookup map from any sheet that contains SIP & NAMA (e.g. 'DATA CA')
-        $sipMap = [];
-        foreach ($sheets as $rows) {
-            $namaCol = null;
-            $sipCol = null;
-            $scanRows = min(3, count($rows));
-
-            for ($r = 0; $r < $scanRows; $r++) {
-                foreach ($rows[$r] as $cIdx => $rawCell) {
-                    $val = strtoupper(trim((string)$rawCell));
-                    if ($val === 'NAMA' || $val === 'NAME') $namaCol = $cIdx;
-                    if (in_array($val, ['SIP', 'ACCOUNT', 'AKUN', 'USERNAME', 'USERNAME SIP'])) $sipCol = $cIdx;
-                }
-                if ($namaCol !== null && $sipCol !== null) break;
-            }
-
-            if ($namaCol !== null && $sipCol !== null) {
-                for ($r = 1, $total = count($rows); $r < $total; $r++) {
-                    $n = trim((string)($rows[$r][$namaCol] ?? ''));
-                    $s = trim((string)($rows[$r][$sipCol] ?? ''));
-                    if ($n !== '' && $s !== '') {
-                        $sipMap[strtoupper($n)] = $s;
-                    }
-                }
-            }
-        }
-
-        // 2. Locate main plotting sheet (sheet containing NAMA and LAYANAN/JABATAN)
+        // 1. Locate main plotting sheet (sheet containing NAMA and LAYANAN/JABATAN header within top 15 rows)
         $targetRows = null;
+        $fallbackNamaSheet = null;
         foreach ($sheets as $rows) {
-            $scanRows = min(3, count($rows));
+            $scanRows = min(15, count($rows));
             for ($r = 0; $r < $scanRows; $r++) {
-                $headers = [];
+                $hasNama = false;
+                $hasLayanan = false;
                 foreach ($rows[$r] as $rawCell) {
-                    $val = strtoupper(trim((string)$rawCell));
-                    if ($val !== '') $headers[] = $val;
+                    $detected = $this->detectImportHeaderColumn((string)$rawCell);
+                    if ($detected === 'nama') $hasNama = true;
+                    if ($detected === 'layanan') $hasLayanan = true;
                 }
-                if (in_array('NAMA', $headers) && (in_array('LAYANAN', $headers) || in_array('JABATAN', $headers))) {
+                if ($hasNama && $hasLayanan) {
                     $targetRows = $rows;
                     break 2;
+                }
+                if ($hasNama && $fallbackNamaSheet === null) {
+                    $fallbackNamaSheet = $rows;
                 }
             }
         }
         if ($targetRows === null) {
-            $targetRows = $sheets[0];
+            $targetRows = $fallbackNamaSheet ?? $sheets[0];
         }
 
-        // 3. Detect column indices in target sheet
+        // 2. Detect column indices in target sheet flexibly
         $colMap = ['nama' => null, 'jk' => null, 'layanan' => null, 'account' => null, 'password' => null, 'join_date' => null, 'finger_id' => null, 'team_leader' => null, 'status' => null];
         $headerRowIdx = 0;
-        $maxHeaderScan = min(5, count($targetRows));
+        $maxHeaderScan = min(15, count($targetRows));
         for ($r = 0; $r < $maxHeaderScan; $r++) {
+            $rowColMap = ['nama' => null, 'jk' => null, 'layanan' => null, 'account' => null, 'password' => null, 'join_date' => null, 'finger_id' => null, 'team_leader' => null, 'status' => null];
             foreach ($targetRows[$r] as $cIdx => $rawCell) {
-                $val = strtoupper(trim((string)$rawCell));
-                if ($val === 'NAMA' || $val === 'NAME') { $colMap['nama'] = $cIdx; $headerRowIdx = $r; }
-                if (in_array($val, ['JK', 'GENDER', 'JENIS KELAMIN'])) $colMap['jk'] = $cIdx;
-                if (in_array($val, ['LAYANAN', 'JABATAN', 'KANAL'])) $colMap['layanan'] = $cIdx;
-                if (in_array($val, ['SIP', 'ACCOUNT', 'AKUN', 'EMAIL', 'USERNAME', 'USERNAME SIP'])) $colMap['account'] = $cIdx;
-                if (in_array($val, ['PASSWORD', 'PASS'])) $colMap['password'] = $cIdx;
-                if (in_array($val, ['TMT', 'TANGGAL MASUK', 'TGL MASUK', 'JOIN DATE', 'JOIN_DATE', 'MULAI KERJA', 'TANGGAL BERGABUNG'])) $colMap['join_date'] = $cIdx;
-                if (in_array($val, ['FINGER', 'NO AKUN FINGER', 'NO FINGER', 'FINGER ID', 'ID FINGER'])) $colMap['finger_id'] = $cIdx;
-                if (in_array($val, ['TEAM LEADER', 'TL', 'TEAM_LEADER'])) $colMap['team_leader'] = $cIdx;
-                if (in_array($val, ['STATUS', 'KETERANGAN', 'STATUS NAKER', 'KEAKTIFAN'])) $colMap['status'] = $cIdx;
+                $detected = $this->detectImportHeaderColumn((string)$rawCell);
+                if ($detected !== null && $rowColMap[$detected] === null) {
+                    $rowColMap[$detected] = $cIdx;
+                }
             }
-            if ($colMap['nama'] !== null) break;
+            if ($rowColMap['nama'] !== null) {
+                $colMap = $rowColMap;
+                $headerRowIdx = $r;
+                break;
+            }
         }
 
-        // Fallbacks (B, C, D -> index 1, 2, 3)
+        // Fallbacks (B, C, D -> index 1, 2, 3) jika tanpa header eksplisit
         if ($colMap['nama'] === null) $colMap['nama'] = 1;
         if ($colMap['jk'] === null) $colMap['jk'] = 2;
         if ($colMap['layanan'] === null) $colMap['layanan'] = 3;
@@ -562,26 +598,21 @@ class UserController extends Controller
         for ($r = $headerRowIdx + 1, $total = count($targetRows); $r < $total; $r++) {
             $row = $targetRows[$r];
             $nama = trim((string)($row[$colMap['nama']] ?? ''));
-            if ($nama === '' || strtoupper($nama) === 'NAMA') continue;
+            if ($nama === '') continue;
 
             $gender = $colMap['jk'] !== null ? trim((string)($row[$colMap['jk']] ?? '')) : '';
             $layanan = $colMap['layanan'] !== null ? trim((string)($row[$colMap['layanan']] ?? '')) : '';
-            $customAccount = $colMap['account'] !== null ? trim((string)($row[$colMap['account']] ?? '')) : '';
             $customPassword = $colMap['password'] !== null ? trim((string)($row[$colMap['password']] ?? '')) : '';
             $rawJoinDate = $colMap['join_date'] !== null ? ($row[$colMap['join_date']] ?? null) : null;
             $fingerId = $colMap['finger_id'] !== null ? trim((string)($row[$colMap['finger_id']] ?? '')) : '';
             $teamLeader = $colMap['team_leader'] !== null ? trim((string)($row[$colMap['team_leader']] ?? '')) : '';
             $statusText = $colMap['status'] !== null ? trim((string)($row[$colMap['status']] ?? '')) : '';
 
-            $rawAccount = $customAccount !== ''
-                ? $customAccount
-                : ($sipMap[strtoupper($nama)] ?? '');
-
             $normalized = $this->buildNormalizedImportRow(
                 $nama,
                 $gender,
                 $layanan,
-                $rawAccount,
+                '',
                 $customPassword,
                 $rawJoinDate,
                 $fingerId,
@@ -630,33 +661,61 @@ class UserController extends Controller
             rewind($handle);
         }
 
-        $parsedUsers = [];
-        $isFirstLine = true;
-        $map = ['name' => -1, 'gender' => -1, 'jabatan' => -1, 'account' => -1, 'password' => -1, 'join_date' => -1, 'finger_id' => -1, 'team_leader' => -1, 'status' => -1];
-
+        $allRows = [];
         while (($row = fgetcsv($handle, 10000, $delimiter)) !== false) {
-            if (empty(array_filter($row))) continue;
+            if (empty(array_filter($row, fn ($c) => trim((string)$c) !== ''))) {
+                continue;
+            }
+            $allRows[] = $row;
+        }
+        fclose($handle);
 
-            if ($isFirstLine) {
-                $isFirstLine = false;
-                $firstCell = strtoupper(trim($row[0] ?? ''));
-                if ($firstCell === 'NO' || !is_numeric($firstCell)) {
-                    foreach ($row as $idx => $colName) {
-                        $col = strtoupper(trim($colName));
-                        if ($col === 'NAMA' || $col === 'NAME') $map['name'] = $idx;
-                        elseif (in_array($col, ['JK', 'GENDER', 'JENIS KELAMIN'])) $map['gender'] = $idx;
-                        elseif (in_array($col, ['LAYANAN', 'JABATAN', 'ROLE', 'KANAL'])) $map['jabatan'] = $idx;
-                        elseif (in_array($col, ['SIP', 'ACCOUNT', 'AKUN', 'EMAIL', 'USERNAME', 'USER', 'USERNAME SIP'])) $map['account'] = $idx;
-                        elseif (in_array($col, ['PASSWORD', 'PASS'])) $map['password'] = $idx;
-                        elseif (in_array($col, ['TMT', 'TANGGAL MASUK', 'TGL MASUK', 'JOIN DATE', 'JOIN_DATE', 'MULAI KERJA', 'TANGGAL BERGABUNG'])) $map['join_date'] = $idx;
-                        elseif (in_array($col, ['FINGER', 'NO AKUN FINGER', 'NO FINGER', 'FINGER ID', 'ID FINGER'])) $map['finger_id'] = $idx;
-                        elseif (in_array($col, ['TEAM LEADER', 'TL', 'TEAM_LEADER'])) $map['team_leader'] = $idx;
-                        elseif (in_array($col, ['STATUS', 'KETERANGAN', 'STATUS NAKER', 'KEAKTIFAN'])) $map['status'] = $idx;
+        $map = ['name' => -1, 'gender' => -1, 'jabatan' => -1, 'account' => -1, 'password' => -1, 'join_date' => -1, 'finger_id' => -1, 'team_leader' => -1, 'status' => -1];
+        $aliasToCsvMap = [
+            'nama' => 'name',
+            'jk' => 'gender',
+            'layanan' => 'jabatan',
+            'account' => 'account',
+            'password' => 'password',
+            'join_date' => 'join_date',
+            'finger_id' => 'finger_id',
+            'team_leader' => 'team_leader',
+            'status' => 'status',
+        ];
+
+        $headerRowIdx = null;
+        $scanLimit = min(15, count($allRows));
+        for ($i = 0; $i < $scanLimit; $i++) {
+            $candidateMap = ['name' => -1, 'gender' => -1, 'jabatan' => -1, 'account' => -1, 'password' => -1, 'join_date' => -1, 'finger_id' => -1, 'team_leader' => -1, 'status' => -1];
+            foreach ($allRows[$i] as $idx => $colName) {
+                $detected = $this->detectImportHeaderColumn((string)$colName);
+                if ($detected !== null && isset($aliasToCsvMap[$detected])) {
+                    $mKey = $aliasToCsvMap[$detected];
+                    if ($candidateMap[$mKey] === -1) {
+                        $candidateMap[$mKey] = $idx;
                     }
-                    continue;
                 }
             }
+            if ($candidateMap['name'] !== -1) {
+                $map = $candidateMap;
+                $headerRowIdx = $i;
+                break;
+            }
+        }
 
+        $startIdx = 0;
+        if ($headerRowIdx !== null) {
+            $startIdx = $headerRowIdx + 1;
+        } elseif (!empty($allRows)) {
+            $firstCell = strtoupper(trim((string)($allRows[0][0] ?? '')));
+            if ($firstCell === 'NO' || !is_numeric($firstCell)) {
+                $startIdx = 1;
+            }
+        }
+
+        $parsedUsers = [];
+        for ($rIdx = $startIdx, $totalRows = count($allRows); $rIdx < $totalRows; $rIdx++) {
+            $row = $allRows[$rIdx];
             $name = ''; $gender = ''; $jabatan = ''; $account = ''; $password = ''; $rawJoinDate = null; $fingerId = ''; $teamLeader = ''; $statusText = '';
 
             if ($map['name'] !== -1) {
@@ -701,7 +760,6 @@ class UserController extends Controller
                 $parsedUsers[] = $normalized;
             }
         }
-        fclose($handle);
 
         return $parsedUsers;
     }
@@ -739,18 +797,28 @@ class UserController extends Controller
             return response()->json(['message' => 'Tidak ada data tenaga kerja yang valid ditemukan pada template.'], 422);
         }
 
-        // Fetch existing users and index by LOWER(TRIM(name)) AND LOWER(email)
+        // Index existing users purely by normalized Nama (plus apostrophe-tolerant key) to avoid colliding different people who share first+last name
         $existingUsers = User::with('roles')->get();
         $byName = [];
-        $byEmail = [];
+        $byCleanNameKey = [];
+        $ambiguousCleanKeys = [];
+        $usedEmails = [];
         foreach ($existingUsers as $u) {
-            $norm = strtolower(preg_replace('/\s+/', ' ', trim($u->name)));
-            if (!empty($norm)) {
+            $norm = $this->ruleService->normalizeName($u->name);
+            if ($norm !== '') {
                 $byName[$norm] = $u;
             }
+            $cleanKey = $this->ruleService->normalizeNameKey($u->name);
+            if ($cleanKey !== '') {
+                if (isset($byCleanNameKey[$cleanKey])) {
+                    $ambiguousCleanKeys[$cleanKey] = true;
+                } else {
+                    $byCleanNameKey[$cleanKey] = $u;
+                }
+            }
             $e = strtolower(trim($u->email));
-            if (!empty($e)) {
-                $byEmail[$e] = $u;
+            if ($e !== '') {
+                $usedEmails[$e] = (int)$u->id;
             }
         }
 
@@ -767,19 +835,18 @@ class UserController extends Controller
         $newCount = 0;
 
         foreach ($result as &$row) {
-            $lowerEmail = strtolower(trim($row['email']));
-            $normName   = strtolower(preg_replace('/\s+/', ' ', trim($row['name'])));
+            $normName = $this->ruleService->normalizeName($row['name']);
+            $cleanNameKey = $this->ruleService->normalizeNameKey($row['name']);
 
             $existingUser = null;
             $matchedBy = null;
 
-            // Prioritaskan pencocokan nama lengkap (identitas fisik naker)
-            if (isset($byName[$normName])) {
+            if ($normName !== '' && isset($byName[$normName])) {
                 $existingUser = $byName[$normName];
                 $matchedBy = 'name';
-            } elseif (isset($byEmail[$lowerEmail])) {
-                $existingUser = $byEmail[$lowerEmail];
-                $matchedBy = 'email';
+            } elseif ($cleanNameKey !== '' && empty($ambiguousCleanKeys[$cleanNameKey]) && isset($byCleanNameKey[$cleanNameKey])) {
+                $existingUser = $byCleanNameKey[$cleanNameKey];
+                $matchedBy = 'name';
             }
 
             if ($existingUser) {
@@ -859,6 +926,9 @@ class UserController extends Controller
                 $row['exists'] = false;
                 $row['is_spv'] = false;
                 $row['matched_by'] = null;
+                $uniqueNewEmail = $this->ruleService->generateUniqueEmailFromName($row['name'], $usedEmails);
+                $row['email'] = $uniqueNewEmail;
+                $row['account'] = explode('@', $uniqueNewEmail)[0];
                 $row['prev_role'] = null;
                 $row['prev_jabatan'] = null;
                 $row['is_layanan_changed'] = false;
@@ -1263,6 +1333,23 @@ class UserController extends Controller
             $batchMonth = (int)$batch->bulan;
             $periodLabel = $batch->period_label;
 
+            $batchUsers = User::with('roles')->get();
+            $usersByNormName = [];
+            $usersByCleanKey = [];
+            $ambiguousCleanKeys = [];
+            $reservedEmails = [];
+            foreach ($batchUsers as $existingU) {
+                $n = $this->ruleService->normalizeName($existingU->name);
+                if ($n !== '') $usersByNormName[$n] = $existingU;
+                $ck = $this->ruleService->normalizeNameKey($existingU->name);
+                if ($ck !== '') {
+                    if (isset($usersByCleanKey[$ck])) $ambiguousCleanKeys[$ck] = true;
+                    else $usersByCleanKey[$ck] = $existingU;
+                }
+                $em = strtolower(trim((string)$existingU->email));
+                if ($em !== '') $reservedEmails[$em] = (int)$existingU->id;
+            }
+
             $count = 0;
             $updatedCount = 0;
             $insertedCount = 0;
@@ -1270,26 +1357,32 @@ class UserController extends Controller
             $resignedCount = 0;
 
             foreach ($request->input('users') as $userData) {
-                $email = strtolower(trim($userData['email']));
-                $rawName = trim($userData['name']);
-                $normName = strtolower(preg_replace('/\s+/', ' ', $rawName));
+                $rawEmailInput = strtolower(trim((string)($userData['email'] ?? '')));
+                $rawName = preg_replace('/\s+/', ' ', trim($userData['name']));
+                $normName = $this->ruleService->normalizeName($rawName);
+                $cleanNameKey = $this->ruleService->normalizeNameKey($rawName);
                 $isResignRow = filter_var($userData['is_resign_row'] ?? false, FILTER_VALIDATE_BOOLEAN)
                     || strtoupper(trim((string)($userData['jabatan'] ?? ''))) === 'RESIGN';
 
-                // 1. Cari user existing: utamakan Nama Lengkap (identitas fisik utama), lalu fallback ke Email
-                $user = User::with('roles')
-                    ->whereRaw('LOWER(TRIM(name)) = ?', [$normName])
-                    ->orWhereRaw('LOWER(email) = ?', [$email])
-                    ->first();
+                // 1. Cari user existing secara ketat berdasarkan Nama Lengkap (tahan perubahan template SIP/Email & cegah tabrakan depan.belakang)
+                $user = $usersByNormName[$normName]
+                    ?? (empty($ambiguousCleanKeys[$cleanNameKey]) ? ($usersByCleanKey[$cleanNameKey] ?? null) : null);
 
                 $isNew = false;
                 $beforeSnapshot = null;
                 if (!$user) {
+                    if ($rawEmailInput !== '' && !isset($reservedEmails[$rawEmailInput])) {
+                        $email = $rawEmailInput;
+                        $reservedEmails[$email] = -1;
+                    } else {
+                        $email = $this->ruleService->generateUniqueEmailFromName($rawName, $reservedEmails);
+                    }
                     $user = new User();
                     $user->email = $email;
                     $isNew = true;
                     $insertedCount++;
                 } else {
+                    $email = $user->email;
                     $beforeSnapshot = $this->importService->captureUserSnapshot($user);
                     $updatedCount++;
                 }
@@ -1401,6 +1494,14 @@ class UserController extends Controller
 
                 $user->save();
 
+                if ($isNew) {
+                    $usersByNormName[$normName] = $user;
+                    if ($cleanNameKey !== '') {
+                        $usersByCleanKey[$cleanNameKey] = $user;
+                    }
+                    $reservedEmails[strtolower($user->email)] = (int)$user->id;
+                }
+
                 if ($isResignRow) {
                     $this->ruleService->markNakerResigned(
                         $user,
@@ -1475,6 +1576,62 @@ class UserController extends Controller
             'updated_count'  => $updatedCount,
             'mutated_count'  => $mutatedCount,
             'resigned_count' => $resignedCount,
+        ]);
+    }
+
+    /**
+     * Sinkronkan akun `@ts.internal` Naker Site agar seragam mengacu Nama (depan.belakang / 1 kata untuk nama tunggal).
+     */
+    public function syncAccountsByName(): JsonResponse
+    {
+        $allUsers = User::orderBy('id')->get();
+        $reservedEmails = [];
+        foreach ($allUsers as $u) {
+            $reservedEmails[strtolower(trim((string)$u->email))] = (int)$u->id;
+        }
+
+        $updated = [];
+        DB::transaction(function () use ($allUsers, &$reservedEmails, &$updated) {
+            foreach ($allUsers as $u) {
+                if (!$this->ruleService->isOperationalNakerUser($u)) {
+                    continue;
+                }
+                $currentEmail = strtolower(trim((string)$u->email));
+                if (!str_ends_with($currentEmail, '@ts.internal')) {
+                    continue;
+                }
+
+                $targetLocal = $this->ruleService->generateAccountLocalFromName($u->name);
+                $currentLocal = explode('@', $currentEmail)[0];
+
+                // Sudah persis sesuai pola nama (atau varian collision `nama2`) -> lewati
+                if ($currentLocal === $targetLocal || preg_match('/^' . preg_quote($targetLocal, '/') . '\d+$/', $currentLocal)) {
+                    continue;
+                }
+
+                unset($reservedEmails[$currentEmail]);
+                $newEmail = $this->ruleService->generateUniqueEmailFromName($u->name, $reservedEmails, $u->id);
+
+                if ($newEmail !== $currentEmail) {
+                    $u->email = $newEmail;
+                    $u->save();
+                    $updated[] = [
+                        'id'   => $u->id,
+                        'name' => $u->name,
+                        'from' => $currentEmail,
+                        'to'   => $newEmail,
+                    ];
+                }
+            }
+        });
+
+        return response()->json([
+            'success'       => true,
+            'updated_count' => count($updated),
+            'updated'       => $updated,
+            'message'       => count($updated) > 0
+                ? 'Berhasil menyesuaikan ' . count($updated) . ' akun naker mengacu pada nama (depan & belakang).'
+                : 'Seluruh akun naker sudah mengacu pada nama (depan & belakang).',
         ]);
     }
 

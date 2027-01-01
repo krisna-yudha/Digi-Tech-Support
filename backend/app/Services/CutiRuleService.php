@@ -349,6 +349,54 @@ class CutiRuleService
         return strtolower(preg_replace('/\s+/', ' ', trim((string)$name)));
     }
 
+    /**
+     * Normalisasi nama untuk pencocokan fleksibel (abaikan spasi ganda & tanda petik).
+     */
+    public function normalizeNameKey(?string $name): string
+    {
+        $clean = str_replace(["'", "’", "`"], '', trim((string)$name));
+        return strtolower(preg_replace('/\s+/', ' ', $clean));
+    }
+
+    /**
+     * Hasilkan username/account standar mengacu pada Nama:
+     * - 1 kata -> kata tersebut
+     * - 2 kata -> kata_depan.kata_belakang
+     * - > 2 kata -> kata_depan.kata_belakang
+     */
+    public function generateAccountLocalFromName(?string $name): string
+    {
+        $clean = str_replace(["'", "’", "`"], '', trim((string)$name));
+        $parts = preg_split('/[^a-zA-Z0-9]+/', $clean, -1, PREG_SPLIT_NO_EMPTY);
+        if (empty($parts)) {
+            return 'user';
+        }
+        if (count($parts) === 1) {
+            return strtolower($parts[0]);
+        }
+        return strtolower($parts[0] . '.' . $parts[count($parts) - 1]);
+    }
+
+    /**
+     * Generate email `@ts.internal` unik dari Nama (disambiguasi angka jika ada tabrakan depan.belakang).
+     *
+     * @param array<string,int> $reservedEmailsLower Map lowercase email -> user id
+     */
+    public function generateUniqueEmailFromName(string $name, array &$reservedEmailsLower = [], ?int $ignoreUserId = null): string
+    {
+        $baseLocal = $this->generateAccountLocalFromName($name);
+        $candidate = $baseLocal . '@ts.internal';
+        $suffix = 2;
+
+        while (isset($reservedEmailsLower[$candidate]) && ($ignoreUserId === null || (int)$reservedEmailsLower[$candidate] !== $ignoreUserId)) {
+            $candidate = "{$baseLocal}{$suffix}@ts.internal";
+            $suffix++;
+        }
+
+        $reservedEmailsLower[$candidate] = $ignoreUserId ?? -1;
+        return $candidate;
+    }
+
     public function resolveUsernameSip(?User $user, string $nama): string
     {
         $email = trim((string)($user?->email ?? ''));
@@ -358,14 +406,7 @@ class CutiRuleService
                 return strtolower($local);
             }
         }
-        $parts = preg_split('/[\s\.\'\-]+/', trim($nama), -1, PREG_SPLIT_NO_EMPTY);
-        if (empty($parts)) {
-            return '';
-        }
-        if (count($parts) === 1) {
-            return strtolower($parts[0]);
-        }
-        return strtolower($parts[0] . '.' . end($parts));
+        return $this->generateAccountLocalFromName($nama);
     }
 
     public function resolveLevel(?string $layanan): string

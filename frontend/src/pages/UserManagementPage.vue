@@ -5,6 +5,7 @@ import { useAuthStore } from '../stores/auth';
 import NakerHistoryTimeline from '../components/NakerHistoryTimeline.vue';
 import { formatGenderShort } from '../utils/genderHelper';
 import { exportUserAccountsExcel } from '../utils/userAccountExcelExport';
+import { generateAccountFromName, detectImportHeaderColumn } from '../utils/userAccountNameHelper';
 
 const auth       = useAuthStore();
 const fileInput  = ref(null);
@@ -15,6 +16,7 @@ const toast      = ref(null);
 const users      = ref([]);
 const loadingUsers = ref(false);
 const exportingUsers = ref(false);
+const syncingAccounts = ref(false);
 let toastTimer   = null;
 const canExportUsers = computed(() => auth.hasRole('Admin') || auth.hasRole('SPV'));
 
@@ -216,6 +218,7 @@ const sortDir       = ref('asc');
 const showUserModal  = ref(false);
 const savingUser     = ref(false);
 const editingUserId  = ref(null);
+const emailManuallyEdited = ref(false);
 const userForm = ref({
   is_support: false,
   name: '',
@@ -263,6 +266,7 @@ const allKnownLayanans = computed(() => {
 
 function openCreateUserModal() {
   editingUserId.value = null;
+  emailManuallyEdited.value = false;
   const defaultSupport = accountScope.value === 'support';
   userForm.value = {
     is_support: defaultSupport,
@@ -276,6 +280,23 @@ function openCreateUserModal() {
     team_leader: '',
   };
   showUserModal.value = true;
+}
+
+function onUserFormNameInput() {
+  if (userForm.value.is_support || emailManuallyEdited.value) return;
+  const generated = generateAccountFromName(userForm.value.name);
+  if (generated) {
+    userForm.value.email = generated;
+  } else if (!editingUserId.value) {
+    userForm.value.email = '';
+  }
+}
+
+function resetUserFormEmailToName() {
+  const generated = generateAccountFromName(userForm.value.name);
+  if (!generated) return;
+  userForm.value.email = generated;
+  emailManuallyEdited.value = false;
 }
 
 function inferRoleFromLayanan(jabatan) {
@@ -304,10 +325,14 @@ function onUserFormLayananInput() {
 function openEditUserModal(user) {
   editingUserId.value = user.id;
   const isSupport = !hasUserLayanan(user);
+  const currentAcct = displayAccount(user.email) || '';
+  const nameAcct = generateAccountFromName(user.name);
+  const isExternalEmail = String(user.email || '').includes('@') && !/@(ts\.internal|iconpln\.co\.id)$/i.test(String(user.email || ''));
+  emailManuallyEdited.value = isSupport || isExternalEmail || (Boolean(currentAcct) && currentAcct.toLowerCase() !== nameAcct);
   userForm.value = {
     is_support: isSupport,
     name: user.name || '',
-    email: displayAccount(user.email) || '',
+    email: currentAcct,
     password: '',
     role: getPrimaryRole(user) || 'Agent',
     jabatan: isSupport ? '' : (user.jabatan || ''),
@@ -318,10 +343,46 @@ function openEditUserModal(user) {
   showUserModal.value = true;
 }
 
-function normalizeEmailPayload(rawInput) {
+function normalizeEmailPayload(rawInput, fallbackName = '') {
   const clean = (rawInput || '').trim().toLowerCase();
-  if (!clean) return '';
-  return clean.includes('@') ? clean : `${clean.replace(/\s+/g, '.')}@ts.internal`;
+  if (!clean) {
+    const fromName = generateAccountFromName(fallbackName);
+    return fromName ? `${fromName}@ts.internal` : '';
+  }
+  if (clean.includes('@')) return clean;
+  if (clean.includes(' ')) {
+    const fromWords = generateAccountFromName(clean);
+    return fromWords ? `${fromWords}@ts.internal` : '';
+  }
+  return `${clean}@ts.internal`;
+}
+
+const mismatchedNakerAccountsCount = computed(() => {
+  let count = 0;
+  for (const u of operationalNakers.value) {
+    const email = String(u.email || '').trim().toLowerCase();
+    if (!email.endsWith('@ts.internal')) continue;
+    const target = generateAccountFromName(u.name);
+    const local = email.split('@')[0];
+    if (!target) continue;
+    const sameOrCollided = local === target || new RegExp(`^${target}\\d+$`).test(local);
+    if (!sameOrCollided) count++;
+  }
+  return count;
+});
+
+async function handleSyncAccountsByName() {
+  if (syncingAccounts.value) return;
+  syncingAccounts.value = true;
+  try {
+    const { data } = await api.post('/users/sync-accounts-by-name');
+    showToast('success', data.message || 'Akun naker berhasil disinkronkan mengacu pada nama.');
+    await fetchUsers();
+  } catch (err) {
+    showToast('error', err.response?.data?.message || 'Gagal menyinkronkan akun berdasarkan nama.');
+  } finally {
+    syncingAccounts.value = false;
+  }
 }
 
 async function saveUserModal() {
@@ -330,7 +391,7 @@ async function saveUserModal() {
     showToast('error', 'Nama wajib diisi.');
     return;
   }
-  const normalizedEmail = normalizeEmailPayload(f.email);
+  const normalizedEmail = normalizeEmailPayload(f.email, f.is_support ? '' : f.name);
   if (!normalizedEmail) {
     showToast('error', 'Account / Email wajib diisi.');
     return;
@@ -880,68 +941,49 @@ async function convertExcelFileToCsvFile(file) {
     throw new Error('File Excel kosong.');
   }
 
-  // 1. Peta SIP dari sheet DATA CA atau sheet manapun yang punya kolom NAMA + SIP/ACCOUNT
-  const sipMap = {};
-  for (const rows of sheetMatrices) {
-    let namaCol = -1;
-    let sipCol = -1;
-    for (let r = 0; r < Math.min(3, rows.length); r++) {
-      rows[r].forEach((cell, idx) => {
-        const up = String(cell ?? '').trim().toUpperCase();
-        if (up === 'NAMA' || up === 'NAME') namaCol = idx;
-        if (['SIP', 'ACCOUNT', 'AKUN', 'USERNAME', 'USERNAME SIP'].includes(up)) sipCol = idx;
-      });
-      if (namaCol !== -1 && sipCol !== -1) break;
-    }
-    if (namaCol !== -1 && sipCol !== -1) {
-      for (let r = 1; r < rows.length; r++) {
-        const n = String(rows[r][namaCol] ?? '').trim();
-        const s = String(rows[r][sipCol] ?? '').trim();
-        if (n && s) sipMap[n.toUpperCase()] = s;
-      }
-    }
-  }
-
-  // 2. Temukan sheet utama berisi NAMA + LAYANAN/JABATAN
+  // 1. Temukan sheet utama berisi kolom Nama + Layanan/Jabatan (scan fleksibel 15 baris teratas)
   let targetRows = null;
+  let fallbackNamaRows = null;
   for (const rows of sheetMatrices) {
-    for (let r = 0; r < Math.min(3, rows.length); r++) {
-      const headers = rows[r].map((c) => String(c ?? '').trim().toUpperCase()).filter(Boolean);
-      if (headers.includes('NAMA') && (headers.includes('LAYANAN') || headers.includes('JABATAN') || headers.includes('KANAL'))) {
+    for (let r = 0; r < Math.min(15, rows.length); r++) {
+      let hasNama = false;
+      let hasLayanan = false;
+      for (const cell of rows[r]) {
+        const role = detectImportHeaderColumn(cell);
+        if (role === 'nama') hasNama = true;
+        if (role === 'layanan') hasLayanan = true;
+      }
+      if (hasNama && hasLayanan) {
         targetRows = rows;
         break;
       }
+      if (hasNama && !fallbackNamaRows) fallbackNamaRows = rows;
     }
     if (targetRows) break;
   }
-  if (!targetRows) targetRows = sheetMatrices[0];
+  if (!targetRows) targetRows = fallbackNamaRows || sheetMatrices[0];
 
-  // 3. Temukan baris header utama agar baris judul di atas tidak ikut & normalisasi TMT/SIP
+  // 2. Temukan baris header utama agar baris judul di atas tidak ikut & normalisasi TMT (akun diambil dari Nama di backend)
   let headerIdx = 0;
   let namaCol = -1;
-  let sipCol = -1;
   let joinCol = -1;
-  for (let r = 0; r < Math.min(5, targetRows.length); r++) {
+  for (let r = 0; r < Math.min(15, targetRows.length); r++) {
+    let rowNama = -1;
+    let rowJoin = -1;
     targetRows[r].forEach((cell, idx) => {
-      const up = String(cell ?? '').trim().toUpperCase();
-      if (up === 'NAMA' || up === 'NAME') {
-        namaCol = idx;
-        headerIdx = r;
-      }
-      if (['SIP', 'ACCOUNT', 'AKUN', 'EMAIL', 'USERNAME', 'USERNAME SIP'].includes(up)) sipCol = idx;
-      if (['TMT', 'TANGGAL MASUK', 'TGL MASUK', 'JOIN DATE', 'JOIN_DATE', 'MULAI KERJA', 'TANGGAL BERGABUNG'].includes(up)) joinCol = idx;
+      const detected = detectImportHeaderColumn(cell);
+      if (detected === 'nama' && rowNama === -1) rowNama = idx;
+      if (detected === 'join_date' && rowJoin === -1) rowJoin = idx;
     });
-    if (namaCol !== -1) break;
+    if (rowNama !== -1) {
+      namaCol = rowNama;
+      joinCol = rowJoin;
+      headerIdx = r;
+      break;
+    }
   }
 
   const sliced = targetRows.slice(headerIdx).map((row) => [...row]);
-  if (sliced.length && namaCol !== -1 && sipCol === -1 && Object.keys(sipMap).length > 0) {
-    sliced[0].push('SIP');
-    for (let r = 1; r < sliced.length; r++) {
-      const nama = String(sliced[r][namaCol] ?? '').trim().toUpperCase();
-      sliced[r].push(sipMap[nama] || '');
-    }
-  }
 
   if (joinCol !== -1) {
     for (let r = 1; r < sliced.length; r++) {
@@ -1241,7 +1283,7 @@ async function deleteUser(user) {
                   <td style="padding:8px 12px; color:#64748b;">{{ row.gender || '-' }}</td>
                   <td style="padding:8px 12px; color:#475569; font-size:0.83rem;">{{ row.jabatan || '-' }}</td>
                   <td style="padding:8px 12px;">
-                    <code style="background:#f1f5f9; padding:2px 7px; border-radius:5px; font-weight:600; color:#2563eb;">{{ displayAccount(row.email) }}</code>
+                    <code style="background:#f1f5f9; padding:2px 7px; border-radius:5px; font-weight:600; color:#2563eb;">{{ displayAccount(row.preserved_email || row.email) }}</code>
                   </td>
                   <td style="padding:8px 12px;">
                     <span class="role-chip" :class="(row.role || 'agent').toLowerCase().replace(/[^a-z0-9]/g, '')">
@@ -1362,12 +1404,40 @@ async function deleteUser(user) {
             <div class="um-form-grid">
               <div class="um-field um-span-2">
                 <label class="um-label">Nama Lengkap *</label>
-                <input v-model="userForm.name" type="text" required placeholder="Contoh: RINA WIJAYA / Support NOC" class="um-input" />
+                <input
+                  v-model="userForm.name"
+                  @input="onUserFormNameInput"
+                  type="text"
+                  required
+                  placeholder="Contoh: ADELLA SUVY FAHRIYATUL AHKAM"
+                  class="um-input"
+                />
               </div>
 
               <div class="um-field">
-                <label class="um-label">Account / Email *</label>
-                <input v-model="userForm.email" type="text" required placeholder="username atau user@email.com" class="um-input" />
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                  <label class="um-label">Account / Email *</label>
+                  <button
+                    v-if="!userForm.is_support && userForm.name.trim()"
+                    type="button"
+                    class="um-inline-sync-btn"
+                    @click="resetUserFormEmailToName"
+                    title="Set account otomatis dari kata depan & belakang nama"
+                  >
+                    &#8634; Sesuai Nama
+                  </button>
+                </div>
+                <input
+                  v-model="userForm.email"
+                  @input="emailManuallyEdited = true"
+                  type="text"
+                  required
+                  placeholder="Otomatis: depan.belakang"
+                  class="um-input"
+                />
+                <span v-if="!userForm.is_support" style="font-size:0.71rem; color:#64748b;">
+                  Standar nama (depan &amp; belakang): <strong>{{ generateAccountFromName(userForm.name) || '-' }}</strong>
+                </span>
               </div>
 
               <div class="um-field">
@@ -1703,6 +1773,16 @@ async function deleteUser(user) {
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
           <span>{{ activeView === 'history' ? 'Daftar User' : 'Riwayat Upload' }}</span>
           <span v-if="importBatches.length" class="um-hist-badge">{{ activeImportBatchesCount }}</span>
+        </button>
+        <button
+          v-if="mismatchedNakerAccountsCount > 0"
+          type="button"
+          class="btn-sync-accounts"
+          :disabled="syncingAccounts"
+          @click="handleSyncAccountsByName"
+          title="Samakan akun login Naker agar mengacu kata depan & belakang nama"
+        >
+          <span>&#8634; {{ syncingAccounts ? 'Menyesuaikan...' : `Sesuaikan Akun (${mismatchedNakerAccountsCount})` }}</span>
         </button>
         <button
           v-if="canExportUsers"
@@ -2313,6 +2393,41 @@ async function deleteUser(user) {
 .btn-export-users:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+.btn-sync-accounts {
+  background: #fffbeb;
+  color: #b45309;
+  border: 1.5px solid #fcd34d;
+  border-radius: 10px;
+  padding: 9px 14px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+.btn-sync-accounts:hover:not(:disabled) {
+  background: #fef3c7;
+  border-color: #f59e0b;
+}
+.btn-sync-accounts:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.um-inline-sync-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #2563eb;
+  cursor: pointer;
+}
+.um-inline-sync-btn:hover {
+  text-decoration: underline;
 }
 .btn-add-user {
   background: #ffffff;

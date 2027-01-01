@@ -140,6 +140,7 @@ Route::middleware('auth:sanctum')->group(function () {
 
         Route::get('/users', [\App\Http\Controllers\Api\UserController::class, 'index']);
         Route::post('/users', [\App\Http\Controllers\Api\UserController::class, 'store']);
+        Route::post('/users/sync-accounts-by-name', [\App\Http\Controllers\Api\UserController::class, 'syncAccountsByName']);
         Route::put('/users/{user}', [\App\Http\Controllers\Api\UserController::class, 'update']);
         Route::patch('/users/{user}', [\App\Http\Controllers\Api\UserController::class, 'update']);
         Route::post('/users/import/preview', [\App\Http\Controllers\Api\UserController::class, 'previewImport']);

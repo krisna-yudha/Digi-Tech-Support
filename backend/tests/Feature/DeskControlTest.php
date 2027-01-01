@@ -191,7 +191,8 @@ class DeskControlTest extends TestCase
             $res->assertStatus(200)
                 ->assertJsonPath('total', 1)
                 ->assertJsonPath('data.0.name', 'Dewi Sri Septiani')
-                ->assertJsonPath('data.0.email', 'dewi.kurniawati@ts.internal')
+                ->assertJsonPath('data.0.email', 'dewi.septiani@ts.internal')
+                ->assertJsonPath('data.0.account', 'dewi.septiani')
                 ->assertJsonPath('data.0.role', 'TS')
                 ->assertJsonPath('data.0.join_date', '2024-01-01')
                 ->assertJsonPath('data.0.finger_id', '9912')
@@ -469,5 +470,78 @@ class DeskControlTest extends TestCase
         $this->assertNotContains('P', $genders);
         $this->assertContains('WANITA', $genders);
         $this->assertContains('PRIA', $genders);
+    }
+
+    public function test_user_management_accounts_follow_first_last_name_rule_across_changing_templates_create_and_sync(): void
+    {
+        $admin = User::factory()->create(['name' => 'Admin', 'email' => 'admin@example.com', 'jabatan' => null]);
+        $admin->assignRole('Admin');
+
+        $supportTs = User::factory()->create(['name' => 'Technical Support', 'email' => 'ts@example.com', 'jabatan' => null]);
+        $supportTs->assignRole('TS');
+
+        // Legacy mismatched Naker accounts from older inconsistent templates
+        $legacySingle = User::factory()->create([
+            'name'    => 'MUKAROMAH',
+            'email'   => 'mukaromah.mukaromah@ts.internal',
+            'jabatan' => 'CSO INBOUND',
+        ]);
+        $legacySingle->assignRole('Agent');
+
+        $legacyTypo = User::factory()->create([
+            'name'    => 'FAUZI PRASETYO',
+            'email'   => 'fauzi.prasetiyo@ts.internal',
+            'jabatan' => 'CSO BACK OFFICE',
+        ]);
+        $legacyTypo->assignRole('Agent');
+
+        // 1. Endpoint sync-accounts-by-name menormalkan Naker site tanpa menyentuh akun Support
+        $syncRes = $this->actingAs($admin, 'sanctum')->postJson('/api/users/sync-accounts-by-name');
+        $syncRes->assertStatus(200)->assertJsonPath('updated_count', 2);
+
+        $this->assertDatabaseHas('users', ['id' => $legacySingle->id, 'email' => 'mukaromah@ts.internal']);
+        $this->assertDatabaseHas('users', ['id' => $legacyTypo->id, 'email' => 'fauzi.prasetyo@ts.internal']);
+        $this->assertDatabaseHas('users', ['id' => $supportTs->id, 'email' => 'ts@example.com']);
+
+        // 2. Upload template dengan banner atas, urutan/nama kolom berubah-ubah, & kolom SIP acak harus tetap mengacu pada Nama
+        $csvChanging = "REKAP PLOTTING BULAN JANUARI 2027,,,\r\n"
+            . ",,,\r\n"
+            . "UNIT,NAMA LENGKAP,L/P,SIP\r\n"
+            . "CSO INBOUND,JAMALI,L,jamali.salah\r\n"
+            . "CSO BACK OFFICE,RINA WIJAYA,P,rina.salah\r\n"
+            . "CSO DIGILIVE CHAT - MY ICON+,ADELLA SUVY FAHRIYATUL AHKAM,P,adella.suvy\r\n"
+            . "NON CSO - TECHNICAL SUPPORT,MIR'ATUS SADIYAH MAULIDAH,P,mir.atus.maulidah\r\n"
+            . "CSO OUTBOUND,AHMAD FAUZI PRATAMA,L,ahmad.x\r\n"
+            . "CSO EMAIL,AHMAD RIZKY PRATAMA,L,ahmad.y\r\n";
+
+        $file = UploadedFile::fake()->createWithContent('template_berubah_2027.csv', $csvChanging);
+        $preview = $this->actingAs($admin, 'sanctum')->post('/api/users/import/preview', ['file' => $file], ['Accept' => 'application/json']);
+
+        $preview->assertStatus(200)
+            ->assertJsonPath('total', 6)
+            ->assertJsonPath('data.0.email', 'jamali@ts.internal')
+            ->assertJsonPath('data.1.email', 'rina.wijaya@ts.internal')
+            ->assertJsonPath('data.2.email', 'adella.ahkam@ts.internal')
+            ->assertJsonPath('data.3.email', 'miratus.maulidah@ts.internal')
+            ->assertJsonPath('data.4.email', 'ahmad.pratama@ts.internal')
+            ->assertJsonPath('data.5.email', 'ahmad.pratama2@ts.internal');
+
+        $this->actingAs($admin, 'sanctum')->postJson('/api/users/import', [
+            'users' => $preview->json('data'),
+        ])->assertStatus(200)->assertJsonPath('inserted_count', 6);
+
+        // Kedua user bernama depan & belakang mirip tetap tersimpan terpisah, tidak saling menimpa
+        $this->assertDatabaseHas('users', ['name' => 'AHMAD FAUZI PRATAMA', 'email' => 'ahmad.pratama@ts.internal']);
+        $this->assertDatabaseHas('users', ['name' => 'AHMAD RIZKY PRATAMA', 'email' => 'ahmad.pratama2@ts.internal']);
+
+        // 3. Tambah user via POST /api/users tanpa field email otomatis menghasilkan depan.belakang@ts.internal
+        $storeRes = $this->actingAs($admin, 'sanctum')->postJson('/api/users', [
+            'name'     => 'MUHAMMAD ABDULHAFIZH AL MUTASHIM',
+            'jabatan'  => 'CSO INBOUND',
+            'gender'   => 'PRIA',
+            'password' => '12345',
+        ]);
+        $storeRes->assertStatus(201)
+            ->assertJsonPath('user.email', 'muhammad.mutashim@ts.internal');
     }
 }
