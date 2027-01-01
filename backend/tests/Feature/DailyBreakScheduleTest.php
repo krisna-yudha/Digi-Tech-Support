@@ -555,4 +555,98 @@ class DailyBreakScheduleTest extends TestCase
         $this->assertNotNull($rijalPeers->firstWhere('nama', 'ANNISA HANIFARISQI RAHMANIA'));
         $this->assertNull($rijalPeers->firstWhere('nama', 'AJENG DIAN SEPTIYANA'));
     }
+
+    public function test_shifted_excel_rows_never_trigger_false_cross_jabatan_shift_swaps(): void
+    {
+        Storage::fake('local');
+
+        $dc = User::factory()->create(['name' => 'DC Checker', 'jabatan' => null]);
+        $dc->assignRole('DC');
+
+        $ss = new Spreadsheet();
+
+        // Sheet "1" (Forecast 01 Jan 2027)
+        $s1 = $ss->getActiveSheet();
+        $s1->setTitle('1');
+        $s1->setCellValue('A2', 'HARI & TANGGAL : JUMAT, 01 JANUARI 2027');
+        $s1->fromArray(['NO', 'NAMA', 'NO FINGER', 'CHANNEL', 'SHIFT', 'CUBICLE', 'Break 1', '', 'Break 2', ''], null, 'A4');
+        $s1->fromArray(['', '', '', '', '', '', 'Start', 'End', 'Start', 'End'], null, 'A5');
+
+        // Row 6: DESK CONTROL (row akan tergeser di ACTUAL)
+        $s1->fromArray([1, 'UKHTI MURSYIDAH', '1000', 'NON CSO - MIDDLE MANAGEMENT DESK CONTROL', 'A', 'DC-1', 9 / 24, 9.25 / 24, 12 / 24, 12.75 / 24], null, 'A6');
+        // Row 7: TECHNICAL SUPPORT (shift A -> tetap A di ACTUAL)
+        $s1->fromArray([2, 'GUSTIAN VICKY HERNANDY', '1003', 'NON CSO - TECHNICAL SUPPORT', 'A', 'TS-1', 9 / 24, 9.25 / 24, 12 / 24, 12.75 / 24], null, 'A7');
+        // Row 8: TRAINER
+        $s1->fromArray([3, 'CATUR WIDJAYANTI', '1004', 'NON CSO - MIDDLE MANAGEMENT TRAINER', 'G', 'TR-1', 10 / 24, 10.25 / 24, 13 / 24, 13.75 / 24], null, 'A8');
+        // Row 9: TECHNICAL SUPPORT (shift G -> tetap G di ACTUAL)
+        $s1->fromArray([4, 'RISKI RIYAN SAPUTRA', '1002', 'NON CSO - TECHNICAL SUPPORT', 'G', 'TS-2', 10 / 24, 10.25 / 24, 13 / 24, 13.75 / 24], null, 'A9');
+        // Row 10: SECURITY
+        $s1->fromArray([5, 'SOFII', '1005', 'SECURITY', 'P', 'SEC-1', 11 / 24, 11.25 / 24, 14 / 24, 14.75 / 24], null, 'A10');
+        // Row 11: TECHNICAL SUPPORT (shift P -> tetap P di ACTUAL)
+        $s1->fromArray([6, 'LR NANDRA PRATAMA', '1001', 'NON CSO - TECHNICAL SUPPORT', 'P', 'TS-3', 11 / 24, 11.25 / 24, 14 / 24, 14.75 / 24], null, 'A11');
+        // Row 12 & 13: Tukar shift nyata satu layanan tanpa catatan di KETERANGAN
+        $s1->fromArray([7, 'SRI LESTARI', '1164', 'CSO DIGILIVE CHAT - DM', 'A', 'F-14', 9 / 24, 9.25 / 24, 12 / 24, 12.75 / 24], null, 'A12');
+        $s1->fromArray([8, 'ARIFAH FAJRIN', '1232', 'CSO DIGILIVE CHAT - DM', 'X', 'F-2', 8 / 24, 8.25 / 24, 11 / 24, 11.75 / 24], null, 'A13');
+
+        // Sheet "ACTUAL" (urutan baris bergeser sehingga GUSTIAN duduk di Row 6 bekas UKHTI, RISKI di Row 8 bekas CATUR, LR NANDRA di Row 10 bekas SOFII)
+        $s2 = $ss->createSheet();
+        $s2->setTitle('ACTUAL');
+        $s2->setCellValue('A2', 'HARI & TANGGAL : JUMAT, 01 JANUARI 2027');
+        $s2->fromArray(['NO', 'NAMA', 'NO FINGER', 'CHANNEL', 'SHIFT', 'FORECAST BREAK 1', '', 'FORECAST BREAK 2', '', 'KETERANGAN'], null, 'A4');
+        $s2->fromArray(['', '', '', '', '', 'START', 'END', 'START', 'END', ''], null, 'A5');
+
+        $s2->fromArray([1, 'GUSTIAN VICKY HERNANDY', '1003', 'NON CSO - TECHNICAL SUPPORT', 'A', 9 / 24, 9.25 / 24, 12 / 24, 12.75 / 24, ''], null, 'A6');
+        $s2->fromArray([2, 'UKHTI MURSYIDAH', '1000', 'NON CSO - MIDDLE MANAGEMENT DESK CONTROL', 'A', 9 / 24, 9.25 / 24, 12 / 24, 12.75 / 24, ''], null, 'A7');
+        $s2->fromArray([3, 'RISKI RIYAN SAPUTRA', '1002', 'NON CSO - TECHNICAL SUPPORT', 'G', 10 / 24, 10.25 / 24, 13 / 24, 13.75 / 24, ''], null, 'A8');
+        $s2->fromArray([4, 'CATUR WIDJAYANTI', '1004', 'NON CSO - MIDDLE MANAGEMENT TRAINER', 'G', 10 / 24, 10.25 / 24, 13 / 24, 13.75 / 24, ''], null, 'A9');
+        $s2->fromArray([5, 'LR NANDRA PRATAMA', '1001', 'NON CSO - TECHNICAL SUPPORT', 'P', 11 / 24, 11.25 / 24, 14 / 24, 14.75 / 24, ''], null, 'A10');
+        $s2->fromArray([6, 'SOFII', '1005', 'SECURITY', 'P', 11 / 24, 11.25 / 24, 14 / 24, 14.75 / 24, ''], null, 'A11');
+        // Real reciprocal swap in same layanan without explicit note:
+        $s2->fromArray([7, 'SRI LESTARI', '1164', 'CSO DIGILIVE CHAT - DM', 'X', 8 / 24, 8.25 / 24, 11 / 24, 11.75 / 24, ''], null, 'A12');
+        $s2->fromArray([8, 'ARIFAH FAJRIN', '1232', 'CSO DIGILIVE CHAT - DM', 'A', 9 / 24, 9.25 / 24, 12 / 24, 12.75 / 24, ''], null, 'A13');
+
+        $tmpPath = sys_get_temp_dir() . '/test_shifted_break_' . uniqid() . '.xlsx';
+        (new Xlsx($ss))->save($tmpPath);
+
+        try {
+            $upload = new UploadedFile(
+                $tmpPath,
+                'BREAK SMG 01 JANUARI 2027.xlsx',
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                null,
+                true
+            );
+
+            $res = $this->actingAs($dc, 'sanctum')
+                ->post('/api/cuti/break-schedules/preview', ['file' => $upload]);
+            $res->assertStatus(200)
+                ->assertJsonPath('preview.tukar_shift_count', 2);
+
+            $entries = collect($res->json('preview.entries'));
+
+            foreach ([
+                'GUSTIAN VICKY HERNANDY' => 'TS-1',
+                'RISKI RIYAN SAPUTRA'    => 'TS-2',
+                'LR NANDRA PRATAMA'      => 'TS-3',
+            ] as $tsName => $expectedCubicle) {
+                $row = $entries->firstWhere('nama', $tsName);
+                $this->assertNotNull($row);
+                $this->assertFalse($row['is_shift_swapped'], "Expected {$tsName} NOT flagged as shift swap");
+                $this->assertNull($row['swapped_with']);
+                $this->assertSame($expectedCubicle, $row['cubicle']);
+            }
+
+            // Tukar shift nyata satu layanan tetap terdeteksi beserta pasangannya
+            $sri = $entries->firstWhere('nama', 'SRI LESTARI');
+            $arifah = $entries->firstWhere('nama', 'ARIFAH FAJRIN');
+            $this->assertTrue($sri['is_shift_swapped']);
+            $this->assertSame('ARIFAH FAJRIN', $sri['swapped_with']);
+            $this->assertSame('A', $sri['original_shift_code']);
+            $this->assertSame('X', $sri['shift_code']);
+            $this->assertTrue($arifah['is_shift_swapped']);
+            $this->assertSame('SRI LESTARI', $arifah['swapped_with']);
+        } finally {
+            @unlink($tmpPath);
+        }
+    }
 }

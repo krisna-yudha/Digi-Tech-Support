@@ -507,10 +507,11 @@ class DailyBreakImportService
         $userLookup = $this->buildUserLookupMaps();
         $finalShiftMap = $this->loadFinalScheduleShiftMap($tahun, $bulan, $dayNum);
 
-        $forecastParsed = $forecastSheet ? $this->extractRowsFromSheet($forecastSheet) : [
+        $forecastParsed = $forecastSheet ? $this->extractRowsFromSheet($forecastSheet, $userLookup) : [
             'by_row'       => [],
             'by_slot'      => [],
             'by_norm_nama' => [],
+            'by_clean_key' => [],
             'rows'         => [],
         ];
 
@@ -523,43 +524,46 @@ class DailyBreakImportService
         }
 
         $activeSheetData = $actualSheet
-            ? $this->extractRowsFromSheet($actualSheet)
+            ? $this->extractRowsFromSheet($actualSheet, $userLookup)
             : $forecastParsed;
 
         $entries = [];
         $seenNormNamas = [];
+        $seenUserIds = [];
         $orderCounter = 0;
 
         foreach ($activeSheetData['rows'] as $rowItem) {
             $orderCounter++;
             $normNama = $this->ruleService->normalizeName($rowItem['nama']);
+            $cleanNamaKey = $this->ruleService->normalizeNameKey($rowItem['nama']);
             if ($normNama === '') {
                 continue;
             }
             $seenNormNamas[$normNama] = true;
+            if ($cleanNamaKey !== '') {
+                $seenNormNamas[$cleanNamaKey] = true;
+            }
 
             $matchedUser = $this->resolveMatchedUser($rowItem['nama'], $rowItem['username_sip'], $rowItem['finger_id'], $userLookup);
+            if ($matchedUser) {
+                $seenUserIds[$matchedUser->id] = true;
+                $userNorm = $this->ruleService->normalizeName($matchedUser->name);
+                if ($userNorm !== '') {
+                    $seenNormNamas[$userNorm] = true;
+                }
+            }
+
             $resolvedNama = $matchedUser?->name ?: $rowItem['nama'];
             $resolvedSip = $rowItem['username_sip'] !== ''
                 ? strtolower($rowItem['username_sip'])
                 : $this->ruleService->resolveUsernameSip($matchedUser, $resolvedNama);
-            $resolvedChannel = $rowItem['channel'] !== ''
-                ? $rowItem['channel']
-                : $this->ruleService->resolveUserLayanan($matchedUser, null);
+            $resolvedChannel = $this->resolveSheetRowChannel($rowItem, $matchedUser);
             $resolvedFinger = $rowItem['finger_id'] !== ''
                 ? $rowItem['finger_id']
                 : ($matchedUser?->finger_id ?: null);
 
-            // Cari slot forecast yang bersesuaian (untuk mendapatkan cubicle & nama asli sebelum tukar)
-            $forecastSlot = $forecastParsed['by_row'][$rowItem['excel_row']] ?? null;
-            if (!$forecastSlot && $rowItem['slot_key'] !== '') {
-                $forecastSlot = $forecastParsed['by_slot'][$rowItem['slot_key']] ?? null;
-            }
-            $nakerForecast = $forecastParsed['by_norm_nama'][$normNama] ?? null;
-
-            $cubicle = $rowItem['cubicle'] !== ''
-                ? $rowItem['cubicle']
-                : ($forecastSlot['cubicle'] ?? ($nakerForecast['cubicle'] ?? null));
+            $nakerForecast = $forecastParsed['by_norm_nama'][$normNama]
+                ?? ($cleanNamaKey !== '' ? ($forecastParsed['by_clean_key'][$cleanNamaKey] ?? null) : null);
 
             $shiftCode = strtoupper(trim($rowItem['shift_code']));
             $statusCategory = $this->classifyStatusCategory($shiftCode);
@@ -568,37 +572,75 @@ class DailyBreakImportService
             $ketText = trim($rowItem['keterangan']);
             $ketUpper = strtoupper($ketText);
             $swapPartner = $this->extractSwapPartnerFromNote($ketText);
+            $explicitShiftSwapNote = str_contains($ketUpper, 'TUKAR SHIFT')
+                || str_contains($ketUpper, 'SWAP SHIFT')
+                || str_contains($ketUpper, 'GANTI SHIFT');
 
-            $slotChangedName = $forecastSlot !== null
-                && $forecastSlot['norm_nama'] !== ''
-                && $forecastSlot['norm_nama'] !== $normNama;
-            $nakerShiftChangedVsForecast = $nakerForecast !== null
-                && $nakerForecast['shift_code'] !== ''
+            $ownForecastShift = ($nakerForecast && $nakerForecast['shift_code'] !== '')
+                ? strtoupper(trim((string)$nakerForecast['shift_code']))
+                : null;
+            $nakerShiftChangedVsForecast = $ownForecastShift !== null
                 && $shiftCode !== ''
-                && strtoupper($nakerForecast['shift_code']) !== $shiftCode;
+                && $ownForecastShift !== $shiftCode;
             $nakerShiftChangedVsFinal = $finalShift !== null
                 && $shiftCode !== ''
                 && $this->isActiveShiftCode($finalShift)
                 && $this->isActiveShiftCode($shiftCode)
                 && strtoupper($finalShift) !== $shiftCode;
 
-            $isShiftSwapped = str_contains($ketUpper, 'TUKAR SHIFT')
-                || str_contains($ketUpper, 'SWAP SHIFT')
-                || str_contains($ketUpper, 'GANTI SHIFT')
+            // Jika shift aktual identik dengan forecast (mis. A -> A, B -> B, G -> G, P -> P) & tanpa catatan tukar,
+            // pergeseran nomor baris Excel antara sheet tanggal dan ACTUAL TIDAK boleh dianggap Tukar Shift.
+            $shiftUnchanged = $ownForecastShift !== null
+                && $shiftCode !== ''
+                && $ownForecastShift === $shiftCode
+                && (!$finalShift || !$this->isActiveShiftCode($finalShift) || strtoupper($finalShift) === $shiftCode);
+
+            // Cari slot forecast yang kompatibel (WAJIB dalam Layanan / Jabatan yang sama, dilarang lintas jabatan seperti TS <-> DC/Trainer/Security)
+            $compatibleSlot = $this->findCompatibleForecastSlot(
+                $rowItem,
+                $resolvedChannel,
+                $normNama,
+                $forecastParsed
+            );
+
+            $slotChangedName = !$shiftUnchanged
+                && $compatibleSlot !== null
+                && $this->isActiveShiftCode($shiftCode)
+                && strtoupper(trim((string)$compatibleSlot['shift_code'])) === $shiftCode;
+
+            $isShiftSwapped = $explicitShiftSwapNote
                 || $slotChangedName
                 || $nakerShiftChangedVsForecast
                 || $nakerShiftChangedVsFinal;
 
-            if ($swapPartner === null && $slotChangedName) {
-                $swapPartner = $forecastSlot['nama'];
-            }
-
             $originalShiftCode = null;
-            if ($nakerForecast && $nakerForecast['shift_code'] !== '') {
-                $originalShiftCode = strtoupper($nakerForecast['shift_code']);
+            if ($ownForecastShift !== null) {
+                $originalShiftCode = $ownForecastShift;
             } elseif ($finalShift !== null) {
                 $originalShiftCode = strtoupper($finalShift);
             }
+
+            if ($swapPartner === null && $isShiftSwapped) {
+                if ($compatibleSlot !== null) {
+                    $swapPartner = $compatibleSlot['nama'];
+                } else {
+                    $swapPartner = $this->findReciprocalSameChannelPartner(
+                        $normNama,
+                        $resolvedChannel,
+                        $originalShiftCode,
+                        $shiftCode,
+                        $forecastParsed,
+                        $activeSheetData
+                    );
+                }
+            }
+
+            // Jika benar-benar tukar shift ke slot satu layanan, ikuti cubicle slot tukar tsb; jika tidak tukar, ikuti cubicle milik naker sendiri di Forecast
+            $cubicle = $rowItem['cubicle'] !== ''
+                ? $rowItem['cubicle']
+                : ($isShiftSwapped && $compatibleSlot !== null && !empty($compatibleSlot['cubicle'])
+                    ? $compatibleSlot['cubicle']
+                    : ($nakerForecast['cubicle'] ?? null));
 
             $forecastB1Start = $nakerForecast['break1_start'] ?? ($rowItem['break1_start'] ?: null);
             $forecastB1End   = $nakerForecast['break1_end'] ?? ($rowItem['break1_end'] ?: null);
@@ -697,7 +739,7 @@ class DailyBreakImportService
         }
 
         // Tambahkan naker yang OFF / tidak ada di sheet tanggal & ACTUAL (dari Jadwal Final & Database Naker Aktif)
-        $offRosterCandidates = $this->collectOffRosterCandidates($finalShiftMap, $tahun, $bulan, $seenNormNamas, $userLookup);
+        $offRosterCandidates = $this->collectOffRosterCandidates($finalShiftMap, $tahun, $bulan, $seenNormNamas, $seenUserIds, $userLookup);
         foreach ($offRosterCandidates as $cand) {
             $orderCounter++;
             $finalCode = strtoupper(trim((string)($cand['final_shift'] ?? '')));
@@ -1016,7 +1058,7 @@ class DailyBreakImportService
                     $map['col_finger'] = $c;
                 } elseif ($top === 'NIP') {
                     $map['col_nip'] = $c;
-                } elseif ($top === 'CHANNEL' || $top === 'LAYANAN') {
+                } elseif (in_array($top, ['CHANNEL', 'LAYANAN', 'JABATAN', 'KANAL'], true)) {
                     $map['col_channel'] = $c;
                 } elseif ($top === 'SHIFT') {
                     $map['col_shift'] = $c;
@@ -1073,20 +1115,21 @@ class DailyBreakImportService
     /**
      * Ekstrak seluruh baris naker (CSO + Non-CSO) dari satu sheet break.
      *
-     * @return array{by_row: array<int, array<string, mixed>>, by_slot: array<string, array<string, mixed>>, by_norm_nama: array<string, array<string, mixed>>, rows: array<int, array<string, mixed>>}
+     * @return array{by_row: array<int, array<string, mixed>>, by_slot: array<string, array<string, mixed>>, by_norm_nama: array<string, array<string, mixed>>, by_clean_key: array<string, array<string, mixed>>, rows: array<int, array<string, mixed>>}
      */
-    private function extractRowsFromSheet(array $sheet): array
+    private function extractRowsFromSheet(array $sheet, array $userLookup = []): array
     {
         $rows = $sheet['rows'] ?? [];
         $hdr = $this->detectBreakSheetHeader($rows);
         if ($hdr === null) {
-            return ['by_row' => [], 'by_slot' => [], 'by_norm_nama' => [], 'rows' => []];
+            return ['by_row' => [], 'by_slot' => [], 'by_norm_nama' => [], 'by_clean_key' => [], 'rows' => []];
         }
 
         $parsedRows = [];
         $byRow = [];
         $bySlot = [];
         $byNormNama = [];
+        $byCleanKey = [];
 
         $count = count($rows);
         for ($r = $hdr['data_start_row']; $r < $count; $r++) {
@@ -1100,6 +1143,7 @@ class DailyBreakImportService
                 continue;
             }
             $normNama = $this->ruleService->normalizeName($nama);
+            $cleanKey = $this->ruleService->normalizeNameKey($nama);
             if ($normNama === '') {
                 continue;
             }
@@ -1109,8 +1153,17 @@ class DailyBreakImportService
             $fingerVal = $hdr['col_finger'] !== null ? $this->cleanFormulaCell($row[$hdr['col_finger']] ?? '') : '';
             $nipVal = $hdr['col_nip'] !== null ? $this->cleanFormulaCell($row[$hdr['col_nip']] ?? '') : '';
             $channelVal = $hdr['col_channel'] !== null ? $this->cleanFormulaCell($row[$hdr['col_channel']] ?? '') : '';
+            if ($channelVal === '-') {
+                $channelVal = '';
+            }
             $shiftVal = $hdr['col_shift'] !== null ? strtoupper(trim((string)($row[$hdr['col_shift']] ?? ''))) : '';
             $cubicleVal = $hdr['col_cubicle'] !== null ? trim((string)($row[$hdr['col_cubicle']] ?? '')) : '';
+
+            $matchedRowUser = !empty($userLookup)
+                ? $this->resolveMatchedUser($nama, $sipVal, $fingerVal, $userLookup)
+                : null;
+            $effectiveChannel = $this->resolveSheetRowChannel(['channel' => $channelVal], $matchedRowUser);
+            $canonChannelKey = $this->ruleService->canonicalLayananKey($effectiveChannel);
 
             $b1s = $hdr['col_fb1_start'] !== null ? $this->normalizeTimeString($row[$hdr['col_fb1_start']] ?? null) : '';
             $b1e = $hdr['col_fb1_end'] !== null ? $this->normalizeTimeString($row[$hdr['col_fb1_end']] ?? null) : '';
@@ -1136,9 +1189,10 @@ class DailyBreakImportService
             $statusKehadiran = $hdr['col_status'] !== null ? $this->cleanFormulaCell($row[$hdr['col_status']] ?? '') : '';
             $keterangan = $hdr['col_keterangan'] !== null ? $this->cleanFormulaCell($row[$hdr['col_keterangan']] ?? '') : '';
 
-            $section = $this->inferSection($channelVal);
+            $section = $this->inferSection($effectiveChannel !== '' ? $effectiveChannel : $channelVal);
             $excelRow = $r + 1;
-            $slotKey = "{$section}|{$noVal}|{$shiftVal}|{$b1s}|{$b2s}";
+            $slotPrefix = $canonChannelKey !== '' ? $canonChannelKey : $section;
+            $slotKey = "{$slotPrefix}|{$noVal}|{$shiftVal}|{$b1s}|{$b2s}";
 
             $item = [
                 'excel_row'              => $excelRow,
@@ -1147,10 +1201,13 @@ class DailyBreakImportService
                 'section'                => $section,
                 'nama'                   => $nama,
                 'norm_nama'              => $normNama,
+                'clean_nama_key'         => $cleanKey,
                 'username_sip'           => $sipVal,
                 'finger_id'              => $fingerVal,
                 'nip'                    => $nipVal,
                 'channel'                => $channelVal,
+                'resolved_channel'       => $effectiveChannel,
+                'canon_channel'          => $canonChannelKey,
                 'shift_code'             => $shiftVal,
                 'cubicle'                => $cubicleVal,
                 'break1_start'           => $b1s,
@@ -1183,14 +1240,105 @@ class DailyBreakImportService
             if (!isset($byNormNama[$normNama])) {
                 $byNormNama[$normNama] = $item;
             }
+            if ($cleanKey !== '' && !isset($byCleanKey[$cleanKey])) {
+                $byCleanKey[$cleanKey] = $item;
+            }
         }
 
         return [
             'by_row'       => $byRow,
             'by_slot'      => $bySlot,
             'by_norm_nama' => $byNormNama,
+            'by_clean_key' => $byCleanKey,
             'rows'         => $parsedRows,
         ];
+    }
+
+    private function resolveSheetRowChannel(array $rowItem, ?User $matchedUser): string
+    {
+        $raw = trim((string)($rowItem['channel'] ?? ''));
+        if ($raw !== '' && $raw !== '-') {
+            return $raw;
+        }
+        return $this->ruleService->resolveUserLayanan($matchedUser, null);
+    }
+
+    private function isSameSwapChannel(?string $channelA, ?string $channelB): bool
+    {
+        $keyA = $this->ruleService->canonicalLayananKey($channelA);
+        $keyB = $this->ruleService->canonicalLayananKey($channelB);
+        if ($keyA === '' || $keyB === '') {
+            return false;
+        }
+        return $keyA === $keyB;
+    }
+
+    private function findCompatibleForecastSlot(
+        array $rowItem,
+        string $resolvedChannel,
+        string $normNama,
+        array $forecastParsed
+    ): ?array {
+        $candidates = [];
+        if (isset($forecastParsed['by_row'][$rowItem['excel_row']])) {
+            $candidates[] = $forecastParsed['by_row'][$rowItem['excel_row']];
+        }
+        if ($rowItem['slot_key'] !== '' && isset($forecastParsed['by_slot'][$rowItem['slot_key']])) {
+            $candidates[] = $forecastParsed['by_slot'][$rowItem['slot_key']];
+        }
+
+        foreach ($candidates as $cand) {
+            if (($cand['norm_nama'] ?? '') === '' || $cand['norm_nama'] === $normNama) {
+                continue;
+            }
+            $candChannel = (string)($cand['resolved_channel'] ?? $cand['channel'] ?? '');
+            if ($this->isSameSwapChannel($candChannel, $resolvedChannel)) {
+                return $cand;
+            }
+        }
+
+        return null;
+    }
+
+    private function findReciprocalSameChannelPartner(
+        string $normNama,
+        string $resolvedChannel,
+        ?string $originalShiftCode,
+        string $actualShiftCode,
+        array $forecastParsed,
+        array $activeSheetData
+    ): ?string {
+        if (
+            $originalShiftCode === null
+            || $originalShiftCode === ''
+            || $actualShiftCode === ''
+            || $originalShiftCode === $actualShiftCode
+            || !$this->isActiveShiftCode($originalShiftCode)
+            || !$this->isActiveShiftCode($actualShiftCode)
+        ) {
+            return null;
+        }
+
+        $matches = [];
+        foreach ($forecastParsed['rows'] ?? [] as $fcRow) {
+            $fcNorm = (string)($fcRow['norm_nama'] ?? '');
+            if ($fcNorm === '' || $fcNorm === $normNama) {
+                continue;
+            }
+            $fcChannel = (string)($fcRow['resolved_channel'] ?? $fcRow['channel'] ?? '');
+            if (!$this->isSameSwapChannel($fcChannel, $resolvedChannel)) {
+                continue;
+            }
+            if (strtoupper(trim((string)($fcRow['shift_code'] ?? ''))) !== $actualShiftCode) {
+                continue;
+            }
+            $partnerActual = $activeSheetData['by_norm_nama'][$fcNorm] ?? null;
+            if ($partnerActual && strtoupper(trim((string)($partnerActual['shift_code'] ?? ''))) === $originalShiftCode) {
+                $matches[] = $fcRow['nama'];
+            }
+        }
+
+        return count($matches) === 1 ? $matches[0] : null;
     }
 
     /**
@@ -1231,6 +1379,7 @@ class DailyBreakImportService
         int $tahun,
         int $bulan,
         array $seenNormNamas,
+        array $seenUserIds,
         array $userLookup
     ): array {
         $resolvedFinal = $this->finalScheduleImportService->resolveActiveScheduleEntries($tahun, $bulan);
@@ -1239,7 +1388,14 @@ class DailyBreakImportService
         $candidates = [];
         foreach ($finalEntries as $fe) {
             $norm = (string)$fe->norm_nama;
-            if ($norm === '' || isset($seenNormNamas[$norm]) || isset($candidates[$norm])) {
+            $cleanKey = $this->ruleService->normalizeNameKey($fe->nama);
+            if (
+                $norm === ''
+                || isset($seenNormNamas[$norm])
+                || ($cleanKey !== '' && isset($seenNormNamas[$cleanKey]))
+                || ($fe->user_id && isset($seenUserIds[(int)$fe->user_id]))
+                || isset($candidates[$norm])
+            ) {
                 continue;
             }
             $u = $fe->user_id ? ($userLookup['by_id'][$fe->user_id] ?? null) : null;
@@ -1264,7 +1420,14 @@ class DailyBreakImportService
                 continue;
             }
             $norm = $this->ruleService->normalizeName($u->name);
-            if ($norm === '' || isset($seenNormNamas[$norm]) || isset($candidates[$norm])) {
+            $cleanKey = $this->ruleService->normalizeNameKey($u->name);
+            if (
+                $norm === ''
+                || isset($seenUserIds[$u->id])
+                || isset($seenNormNamas[$norm])
+                || ($cleanKey !== '' && isset($seenNormNamas[$cleanKey]))
+                || isset($candidates[$norm])
+            ) {
                 continue;
             }
             $candidates[$norm] = [
@@ -1368,6 +1531,14 @@ class DailyBreakImportService
         $norm = $this->ruleService->normalizeName($nama);
         if ($norm !== '' && isset($lookup['by_norm_name'][$norm])) {
             return $lookup['by_norm_name'][$norm];
+        }
+        $cleanKey = $this->ruleService->normalizeNameKey($nama);
+        if ($cleanKey !== '') {
+            foreach ($lookup['by_id'] ?? [] as $u) {
+                if ($this->ruleService->normalizeNameKey($u->name) === $cleanKey) {
+                    return $u;
+                }
+            }
         }
         $sipLower = strtolower(trim($sip));
         if ($sipLower !== '' && isset($lookup['by_sip'][$sipLower])) {
