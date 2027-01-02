@@ -649,4 +649,160 @@ class DailyBreakScheduleTest extends TestCase
             @unlink($tmpPath);
         }
     }
+
+    public function test_tukar_off_bidirectional_updates_partner_to_off_in_monitoring_and_final_dashboard(): void
+    {
+        Storage::fake('local');
+
+        $dc = User::factory()->create(['name' => 'DC Checker Two', 'jabatan' => null]);
+        $dc->assignRole('DC');
+
+        $adella = User::factory()->create([
+            'name'      => 'ADELLA SUVY FAHRIYATUL AHKAM',
+            'email'     => 'adella.ahkam@ts.internal',
+            'jabatan'   => 'NON CSO - MIDDLE MANAGEMENT TRAINER',
+            'finger_id' => '1011',
+        ]);
+        $adella->assignRole('Management');
+
+        $catur = User::factory()->create([
+            'name'      => 'CATUR WIDJAYANTI',
+            'email'     => 'catur.widjayanti@ts.internal',
+            'jabatan'   => 'NON CSO - MIDDLE MANAGEMENT TRAINER',
+            'finger_id' => '1187',
+        ]);
+        $catur->assignRole('Management');
+
+        // Jadwal Final Januari 2027: tgl 2 -> ADELLA = L (OFF), CATUR = E (Shift E)
+        $finalSchedule = CutiFinalSchedule::create([
+            'title'                  => 'Jadwal Final Januari 2027',
+            'tahun'                  => 2027,
+            'bulan'                  => 1,
+            'layanan'                => 'ALL LAYANAN',
+            'original_filename'      => 'jadwal-jan-2027.xlsx',
+            'file_path'              => 'cuti_final_schedules/dummy2027.xlsx',
+            'imported_nakers_count'  => 2,
+            'imported_entries_count' => 2,
+            'imported_layanans'      => ['NON CSO - MIDDLE MANAGEMENT TRAINER'],
+            'uploaded_by'            => $dc->id,
+        ]);
+
+        CutiFinalScheduleEntry::create([
+            'final_schedule_id' => $finalSchedule->id,
+            'user_id'           => $adella->id,
+            'tahun'             => 2027,
+            'bulan'             => 1,
+            'nama'              => 'ADELLA SUVY FAHRIYATUL AHKAM',
+            'norm_nama'         => 'adella suvy fahriyatul ahkam',
+            'username_sip'      => 'adella.ahkam',
+            'layanan'           => 'NON CSO - MIDDLE MANAGEMENT TRAINER',
+            'norm_layanan'      => 'non cso - middle management trainer',
+            'days'              => ['1' => 'E', '2' => 'L'],
+            'total_hari_kerja'  => 1,
+            'total_hari'        => 2,
+        ]);
+
+        CutiFinalScheduleEntry::create([
+            'final_schedule_id' => $finalSchedule->id,
+            'user_id'           => $catur->id,
+            'tahun'             => 2027,
+            'bulan'             => 1,
+            'nama'              => 'CATUR WIDJAYANTI',
+            'norm_nama'         => 'catur widjayanti',
+            'username_sip'      => 'catur.widjayanti',
+            'layanan'           => 'NON CSO - MIDDLE MANAGEMENT TRAINER',
+            'norm_layanan'      => 'non cso - middle management trainer',
+            'days'              => ['1' => 'E', '2' => 'E'],
+            'total_hari_kerja'  => 2,
+            'total_hari'        => 2,
+        ]);
+
+        // Excel Jadwal Break tgl 2 Jan 2027: ADELLA masuk shift E ("TUKAR OFF DENGAN CATUR WIDJAYANTI"), CATUR tidak tercantum krn OFF
+        $ss = new Spreadsheet();
+        $s1 = $ss->getActiveSheet();
+        $s1->setTitle('2');
+        $s1->setCellValue('A2', 'HARI & TANGGAL : SABTU, 02 JANUARI 2027');
+        $s1->fromArray(['NO', 'NAMA', 'NO FINGER', 'CHANNEL', 'SHIFT', 'CUBICLE', 'Break 1', '', 'Break 2', '', 'KETERANGAN'], null, 'A4');
+        $s1->fromArray(['', '', '', '', '', '', 'Start', 'End', 'Start', 'End', ''], null, 'A5');
+        $s1->fromArray([1, 'ADELLA SUVY FAHRIYATUL AHKAM', '1011', 'NON CSO - MIDDLE MANAGEMENT TRAINER', 'E', 'T-01', 9 / 24, 9.25 / 24, 12 / 24, 12.75 / 24, 'TUKAR OFF DENGAN CATUR WIDJAYANTI'], null, 'A6');
+
+        $s2 = $ss->createSheet();
+        $s2->setTitle('ACTUAL');
+        $s2->setCellValue('A2', 'HARI & TANGGAL : SABTU, 02 JANUARI 2027');
+        $s2->fromArray(['NO', 'NAMA', 'NO FINGER', 'CHANNEL', 'SHIFT', 'CUBICLE', 'FORECAST BREAK 1', '', 'FORECAST BREAK 2', '', 'KETERANGAN'], null, 'A4');
+        $s2->fromArray(['', '', '', '', '', '', 'START', 'END', 'START', 'END', ''], null, 'A5');
+        $s2->fromArray([1, 'ADELLA SUVY FAHRIYATUL AHKAM', '1011', 'NON CSO - MIDDLE MANAGEMENT TRAINER', 'E', 'T-01', 9 / 24, 9.25 / 24, 12 / 24, 12.75 / 24, 'TUKAR OFF DENGAN CATUR WIDJAYANTI'], null, 'A6');
+
+        $tmpPath = sys_get_temp_dir() . '/test_tukar_off_' . uniqid() . '.xlsx';
+        (new Xlsx($ss))->save($tmpPath);
+
+        try {
+            $upload = new UploadedFile(
+                $tmpPath,
+                'BREAK SMG 02 JANUARI 2027.xlsx',
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                null,
+                true
+            );
+
+            $storeRes = $this->actingAs($dc, 'sanctum')
+                ->post('/api/cuti/break-schedules', ['file' => $upload])
+                ->assertStatus(201);
+
+            $schedId = (int)$storeRes->json('data.id');
+            $showRes = $this->actingAs($dc, 'sanctum')
+                ->getJson("/api/cuti/break-schedules/{$schedId}")
+                ->assertStatus(200);
+
+            $entries = collect($showRes->json('entries'));
+            $adellaBreak = $entries->firstWhere('nama', 'ADELLA SUVY FAHRIYATUL AHKAM');
+            $caturBreak = $entries->firstWhere('nama', 'CATUR WIDJAYANTI');
+
+            $this->assertNotNull($adellaBreak);
+            $this->assertSame('E', $adellaBreak['shift_code']);
+            $this->assertSame('L', $adellaBreak['original_shift_code']);
+            $this->assertTrue($adellaBreak['is_shift_swapped']);
+            $this->assertSame('CATUR WIDJAYANTI', $adellaBreak['swapped_with']);
+
+            // CATUR harus berubah menjadi OFF (L), tidak lagi berbadge hijau "E", serta tercatat Tukar OFF dgn ADELLA
+            $this->assertNotNull($caturBreak);
+            $this->assertSame('OFF', $caturBreak['status_category']);
+            $this->assertSame('L', $caturBreak['shift_code']);
+            $this->assertSame('E', $caturBreak['original_shift_code']);
+            $this->assertSame('E', $caturBreak['final_schedule_shift']);
+            $this->assertTrue($caturBreak['is_shift_swapped']);
+            $this->assertSame('ADELLA SUVY FAHRIYATUL AHKAM', $caturBreak['swapped_with']);
+
+            // Pada Dashboard / Matrix Jadwal Mingguan CATUR: tgl 2 berubah dari E menjadi L + override Break ikut muncul!
+            $matrixCatur = $this->actingAs($catur, 'sanctum')
+                ->getJson('/api/cuti/final-schedules/matrix?year=2027&month=1')
+                ->assertStatus(200);
+
+            $matrixCatur
+                ->assertJsonPath('my_entry.days_by_date.2027-01-02', 'L')
+                ->assertJsonPath('my_entry.break_daily_by_date.2027-01-02.is_shift_swapped', true)
+                ->assertJsonPath('my_entry.break_daily_by_date.2027-01-02.original_shift_code', 'E')
+                ->assertJsonPath('my_entry.break_daily_by_date.2027-01-02.swapped_with', 'ADELLA SUVY FAHRIYATUL AHKAM');
+
+            // Pada matrix Adella juga membawa cubicle & jam Break untuk tampil di dashboard jadwal
+            $adellaMatrixRow = collect($matrixCatur->json('nakers'))->firstWhere('nama', 'ADELLA SUVY FAHRIYATUL AHKAM');
+            $this->assertNotNull($adellaMatrixRow);
+            $this->assertSame('E', $adellaMatrixRow['days_by_date']['2027-01-02']);
+            $this->assertSame('T-01', $adellaMatrixRow['break_daily_by_date']['2027-01-02']['cubicle']);
+            $this->assertSame('09:00', $adellaMatrixRow['break_daily_by_date']['2027-01-02']['break1_start']);
+            $this->assertSame('12:00', $adellaMatrixRow['break_daily_by_date']['2027-01-02']['break2_start']);
+
+            // Halaman Break Saya milik Catur juga akurat
+            $this->actingAs($catur, 'sanctum')
+                ->getJson('/api/cuti/break-schedules/my?date=2027-01-02')
+                ->assertStatus(200)
+                ->assertJsonPath('my_entry.status_category', 'OFF')
+                ->assertJsonPath('my_entry.shift_code', 'L')
+                ->assertJsonPath('my_entry.original_shift_code', 'E')
+                ->assertJsonPath('my_entry.is_shift_swapped', true)
+                ->assertJsonPath('my_entry.swapped_with', 'ADELLA SUVY FAHRIYATUL AHKAM');
+        } finally {
+            @unlink($tmpPath);
+        }
+    }
 }

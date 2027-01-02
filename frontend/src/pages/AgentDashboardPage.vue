@@ -8,7 +8,12 @@ import { useAgentBreakTimer } from '../composables/useAgentBreakTimer';
 import NakerCutiDashboardSection from '../components/NakerCutiDashboardSection.vue';
 import AgentWeeklySchedulePanel from '../components/AgentWeeklySchedulePanel.vue';
 import NakerHistoryTimeline from '../components/NakerHistoryTimeline.vue';
-import { classifyFinalShiftCode, getFinalShiftBadgeClass } from '../utils/finalScheduleHelper';
+import {
+  classifyFinalShiftCode,
+  getBreakStatusLabel,
+  getBreakSwapBadgeLabel,
+  getFinalShiftBadgeClass,
+} from '../utils/finalScheduleHelper';
 
 const route = useRoute();
 const router = useRouter();
@@ -438,7 +443,9 @@ onMounted(async () => {
               <div class="mdc-top">
                 <span class="mdc-day">{{ d.day_name }} {{ d.day }}</span>
                 <span v-if="d.is_today" class="mdc-today-tag">HARI INI</span>
-                <span v-else-if="getMyBreakDayInfo(d)?.is_shift_swapped" class="mdc-swap-tag">⇄ TUKAR</span>
+                <span v-if="getMyBreakDayInfo(d)?.is_shift_swapped" class="mdc-swap-tag">
+                  {{ getMyBreakDayInfo(d)?.original_shift_code ? `${getMyBreakDayInfo(d).original_shift_code}→${getMyDayCode(d)}` : '⇄ TUKAR' }}
+                </span>
               </div>
               <span
                 v-if="getMyDayCode(d)"
@@ -448,6 +455,18 @@ onMounted(async () => {
               </span>
               <span v-else class="mdc-dash">-</span>
               <span class="mdc-sub">{{ getCompactShiftText(getMyDayCode(d)) }}</span>
+              <div
+                v-if="getMyBreakDayInfo(d) && (getMyBreakDayInfo(d).cubicle || getMyBreakDayInfo(d).break1_start || getMyBreakDayInfo(d).break2_start)"
+                class="mdc-break-meta"
+              >
+                <span v-if="getMyBreakDayInfo(d).cubicle" class="mdc-cub-chip">{{ getMyBreakDayInfo(d).cubicle }}</span>
+                <span v-if="getMyBreakDayInfo(d).break1_start" class="mdc-brk-chip">
+                  B1 {{ getMyBreakDayInfo(d).break1_start }}–{{ getMyBreakDayInfo(d).break1_end || '' }}
+                </span>
+                <span v-if="getMyBreakDayInfo(d).break2_start" class="mdc-brk-chip is-b2">
+                  B2 {{ getMyBreakDayInfo(d).break2_start }}–{{ getMyBreakDayInfo(d).break2_end || '' }}
+                </span>
+              </div>
             </div>
           </div>
 
@@ -455,15 +474,30 @@ onMounted(async () => {
             Jadwal pribadi periode {{ weeklyState.monthName || 'ini' }} belum tersedia atau nama belum terpetakan di matriks.
           </div>
 
-          <!-- Strip Ringkas Jadwal Break Aktif -->
+          <!-- Strip Ringkas Jadwal Break Aktif (selalu informatif untuk On Duty maupun OFF / Tukar OFF) -->
           <div v-if="activeTodayBreakSummary" class="my-break-strip">
             <div class="mbs-left">
               <span class="mbs-title">☕ Break {{ activeTodayBreakSummary.schedule_date || activeTodayBreakSummary.date || '' }}</span>
+              <span
+                class="mbs-chip"
+                :class="activeTodayBreakSummary.status_category === 'ON_DUTY' ? 'is-duty' : 'is-off'"
+              >
+                {{ getBreakStatusLabel(activeTodayBreakSummary.status_category) }}
+              </span>
               <span v-if="activeTodayBreakSummary.cubicle" class="mbs-chip is-cub">Cubicle {{ activeTodayBreakSummary.cubicle }}</span>
               <span v-if="activeTodayBreakSummary.break1_start" class="mbs-chip">B1: <strong>{{ activeTodayBreakSummary.break1_start }}–{{ activeTodayBreakSummary.break1_end }}</strong></span>
               <span v-if="activeTodayBreakSummary.break2_start" class="mbs-chip">B2: <strong>{{ activeTodayBreakSummary.break2_start }}–{{ activeTodayBreakSummary.break2_end }}</strong></span>
               <span v-if="activeTodayBreakSummary.is_shift_swapped" class="mbs-chip is-swap">
-                🔄 Tukar Shift{{ activeTodayBreakSummary.swapped_with ? ` dgn ${activeTodayBreakSummary.swapped_with}` : '' }}
+                {{ getBreakSwapBadgeLabel(activeTodayBreakSummary) }}
+                <template v-if="activeTodayBreakSummary.original_shift_code && activeTodayBreakSummary.shift_code">
+                  ({{ activeTodayBreakSummary.original_shift_code }} &rarr; {{ activeTodayBreakSummary.shift_code }})
+                </template>
+              </span>
+              <span
+                v-else-if="activeTodayBreakSummary.status_category !== 'ON_DUTY'"
+                class="mbs-chip is-muted"
+              >
+                Tidak bertugas pada jadwal break hari ini
               </span>
             </div>
             <RouterLink to="/jadwal-break" class="mbs-link">Detail Break &rsaquo;</RouterLink>
@@ -2020,6 +2054,56 @@ onMounted(async () => {
   color: #92400e;
   font-weight: 800;
 }
+.mbs-chip.is-duty {
+  background: #dcfce7;
+  border-color: #86efac;
+  color: #166534;
+  font-weight: 800;
+}
+.mbs-chip.is-off {
+  background: #e2e8f0;
+  border-color: #cbd5e1;
+  color: #334155;
+  font-weight: 800;
+}
+.mbs-chip.is-muted {
+  background: #f8fafc;
+  color: #64748b;
+}
+.mdc-break-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  margin-top: 2px;
+  width: 100%;
+}
+.mdc-cub-chip {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e40af;
+  font-size: 0.57rem;
+  font-weight: 800;
+  line-height: 1.25;
+}
+.mdc-brk-chip {
+  font-size: 0.57rem;
+  font-weight: 700;
+  color: #0f766e;
+  background: #f0fdfa;
+  border: 1px solid #ccfbf1;
+  border-radius: 4px;
+  padding: 1px 4px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.mdc-brk-chip.is-b2 {
+  color: #1d4ed8;
+  background: #eff6ff;
+  border-color: #dbeafe;
+}
 
 .mbs-link {
   display: inline-flex;
@@ -3046,6 +3130,13 @@ onMounted(async () => {
   .toggle-label-text {
     white-space: nowrap !important;
     font-size: 0.78rem !important;
+  }
+  .mdc-brk-chip {
+    font-size: 0.52rem;
+    padding: 1px 3px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 </style>

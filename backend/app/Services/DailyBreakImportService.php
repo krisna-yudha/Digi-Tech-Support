@@ -574,7 +574,10 @@ class DailyBreakImportService
             $swapPartner = $this->extractSwapPartnerFromNote($ketText);
             $explicitShiftSwapNote = str_contains($ketUpper, 'TUKAR SHIFT')
                 || str_contains($ketUpper, 'SWAP SHIFT')
-                || str_contains($ketUpper, 'GANTI SHIFT');
+                || str_contains($ketUpper, 'GANTI SHIFT')
+                || str_contains($ketUpper, 'TUKAR OFF')
+                || str_contains($ketUpper, 'SWAP OFF')
+                || str_contains($ketUpper, 'GANTI OFF');
 
             $ownForecastShift = ($nakerForecast && $nakerForecast['shift_code'] !== '')
                 ? strtoupper(trim((string)$nakerForecast['shift_code']))
@@ -738,17 +741,75 @@ class DailyBreakImportService
             ];
         }
 
+        // Kumpulkan info partner yang disebut pada entri Tukar Shift / Tukar OFF aktif
+        // (agar naker yang menjadi OFF karena tukar ikut tercatat OFF (L) & Tukar OFF pada monitoring & dashboard).
+        $incomingSwaps = [];
+        foreach ($entries as $activeEntry) {
+            if (empty($activeEntry['is_shift_swapped']) || empty($activeEntry['swapped_with'])) {
+                continue;
+            }
+            $partnerNorm = $this->ruleService->normalizeName((string)$activeEntry['swapped_with']);
+            $partnerClean = $this->ruleService->normalizeNameKey((string)$activeEntry['swapped_with']);
+            $ketUp = strtoupper((string)($activeEntry['keterangan'] ?? ''));
+            $isOffSwap = str_contains($ketUp, 'TUKAR OFF')
+                || str_contains($ketUp, 'GANTI OFF')
+                || str_contains($ketUp, 'SWAP OFF')
+                || strtoupper(trim((string)($activeEntry['original_shift_code'] ?? ''))) === 'L'
+                || strtoupper(trim((string)($activeEntry['final_schedule_shift'] ?? ''))) === 'L';
+
+            $swapMeta = [
+                'partner_nama'    => $activeEntry['nama'],
+                'partner_channel' => $activeEntry['channel'] ?? '',
+                'partner_orig'    => $activeEntry['original_shift_code'] ?? null,
+                'partner_curr'    => $activeEntry['shift_code'] ?? null,
+                'is_tukar_off'    => $isOffSwap,
+                'keterangan'      => $activeEntry['keterangan'] ?? null,
+            ];
+            if ($partnerNorm !== '' && !isset($incomingSwaps[$partnerNorm])) {
+                $incomingSwaps[$partnerNorm] = $swapMeta;
+            }
+            if ($partnerClean !== '' && !isset($incomingSwaps[$partnerClean])) {
+                $incomingSwaps[$partnerClean] = $swapMeta;
+            }
+        }
+
         // Tambahkan naker yang OFF / tidak ada di sheet tanggal & ACTUAL (dari Jadwal Final & Database Naker Aktif)
         $offRosterCandidates = $this->collectOffRosterCandidates($finalShiftMap, $tahun, $bulan, $seenNormNamas, $seenUserIds, $userLookup);
         foreach ($offRosterCandidates as $cand) {
             $orderCounter++;
+            $candNorm = (string)($cand['norm_nama'] ?? '');
+            $candClean = $this->ruleService->normalizeNameKey((string)($cand['nama'] ?? ''));
             $finalCode = strtoupper(trim((string)($cand['final_shift'] ?? '')));
-            $effectiveShift = $finalCode !== '' ? $finalCode : 'L';
-            $cat = $this->classifyStatusCategory($effectiveShift);
-            if ($cat === 'ON_DUTY') {
-                // Terjadwal shift di Jadwal Final tapi tidak muncul di absen harian -> tandai OFF / Tidak Masuk agar termonitor
+            $rawShift = $finalCode !== '' ? $finalCode : 'L';
+            $cat = $this->classifyStatusCategory($rawShift);
+
+            $incoming = $incomingSwaps[$candNorm] ?? ($candClean !== '' ? ($incomingSwaps[$candClean] ?? null) : null);
+            $sameChannelIncoming = $incoming !== null && (
+                empty($cand['channel'])
+                || empty($incoming['partner_channel'])
+                || $this->ruleService->areSameLayanan($cand['channel'], $incoming['partner_channel'])
+            );
+
+            $effectiveShift = $rawShift;
+            $originalShift = $finalCode !== '' ? $finalCode : null;
+            $isSwappedOff = false;
+            $swappedWith = null;
+
+            if ($sameChannelIncoming) {
                 $cat = 'OFF';
-                $note = "Terjadwal {$effectiveShift} di Jadwal Final namun tidak tercantum di sheet Break harian";
+                $effectiveShift = 'L';
+                $originalShift = $finalCode !== '' ? $finalCode : null;
+                $isSwappedOff = true;
+                $swappedWith = $incoming['partner_nama'];
+                $note = $finalCode !== ''
+                    ? "Tukar OFF dengan {$swappedWith} (Awal: {$finalCode} → L)"
+                    : "Tukar OFF dengan {$swappedWith}";
+            } elseif ($cat === 'ON_DUTY') {
+                // Terjadwal shift di Jadwal Final tapi tidak muncul di sheet Break harian -> tampilkan L (OFF) agar selaras dgn badge OFF (L)
+                $cat = 'OFF';
+                $effectiveShift = 'L';
+                $originalShift = $finalCode;
+                $note = "Terjadwal {$finalCode} di Jadwal Final namun tidak tercantum di sheet Break harian";
             } else {
                 $note = match ($cat) {
                     'CUTI' => 'Cuti (sesuai Jadwal Final / Roster)',
@@ -771,7 +832,7 @@ class DailyBreakImportService
                 'nip'                    => $cand['nip'],
                 'channel'                => $cand['channel'],
                 'shift_code'             => $effectiveShift,
-                'original_shift_code'    => $finalCode !== '' ? $finalCode : null,
+                'original_shift_code'    => $originalShift,
                 'final_schedule_shift'   => $finalCode !== '' ? $finalCode : null,
                 'cubicle'                => null,
                 'break1_start'           => null,
@@ -795,9 +856,9 @@ class DailyBreakImportService
                 'actual_break2_status'   => null,
                 'actual_break2_reason'   => null,
                 'status_category'        => $cat,
-                'is_shift_swapped'       => false,
+                'is_shift_swapped'       => $isSwappedOff,
                 'is_break_swapped'       => false,
-                'swapped_with'           => null,
+                'swapped_with'           => $swappedWith,
                 'keterangan'             => $note,
                 'clock_in'               => null,
                 'clock_out'              => null,
@@ -885,11 +946,89 @@ class DailyBreakImportService
         }
 
         return DailyBreakEntry::whereIn('daily_break_schedule_id', $latestIdsByDate)
-            ->where('section', '!=', 'OFF_ROSTER')
+            ->where(function ($q) {
+                $q->where('section', '!=', 'OFF_ROSTER')
+                    ->orWhere('is_shift_swapped', true);
+            })
             ->get()
             ->groupBy(fn(DailyBreakEntry $e) => $e->schedule_date instanceof Carbon
                 ? $e->schedule_date->format('Y-m-d')
                 : (string)$e->schedule_date);
+    }
+
+    /**
+     * Proses ulang seluruh jadwal break aktif tersimpan (atau bersihkan flag false-positive bila file arsip tidak ada).
+     */
+    public function reparseStoredSchedules(): void
+    {
+        $schedules = DailyBreakSchedule::orderBy('id')->get();
+        foreach ($schedules as $schedule) {
+            $dateStr = $schedule->schedule_date instanceof Carbon
+                ? $schedule->schedule_date->format('Y-m-d')
+                : trim((string)$schedule->schedule_date);
+
+            if ($schedule->file_path && \Illuminate\Support\Facades\Storage::disk('local')->exists($schedule->file_path)) {
+                try {
+                    $fullPath = \Illuminate\Support\Facades\Storage::disk('local')->path($schedule->file_path);
+                    $ext = strtolower(pathinfo((string)($schedule->original_filename ?: $schedule->file_path), PATHINFO_EXTENSION) ?: 'xlsx');
+                    if ($ext === 'txt') {
+                        $ext = 'csv';
+                    }
+
+                    $parsed = $this->parseSpreadsheet(
+                        $fullPath,
+                        $ext,
+                        $dateStr ?: null,
+                        $schedule->original_filename
+                    );
+
+                    $schedule->fill([
+                        'total_nakers_count' => (int)$parsed['total_nakers_count'],
+                        'on_duty_count'      => (int)$parsed['on_duty_count'],
+                        'tukar_shift_count'  => (int)$parsed['tukar_shift_count'],
+                        'tukar_break_count'  => (int)$parsed['tukar_break_count'],
+                        'off_leave_count'    => (int)$parsed['off_leave_count'],
+                        'summary_meta'       => $parsed['summary_meta'] ?? $schedule->summary_meta,
+                    ])->save();
+
+                    $this->persistEntries($schedule, $parsed['entries']);
+                    continue;
+                } catch (\Throwable) {
+                    // Lanjut ke pembersihan fallback
+                }
+            }
+
+            $entries = DailyBreakEntry::where('daily_break_schedule_id', $schedule->id)->get();
+            $changed = false;
+            foreach ($entries as $entry) {
+                $orig = strtoupper(trim((string)($entry->original_shift_code ?? '')));
+                $curr = strtoupper(trim((string)($entry->shift_code ?? '')));
+                $ketUpper = strtoupper((string)($entry->keterangan ?? ''));
+                $hasNote = str_contains($ketUpper, 'TUKAR SHIFT')
+                    || str_contains($ketUpper, 'SWAP SHIFT')
+                    || str_contains($ketUpper, 'GANTI SHIFT')
+                    || str_contains($ketUpper, 'TUKAR OFF');
+
+                if ($entry->is_shift_swapped && !$hasNote && $orig !== '' && $curr !== '' && $orig === $curr) {
+                    $entry->is_shift_swapped = false;
+                    $entry->swapped_with = null;
+                    $entry->save();
+                    $changed = true;
+                } elseif ($entry->section === 'OFF_ROSTER' && $entry->status_category === 'OFF' && $curr !== 'L') {
+                    if ($orig === '') {
+                        $entry->original_shift_code = $curr;
+                    }
+                    $entry->shift_code = 'L';
+                    $entry->save();
+                    $changed = true;
+                }
+            }
+
+            if ($changed) {
+                $schedule->tukar_shift_count = $entries->where('is_shift_swapped', true)->count();
+                $schedule->save();
+            }
+        }
     }
 
     /**
@@ -1595,7 +1734,7 @@ class DailyBreakImportService
         if (trim($note) === '') {
             return null;
         }
-        if (preg_match('/TUKAR\s+(?:SHIFT|BREAK)\s+(?:DENGAN|DG|SAMA|SM|KE|:)\s*(.+)$/i', $note, $m)) {
+        if (preg_match('/(?:TUKAR|GANTI|SWAP)\s+(?:SHIFT|BREAK|OFF)\s+(?:DENGAN|DGN|DG|SAMA|SM|KE|:)\s*(.+)$/i', $note, $m)) {
             $partner = trim((string)preg_replace('/\s+/', ' ', $m[1]));
             return $partner !== '' ? $partner : null;
         }

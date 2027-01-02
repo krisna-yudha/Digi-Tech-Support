@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import api from '../services/api';
 import ActionDialogModal from './ActionDialogModal.vue';
 import LabulWorkbookPreview from './LabulWorkbookPreview.vue';
-import { getDisplayBreakNote, getFinalShiftBadgeClass } from '../utils/finalScheduleHelper';
+import { getBreakSwapBadgeLabel, getDisplayBreakNote, getFinalShiftBadgeClass } from '../utils/finalScheduleHelper';
 
 const props = defineProps({
   refreshKey: {
@@ -860,7 +860,7 @@ onMounted(() => {
                     <td class="td-left">
                       <div class="tag-stack">
                         <span :class="getStatusPillClass(row.status_category)">{{ getStatusLabel(row.status_category) }}</span>
-                        <span v-if="row.is_shift_swapped" class="mon-tag is-shift">🔄 Tukar Shift{{ row.swapped_with ? ` dgn ${row.swapped_with}` : '' }}</span>
+                        <span v-if="row.is_shift_swapped" class="mon-tag is-shift">{{ getBreakSwapBadgeLabel(row) }}</span>
                         <span v-if="row.is_break_swapped" class="mon-tag is-break">🕒 Tukar Break</span>
                       </div>
                       <div v-if="getDisplayBreakNote(row)" class="ket-note">{{ getDisplayBreakNote(row) }}</div>
@@ -1064,7 +1064,7 @@ onMounted(() => {
                 <td class="td-left">
                   <div class="tag-stack">
                     <span :class="getStatusPillClass(row.status_category)">{{ getStatusLabel(row.status_category) }}</span>
-                    <span v-if="row.is_shift_swapped" class="mon-tag is-shift">🔄 Tukar Shift{{ row.swapped_with ? ` dgn ${row.swapped_with}` : '' }}</span>
+                    <span v-if="row.is_shift_swapped" class="mon-tag is-shift">{{ getBreakSwapBadgeLabel(row) }}</span>
                     <span v-if="row.is_break_swapped" class="mon-tag is-break">🕒 Tukar Break</span>
                   </div>
                   <div v-if="getDisplayBreakNote(row)" class="ket-note">{{ getDisplayBreakNote(row) }}</div>
@@ -1784,17 +1784,20 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  white-space: nowrap;
 }
 .sh-old {
   font-size: 0.7rem;
   font-weight: 700;
   color: #b45309;
+  white-space: nowrap;
 }
 .sh-final-diff {
   margin-top: 3px;
-  font-size: 0.66rem;
+  font-size: 0.65rem;
   font-weight: 700;
   color: #1d4ed8;
+  white-space: nowrap;
 }
 .cub-badge {
   display: inline-block;

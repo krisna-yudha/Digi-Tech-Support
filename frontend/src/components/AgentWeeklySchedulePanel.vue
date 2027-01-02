@@ -8,6 +8,7 @@ import {
   computeWeeklyRowCounts,
   getFinalShiftBadgeClass,
   getFinalShiftLabel,
+  isOffSwapEntry,
   resolveShiftCodeForDate,
 } from '../utils/finalScheduleHelper';
 import {
@@ -63,6 +64,7 @@ const finalWeekKey = ref('');
 const finalViewMode = ref('weekly'); // 'weekly' | 'full'
 const finalSearch = ref('');
 const finalTlFilter = ref('');
+const showBreakInWeekly = ref(true);
 const finalLoading = ref(false);
 const finalLoadedOnce = ref(false);
 const exportingScope = ref(''); // '' | 'self' | 'layanan'
@@ -420,6 +422,18 @@ function getBreakOverrideForDate(nk, d) {
   return nk.break_daily_by_date?.[d.date] || null;
 }
 
+const hasBreakDataInDisplayedDates = computed(() => {
+  const list = filteredFinalNakers.value || [];
+  const dates = displayedFinalDates.value || [];
+  for (const d of dates) {
+    if (!d?.date) continue;
+    for (const nk of list) {
+      if (nk?.break_daily_by_date?.[d.date]) return true;
+    }
+  }
+  return false;
+});
+
 function formatMatrixCellTooltip(nk, d) {
   const code = resolveShiftCodeForDate(nk, d);
   const ov = getBreakOverrideForDate(nk, d);
@@ -769,6 +783,24 @@ onMounted(() => {
             >
               {{ exportingScope === 'under_team' ? 'Menyiapkan...' : `🎯 Export Under Team (${underTeamNakers.length})` }}
             </button>
+            <button
+              v-if="finalViewMode === 'weekly' && hasBreakDataInDisplayedDates"
+              type="button"
+              class="awsp-export-btn is-break-toggle"
+              :class="{ 'is-on': showBreakInWeekly }"
+              @click="showBreakInWeekly = !showBreakInWeekly"
+              title="Tampilkan atau sembunyikan jam Break 1, Break 2 & Cubicle langsung pada tabel mingguan"
+            >
+              {{ showBreakInWeekly ? '☕ Break: Tampil' : '☕ Break: Sembunyi' }}
+            </button>
+            <RouterLink
+              v-if="hasBreakDataInDisplayedDates"
+              to="/jadwal-break"
+              class="awsp-export-btn is-break-link"
+              title="Buka halaman detail Jadwal Break Harian"
+            >
+              ☕ Detail Break
+            </RouterLink>
             <span v-if="exportNotice" class="awsp-export-toast">{{ exportNotice }}</span>
           </div>
 
@@ -837,15 +869,37 @@ onMounted(() => {
                   }"
                   :title="formatMatrixCellTooltip(nk, d)"
                 >
-                  <span
-                    v-if="resolveShiftCodeForDate(nk, d)"
-                    class="fs-badge"
-                    :class="getFinalShiftBadgeClass(resolveShiftCodeForDate(nk, d))"
-                  >
-                    {{ resolveShiftCodeForDate(nk, d) }}
-                    <span v-if="getBreakOverrideForDate(nk, d)?.is_shift_swapped" class="fs-swap-dot" aria-hidden="true">⇄</span>
-                  </span>
-                  <span v-else class="td-dash">-</span>
+                  <div class="td-cell-stack">
+                    <span
+                      v-if="resolveShiftCodeForDate(nk, d)"
+                      class="fs-badge"
+                      :class="getFinalShiftBadgeClass(resolveShiftCodeForDate(nk, d))"
+                    >
+                      {{ resolveShiftCodeForDate(nk, d) }}
+                      <span v-if="getBreakOverrideForDate(nk, d)?.is_shift_swapped" class="fs-swap-dot" aria-hidden="true">⇄</span>
+                    </span>
+                    <span v-else class="td-dash">-</span>
+
+                    <template v-if="finalViewMode === 'weekly' && showBreakInWeekly && getBreakOverrideForDate(nk, d)">
+                      <span
+                        v-if="getBreakOverrideForDate(nk, d).is_shift_swapped && getBreakOverrideForDate(nk, d).original_shift_code"
+                        class="cell-swap-trans"
+                        :class="{ 'is-off-swap': isOffSwapEntry(getBreakOverrideForDate(nk, d)) }"
+                      >
+                        {{ getBreakOverrideForDate(nk, d).original_shift_code }}&rarr;{{ resolveShiftCodeForDate(nk, d) }}
+                        <template v-if="isOffSwapEntry(getBreakOverrideForDate(nk, d))"> OFF</template>
+                      </span>
+                      <span v-if="getBreakOverrideForDate(nk, d).cubicle" class="cell-cub-mini">
+                        {{ getBreakOverrideForDate(nk, d).cubicle }}
+                      </span>
+                      <span v-if="getBreakOverrideForDate(nk, d).break1_start" class="cell-brk-mini">
+                        B1 {{ getBreakOverrideForDate(nk, d).break1_start }}–{{ getBreakOverrideForDate(nk, d).break1_end || '' }}
+                      </span>
+                      <span v-if="getBreakOverrideForDate(nk, d).break2_start" class="cell-brk-mini is-b2">
+                        B2 {{ getBreakOverrideForDate(nk, d).break2_start }}–{{ getBreakOverrideForDate(nk, d).break2_end || '' }}
+                      </span>
+                    </template>
+                  </div>
                 </td>
                 <td class="td-sum text-emerald">
                   {{ computeWeeklyRowCounts(nk, displayedFinalDayNumbers, displayedFinalDates).shift }}
@@ -1398,12 +1452,13 @@ onMounted(() => {
 
 .awsp-table-scroll {
   overflow: auto;
-  max-height: 580px;
+  max-height: 600px;
   border: 1px solid #e2e8f0;
   border-radius: 10px;
+  padding-bottom: 2px;
 }
 .awsp-table-scroll.is-compact {
-  max-height: 580px;
+  max-height: 600px;
 }
 
 .awsp-matrix-table {
@@ -1557,13 +1612,78 @@ onMounted(() => {
   background: #f1f5f9 !important;
   font-size: 0.72rem;
   font-weight: 800;
-  padding: 7px 5px;
-  border-top: 2px solid #cbd5e1;
+  padding: 9px 6px 10px;
+  line-height: 1.3;
+  box-shadow: inset 0 2px 0 #cbd5e1;
 }
 .awsp-matrix-table tfoot .sticky-no,
 .awsp-matrix-table tfoot .sticky-nama {
   z-index: 6;
   background: #f1f5f9 !important;
+}
+
+.td-cell-stack {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.cell-swap-trans {
+  font-size: 0.59rem;
+  font-weight: 800;
+  color: #b45309;
+  background: #fef3c7;
+  border: 1px solid #fcd34d;
+  border-radius: 4px;
+  padding: 0 4px;
+  line-height: 1.3;
+}
+.cell-swap-trans.is-off-swap {
+  color: #334155;
+  background: #e2e8f0;
+  border-color: #cbd5e1;
+}
+.cell-cub-mini {
+  font-size: 0.59rem;
+  font-weight: 800;
+  color: #1e40af;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 4px;
+  padding: 0 4px;
+  line-height: 1.25;
+}
+.cell-brk-mini {
+  font-size: 0.58rem;
+  font-weight: 700;
+  color: #0f766e;
+  background: #f0fdfa;
+  border: 1px solid #ccfbf1;
+  border-radius: 4px;
+  padding: 0 4px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.cell-brk-mini.is-b2 {
+  color: #1d4ed8;
+  background: #eff6ff;
+  border-color: #dbeafe;
+}
+.awsp-export-btn.is-break-toggle {
+  background: #f8fafc;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+.awsp-export-btn.is-break-toggle.is-on {
+  background: #f0fdfa;
+  color: #0f766e;
+  border-color: #99f6e4;
+}
+.awsp-export-btn.is-break-link {
+  background: #ffffff;
+  color: #0f766e;
+  border-color: #99f6e4;
+  text-decoration: none;
 }
 
 .fs-badge {

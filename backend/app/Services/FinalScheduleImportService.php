@@ -1224,7 +1224,10 @@ class FinalScheduleImportService
         }
 
         $breakEntries = DailyBreakEntry::whereIn('daily_break_schedule_id', $latestIdsByDate)
-            ->where('section', '!=', 'OFF_ROSTER')
+            ->where(function ($q) {
+                $q->where('section', '!=', 'OFF_ROSTER')
+                    ->orWhere('is_shift_swapped', true);
+            })
             ->get();
 
         if ($breakEntries->isEmpty()) {

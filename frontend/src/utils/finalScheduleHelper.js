@@ -203,9 +203,46 @@ export function buildMonthWeeksFallback(year, month, { cumulativeUpToCurrent = f
   };
 }
 
+export function isOffSwapEntry(row) {
+  if (!row || !row.is_shift_swapped) return false;
+  const shift = String(row.shift_code || '').trim().toUpperCase();
+  const orig = String(row.original_shift_code || '').trim().toUpperCase();
+  const fin = String(row.final_schedule_shift || '').trim().toUpperCase();
+  const ket = String(row.keterangan || '').toUpperCase();
+  return (
+    shift === 'L'
+    || shift === 'OFF'
+    || orig === 'L'
+    || orig === 'OFF'
+    || fin === 'L'
+    || fin === 'OFF'
+    || ket.includes('TUKAR OFF')
+    || ket.includes('GANTI OFF')
+    || ket.includes('SWAP OFF')
+  );
+}
+
+export function getBreakSwapBadgeLabel(row) {
+  if (!row || !row.is_shift_swapped) return '';
+  const prefix = isOffSwapEntry(row) ? '🔄 Tukar OFF' : '🔄 Tukar Shift';
+  return row.swapped_with ? `${prefix} dgn ${row.swapped_with}` : prefix;
+}
+
+export function getBreakStatusLabel(cat) {
+  switch (String(cat || '').toUpperCase()) {
+    case 'ON_DUTY': return 'On Duty';
+    case 'CUTI': return 'Cuti';
+    case 'CTSK': return 'CTSK';
+    case 'CTD': return 'CTD';
+    case 'ABSENT': return 'Izin/Sakit';
+    case 'RESIGN': return 'Resign';
+    default: return 'OFF (L)';
+  }
+}
+
 /**
  * Saring catatan keterangan jadwal break agar tidak mengulang info yang sudah
- * tampil jelas pada badge status (Tukar Shift dgn ..., Tukar Break, OFF (L), dll.).
+ * tampil jelas pada badge status (Tukar Shift / Tukar OFF dgn ..., Tukar Break, OFF (L), dll.).
  */
 export function getDisplayBreakNote(row) {
   if (!row || !row.keterangan) return '';
@@ -215,7 +252,7 @@ export function getDisplayBreakNote(row) {
   const upper = ket.toUpperCase().replace(/\s+/g, ' ');
 
   if (row.is_shift_swapped) {
-    const swapNoteOnly = /^(?:TUKAR|SWAP|GANTI)\s+SHIFT(?:\s+(?:DENGAN|DG|SAMA|SM|KE|:)\s*.+)?$/i.test(upper);
+    const swapNoteOnly = /^(?:TUKAR|SWAP|GANTI)\s+(?:SHIFT|OFF)(?:\s+(?:DENGAN|DGN|DG|SAMA|SM|KE|:)\s*.+)?$/i.test(upper);
     if (swapNoteOnly) {
       return '';
     }

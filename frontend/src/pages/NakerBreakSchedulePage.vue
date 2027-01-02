@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue';
 import api from '../services/api';
 import { useAuthStore } from '../stores/auth';
-import { getDisplayBreakNote, getFinalShiftBadgeClass } from '../utils/finalScheduleHelper';
+import { getBreakSwapBadgeLabel, getDisplayBreakNote, getFinalShiftBadgeClass, isOffSwapEntry } from '../utils/finalScheduleHelper';
 
 const auth = useAuthStore();
 
@@ -255,7 +255,7 @@ onMounted(() => {
           <div v-if="myEntry.is_shift_swapped" class="nb-swap-banner is-shift">
             <div class="nsb-icon">🔄</div>
             <div>
-              <strong>Tukar Shift{{ myEntry.swapped_with ? ` dengan ${myEntry.swapped_with}` : '' }}</strong>
+              <strong>{{ getBreakSwapBadgeLabel(myEntry) }}</strong>
               <p>
                 Shift diperbarui
                 <template v-if="myEntry.original_shift_code">
@@ -299,7 +299,7 @@ onMounted(() => {
                   {{ myEntry.shift_code || '-' }}
                 </span>
               </div>
-              <small v-if="myEntry.is_shift_swapped" class="nb-sub-val text-amber">Tukar Shift</small>
+              <small v-if="myEntry.is_shift_swapped" class="nb-sub-val text-amber">{{ isOffSwapEntry(myEntry) ? 'Tukar OFF' : 'Tukar Shift' }}</small>
             </div>
             <div v-if="myEntry.status_category === 'ON_DUTY' || myEntry.cubicle" class="nb-id-box is-center">
               <span class="nb-lbl">CUBICLE</span>
@@ -463,7 +463,7 @@ onMounted(() => {
                   <div class="nb-peer-tags">
                     <span :class="getStatusPillClass(peer.status_category)">{{ getStatusLabel(peer.status_category) }}</span>
                     <span v-if="peer.is_shift_swapped" class="nb-swap-tag">
-                      🔄 Tukar Shift{{ peer.swapped_with ? ` dgn ${peer.swapped_with}` : '' }}
+                      {{ getBreakSwapBadgeLabel(peer) }}
                     </span>
                     <span v-if="peer.is_break_swapped" class="nb-swap-tag is-brk">🕒 Tukar Break</span>
                   </div>
@@ -524,7 +524,7 @@ onMounted(() => {
                 <td class="td-left">
                   <div class="nb-peer-tags">
                     <span :class="getStatusPillClass(row.status_category)">{{ getStatusLabel(row.status_category) }}</span>
-                    <span v-if="row.is_shift_swapped" class="nb-swap-tag">🔄 Tukar Shift</span>
+                    <span v-if="row.is_shift_swapped" class="nb-swap-tag">{{ getBreakSwapBadgeLabel(row) }}</span>
                     <span v-if="row.is_break_swapped" class="nb-swap-tag is-brk">🕒 Tukar Break</span>
                   </div>
                   <div v-if="getDisplayBreakNote(row)" class="nb-ket-sm">
