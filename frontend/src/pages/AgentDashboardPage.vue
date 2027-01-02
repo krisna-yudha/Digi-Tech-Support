@@ -8,6 +8,7 @@ import { useAgentBreakTimer } from '../composables/useAgentBreakTimer';
 import NakerCutiDashboardSection from '../components/NakerCutiDashboardSection.vue';
 import AgentWeeklySchedulePanel from '../components/AgentWeeklySchedulePanel.vue';
 import NakerHistoryTimeline from '../components/NakerHistoryTimeline.vue';
+import ScheduleBreakDetailModal from '../components/ScheduleBreakDetailModal.vue';
 import {
   classifyFinalShiftCode,
   getBreakStatusLabel,
@@ -96,6 +97,46 @@ function formatMyDayTooltip(dayOrObj) {
   if (info.break1_start) parts.push(`Break 1: ${info.break1_start}-${info.break1_end || ''}`);
   if (info.break2_start) parts.push(`Break 2: ${info.break2_start}-${info.break2_end || ''}`);
   return parts.join(' • ');
+}
+
+const dashBreakModal = ref({
+  open: false,
+  naker: null,
+  day: null,
+  shiftCode: '',
+  breakInfo: null,
+});
+
+function openMyDayDetailModal(d) {
+  if (!d) return;
+  const code = getMyDayCode(d);
+  const info = getMyBreakDayInfo(d);
+  if (!code && !info) return;
+  dashBreakModal.value = {
+    open: true,
+    naker: {
+      nama: auth.user?.name || 'Saya',
+      layanan: auth.user?.jabatan || auth.userLayanan || '',
+      team_leader: auth.user?.team_leader || myHistoryData.value?.profile?.team_leader || '',
+      username_sip: auth.accountName || '',
+      finger_id: auth.user?.finger_id || '',
+      is_me: true,
+    },
+    day: d,
+    shiftCode: code,
+    breakInfo: info,
+  };
+}
+
+function openTodayBreakStripModal() {
+  const cur = activeTodayBreakSummary.value;
+  if (!cur) return;
+  const dateStr = cur.schedule_date || cur.date || myBreakScheduleData.value?.today_date;
+  openMyDayDetailModal({
+    date: dateStr,
+    day: dateStr ? Number(String(dateStr).slice(8, 10)) : null,
+    is_today: dateStr === myBreakScheduleData.value?.today_date,
+  });
 }
 
 function getMyDayCode(dayOrObj) {
@@ -432,13 +473,17 @@ onMounted(async () => {
             <div
               v-for="d in weeklyState.activeWeekDates"
               :key="'myw-' + d.date"
-              class="my-day-card"
+              class="my-day-card is-clickable-card"
               :class="{
                 'is-today': d.is_today,
                 'is-wknd': d.is_weekend,
                 'is-swapped': getMyBreakDayInfo(d)?.is_shift_swapped,
               }"
+              role="button"
+              tabindex="0"
               :title="formatMyDayTooltip(d)"
+              @click="openMyDayDetailModal(d)"
+              @keydown.enter.prevent="openMyDayDetailModal(d)"
             >
               <div class="mdc-top">
                 <span class="mdc-day">{{ d.day_name }} {{ d.day }}</span>
@@ -474,8 +519,15 @@ onMounted(async () => {
             Jadwal pribadi periode {{ weeklyState.monthName || 'ini' }} belum tersedia atau nama belum terpetakan di matriks.
           </div>
 
-          <!-- Strip Ringkas Jadwal Break Aktif (selalu informatif untuk On Duty maupun OFF / Tukar OFF) -->
-          <div v-if="activeTodayBreakSummary" class="my-break-strip">
+          <!-- Strip Ringkas Jadwal Break Aktif (klik strip untuk detail modal) -->
+          <div
+            v-if="activeTodayBreakSummary"
+            class="my-break-strip is-clickable-strip"
+            role="button"
+            tabindex="0"
+            @click="openTodayBreakStripModal"
+            @keydown.enter.prevent="openTodayBreakStripModal"
+          >
             <div class="mbs-left">
               <span class="mbs-title">☕ Break {{ activeTodayBreakSummary.schedule_date || activeTodayBreakSummary.date || '' }}</span>
               <span
@@ -500,7 +552,7 @@ onMounted(async () => {
                 Tidak bertugas pada jadwal break hari ini
               </span>
             </div>
-            <RouterLink to="/jadwal-break" class="mbs-link">Detail Break &rsaquo;</RouterLink>
+            <RouterLink to="/jadwal-break" class="mbs-link" @click.stop>Detail Break &rsaquo;</RouterLink>
           </div>
         </div>
       </section>
@@ -520,6 +572,16 @@ onMounted(async () => {
       :hide-apply-button="true"
       @refreshed="handleChildRefreshed"
       style="grid-column: 1 / -1;"
+    />
+
+    <!--Riwayat & Modal Detail Shift/Break Harian -->
+    <ScheduleBreakDetailModal
+      :open="dashBreakModal.open"
+      :naker="dashBreakModal.naker"
+      :day="dashBreakModal.day"
+      :shift-code="dashBreakModal.shiftCode"
+      :break-info="dashBreakModal.breakInfo"
+      @close="dashBreakModal.open = false"
     />
 
     <!-- Profil & Riwayat Layanan / Jadwal Saya -->
@@ -1993,6 +2055,19 @@ onMounted(async () => {
 .my-day-card.is-swapped {
   border-color: #f59e0b;
   background: #fffdf5;
+}
+.my-day-card.is-clickable-card {
+  cursor: pointer;
+}
+.my-day-card.is-clickable-card:hover {
+  border-color: #3b82f6;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.12);
+}
+.my-break-strip.is-clickable-strip {
+  cursor: pointer;
+}
+.my-break-strip.is-clickable-strip:hover {
+  border-color: #2dd4bf;
 }
 
 .mdc-swap-tag {

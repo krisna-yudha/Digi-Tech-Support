@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import api from '../services/api';
 import { useAuthStore } from '../stores/auth';
+import ScheduleBreakDetailModal from './ScheduleBreakDetailModal.vue';
 import {
   buildMonthWeeksFallback,
   computeWeeklyDailySummary,
@@ -442,12 +443,39 @@ function formatMatrixCellTooltip(nk, d) {
   const parts = [base];
   if (ov.is_shift_swapped) {
     const origTxt = ov.original_shift_code ? ` (Awal: ${ov.original_shift_code} -> ${ov.shift_code || code})` : '';
-    parts.push(`🔄 Tukar Shift${ov.swapped_with ? ' dengan ' + ov.swapped_with : ''}${origTxt}`);
+    parts.push(`Tukar ${isOffSwapEntry(ov) ? 'OFF' : 'Shift'}${ov.swapped_with ? ' dengan ' + ov.swapped_with : ''}${origTxt}`);
   }
   if (ov.cubicle) parts.push(`Cubicle: ${ov.cubicle}`);
   if (ov.break1_start) parts.push(`Break 1: ${ov.break1_start}-${ov.break1_end || ''}`);
   if (ov.break2_start) parts.push(`Break 2: ${ov.break2_start}-${ov.break2_end || ''}`);
+  parts.push('Klik untuk detail modal');
   return parts.join(' • ');
+}
+
+const breakModalState = ref({
+  open: false,
+  naker: null,
+  day: null,
+  shiftCode: '',
+  breakInfo: null,
+});
+
+function openCellBreakModal(nk, d) {
+  if (!nk || !d) return;
+  const code = resolveShiftCodeForDate(nk, d);
+  const ov = getBreakOverrideForDate(nk, d);
+  if (!code && !ov) return;
+  breakModalState.value = {
+    open: true,
+    naker: nk,
+    day: d,
+    shiftCode: code,
+    breakInfo: ov,
+  };
+}
+
+function closeCellBreakModal() {
+  breakModalState.value.open = false;
 }
 
 defineExpose({
@@ -703,8 +731,12 @@ onMounted(() => {
             <div
               v-for="d in displayedFinalDates"
               :key="'mws-' + d.date"
-              class="mws-day-chip"
+              class="mws-day-chip is-clickable-chip"
               :class="{ 'is-today': d.is_today, 'is-wknd': d.is_weekend }"
+              role="button"
+              tabindex="0"
+              @click="openCellBreakModal(finalData.my_entry, d)"
+              @keydown.enter.prevent="openCellBreakModal(finalData.my_entry, d)"
             >
               <span class="mws-d-lbl">{{ d.day_name }} {{ d.day }}</span>
               <span
@@ -866,10 +898,16 @@ onMounted(() => {
                     'is-wknd': d.is_weekend,
                     'is-today-col': d.is_today,
                     'is-break-swapped-col': getBreakOverrideForDate(nk, d)?.is_shift_swapped,
+                    'is-cell-interactive': Boolean(resolveShiftCodeForDate(nk, d) || getBreakOverrideForDate(nk, d)),
                   }"
                   :title="formatMatrixCellTooltip(nk, d)"
+                  @click="openCellBreakModal(nk, d)"
                 >
-                  <div class="td-cell-stack">
+                  <button
+                    v-if="resolveShiftCodeForDate(nk, d) || getBreakOverrideForDate(nk, d)"
+                    type="button"
+                    class="td-cell-stack td-cell-btn"
+                  >
                     <span
                       v-if="resolveShiftCodeForDate(nk, d)"
                       class="fs-badge"
@@ -898,8 +936,16 @@ onMounted(() => {
                       <span v-if="getBreakOverrideForDate(nk, d).break2_start" class="cell-brk-mini is-b2">
                         B2 {{ getBreakOverrideForDate(nk, d).break2_start }}–{{ getBreakOverrideForDate(nk, d).break2_end || '' }}
                       </span>
+                      <span
+                        v-if="getBreakOverrideForDate(nk, d).cubicle || getBreakOverrideForDate(nk, d).break1_start || getBreakOverrideForDate(nk, d).break2_start"
+                        class="cell-brk-mobile-pill"
+                        aria-hidden="true"
+                      >
+                        Break
+                      </span>
                     </template>
-                  </div>
+                  </button>
+                  <span v-else class="td-dash">-</span>
                 </td>
                 <td class="td-sum text-emerald">
                   {{ computeWeeklyRowCounts(nk, displayedFinalDayNumbers, displayedFinalDates).shift }}
@@ -934,6 +980,15 @@ onMounted(() => {
         </template>
       </template>
     </div>
+
+    <ScheduleBreakDetailModal
+      :open="breakModalState.open"
+      :naker="breakModalState.naker"
+      :day="breakModalState.day"
+      :shift-code="breakModalState.shiftCode"
+      :break-info="breakModalState.breakInfo"
+      @close="closeCellBreakModal"
+    />
   </section>
 </template>
 
@@ -1628,6 +1683,32 @@ onMounted(() => {
   align-items: center;
   gap: 2px;
 }
+.td-cell-btn {
+  background: transparent;
+  border: none;
+  padding: 2px;
+  margin: 0;
+  width: 100%;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.td-day.is-cell-interactive {
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.td-day.is-cell-interactive:hover {
+  background: #e0f2fe !important;
+}
+.mws-day-chip.is-clickable-chip {
+  cursor: pointer;
+  transition: border-color 0.12s ease, transform 0.12s ease;
+}
+.mws-day-chip.is-clickable-chip:hover {
+  border-color: #3b82f6;
+}
+.cell-brk-mobile-pill {
+  display: none;
+}
 .cell-swap-trans {
   font-size: 0.59rem;
   font-weight: 800;
@@ -1942,7 +2023,21 @@ onMounted(() => {
     font-size: 0.62rem;
   }
   .th-week-day {
-    min-width: 44px;
+    min-width: 48px;
+  }
+  .cell-cub-mini,
+  .cell-brk-mini {
+    display: none;
+  }
+  .cell-brk-mobile-pill {
+    display: inline-block;
+    font-size: 0.52rem;
+    font-weight: 800;
+    color: #0f766e;
+    background: #ccfbf1;
+    border-radius: 999px;
+    padding: 0 5px;
+    line-height: 1.35;
   }
 }
 
